@@ -95,38 +95,9 @@ impl Triangle {
     }
 }
 
-/// La déformation : une vague qui court sur les triangles marqués
-/// `deformable`. Fonction PURE de la position au repos et du temps —
-/// l'ordre des triangles n'a aucune importance, et le rendu reste
-/// parfaitement déterministe (même temps → même image, testable).
-fn deform(rest: &Triangle, time: f32) -> Triangle {
-    if rest.deformable == 0.0 {
-        return *rest;
-    }
-    const AMPLITUDE: f32 = 0.12;
-    let mut t = *rest;
-    for (v, n) in [
-        (&mut t.v0, &mut t.n0),
-        (&mut t.v1, &mut t.n1),
-        (&mut t.v2, &mut t.n2),
-    ] {
-        let phase = 3.0 * (v[0] + v[2]) + 4.0 * time;
-        v[1] += AMPLITUDE * phase.sin();
-        // La vague penche aussi les normales : pour une surface déplacée
-        // en hauteur, la normale s'incline à l'opposé de la pente
-        // (n' ∝ (nx - ny·∂d/∂x, ny, nz - ny·∂d/∂z)).
-        let slope = 3.0 * AMPLITUDE * phase.cos();
-        let old = Vec3::from(*n);
-        *n = Vec3::new(old.x - old.y * slope, old.y, old.z - old.y * slope)
-            .normalize()
-            .to_array();
-    }
-    t
-}
 
-/// Les triangles de la démo : le cube de l'étape 2 (réutilisé tel quel)
-/// et un tore généré ici. ~1600 triangles, testés un par un par chaque
-/// rayon : c'est exprès, la douleur justifiera le BVH.
+/// La partie STATIQUE de la scène : le cube de l'étape 2, en spectateur.
+/// (Le personnage animé, lui, vit dans [`crate::skinned`].)
 pub fn demo_triangles() -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
@@ -147,45 +118,17 @@ pub fn demo_triangles() -> Vec<Triangle> {
         ));
     }
 
-    // Un tore : deux angles, le tour du grand cercle (theta) et le tour
-    // du tube (phi) ; on maille en quads, chaque quad donne 2 triangles.
-    // Au centre de la scène, surélevé pour que l'ondulation (±0.12)
-    // ne passe pas sous le sol.
-    let center = Vec3::new(0.0, -0.30, 0.0);
-    let (big_r, small_r) = (1.30f32, 0.45f32);
-    // Maillage dense : 256 × 128 quads = 65 536 triangles. C'est 40× la
-    // scène précédente — le stress test du couple BVH + refit.
-    let (rings, sides) = (256u32, 128u32);
-    let point = |i: u32, j: u32| {
-        let theta = i as f32 / rings as f32 * std::f32::consts::TAU;
-        let phi = j as f32 / sides as f32 * std::f32::consts::TAU;
-        let ring_dir = Vec3::new(theta.cos(), 0.0, theta.sin());
-        center + ring_dir * (big_r + small_r * phi.cos()) + Vec3::Y * (small_r * phi.sin())
-    };
-    // La normale EXACTE du tore : la direction du centre du tube vers la
-    // surface. C'est le luxe des formes analytiques — pour un maillage
-    // importé, on moyennera les normales des faces autour de chaque sommet.
-    let normal = |i: u32, j: u32| {
-        let theta = i as f32 / rings as f32 * std::f32::consts::TAU;
-        let ring_dir = Vec3::new(theta.cos(), 0.0, theta.sin());
-        let tube_center = center + ring_dir * big_r;
-        (point(i, j) - tube_center).normalize()
-    };
-    let albedo = [0.20, 0.65, 0.60];
-    for i in 0..rings {
-        for j in 0..sides {
-            let (a, b, c, d) = (point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1));
-            let (na, nb, nc, nd) = (normal(i, j), normal(i + 1, j), normal(i + 1, j + 1), normal(i, j + 1));
-            triangles.push(Triangle::smooth(a, b, c, na, nb, nc, albedo, 0.15, true));
-            triangles.push(Triangle::smooth(a, c, d, na, nc, nd, albedo, 0.15, true));
-        }
-    }
-
     triangles
 }
 
-/// Les sphères de la scène. Vide pour l'instant : la vedette est le tore.
-/// (Le chemin analytique reste en place, prêt à resservir.)
+/// Le personnage de démonstration, embarqué dans le binaire : CesiumMan,
+/// le modèle de test standard du format glTF (un bonhomme qui marche).
+/// C'est la même technologie qu'un export Mixamo — pour essayer un autre
+/// modèle, convertir en .glb et remplacer le fichier dans assets/.
+const CHARACTER_GLB: &[u8] = include_bytes!("../../../assets/CesiumMan.glb");
+
+/// Les sphères de la scène. Vide pour l'instant : la vedette est le
+/// personnage. (Le chemin analytique reste en place, prêt à resservir.)
 pub fn demo_scene() -> Vec<Sphere> {
     Vec::new()
 }
@@ -216,11 +159,16 @@ pub struct RayTracer {
     sphere_buffer: wgpu::Buffer,
     triangle_buffer: wgpu::Buffer,
     bvh_buffer: wgpu::Buffer,
-    /// La géométrie au repos (ordre du BVH), source de la déformation.
-    rest_triangles: Vec<Triangle>,
+    /// La partie fixe de la scène (le cube).
+    static_triangles: Vec<Triangle>,
+    /// Le personnage animé par squelette.
+    character: crate::skinned::SkinnedModel,
     /// La géométrie de la frame courante, renvoyée au GPU à chaque image.
     current_triangles: Vec<Triangle>,
-    /// L'arbre, refit à chaque image sur la géométrie courante.
+    /// L'arbre, RECONSTRUIT à chaque image : un personnage qui marche
+    /// déforme trop pour un simple refit, et à cette échelle (~15k
+    /// triangles) le rebuild complet coûte ~1 ms. Le refit reprendra du
+    /// service pour les grandes scènes.
     nodes: Vec<crate::bvh::BvhNode>,
     sphere_count: u32,
     triangle_count: u32,
@@ -271,36 +219,28 @@ impl RayTracer {
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
-        // La construction du BVH réordonne les triangles (chaque feuille
-        // pointe vers une plage contiguë) : elle doit précéder l'envoi.
-        let mut triangles = demo_triangles();
-        let build_start = std::time::Instant::now();
-        let bvh_nodes = crate::bvh::build(&mut triangles);
-        log::info!(
-            "BVH : {} triangles → {} nœuds, {:.1} Ko, construit en {:.1} ms",
-            triangles.len(),
-            bvh_nodes.len(),
-            (bvh_nodes.len() * std::mem::size_of::<crate::bvh::BvhNode>()) as f32 / 1024.0,
-            build_start.elapsed().as_secs_f32() * 1000.0,
-        );
-        // COPY_DST : la géométrie et l'arbre sont réécrits à chaque image
-        // (déformation + refit).
-        let triangle_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("triangles"),
-                contents: bytemuck::cast_slice(&triangles),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        );
-        let bvh_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("nœuds BVH"),
-                contents: bytemuck::cast_slice(&bvh_nodes),
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            },
-        );
+        let static_triangles = demo_triangles();
+        let character =
+            crate::skinned::SkinnedModel::from_glb(CHARACTER_GLB, 1.9, [0.80, 0.55, 0.40])
+                .expect("modèle embarqué invalide");
+        let triangle_count = static_triangles.len() + character.triangle_count();
+
+        // Géométrie et arbre changent à chaque image (pose du squelette +
+        // rebuild) : buffers de taille fixe, remplis dans render().
+        // Majorant du nombre de nœuds : un arbre binaire dont chaque
+        // feuille tient au moins un triangle a au plus 2n - 1 nœuds.
+        let triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("triangles"),
+            size: (triangle_count * std::mem::size_of::<Triangle>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bvh_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nœuds BVH"),
+            size: (2 * triangle_count * std::mem::size_of::<crate::bvh::BvhNode>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uniforms raytracer"),
             size: std::mem::size_of::<RtUniforms>() as u64,
@@ -458,10 +398,11 @@ impl RayTracer {
             triangle_buffer,
             bvh_buffer,
             sphere_count: spheres.len() as u32,
-            triangle_count: triangles.len() as u32,
-            current_triangles: triangles.clone(),
-            rest_triangles: triangles,
-            nodes: bvh_nodes,
+            triangle_count: triangle_count as u32,
+            static_triangles,
+            character,
+            current_triangles: Vec::with_capacity(triangle_count),
+            nodes: Vec::new(),
             use_bvh: true,
             sampler,
             compute_layout,
@@ -577,15 +518,15 @@ impl RayTracer {
         camera: &Camera,
         time_secs: f32,
     ) {
-        // --- L'animation du maillage, chaque image ----------------------
-        // 1. Déformer (fonction pure du repos et du temps) ;
-        // 2. Refit du BVH sur la géométrie déformée ;
-        // 3. Renvoyer les deux au GPU. Pour ~1600 triangles, tout ça se
-        //    mesure en microsecondes — un rebuild complet serait déjà 5 ms.
-        for (current, rest) in self.current_triangles.iter_mut().zip(&self.rest_triangles) {
-            *current = deform(rest, time_secs);
-        }
-        crate::bvh::refit(&mut self.nodes, &self.current_triangles);
+        // --- L'animation du personnage, chaque image --------------------
+        // 1. Poser le squelette au temps t et skinner les sommets (CPU) ;
+        // 2. Reconstruire le BVH sur la scène complète ;
+        // 3. Renvoyer les deux au GPU.
+        self.current_triangles.clear();
+        self.current_triangles.extend_from_slice(&self.static_triangles);
+        self.character
+            .append_triangles(time_secs, &mut self.current_triangles);
+        self.nodes = crate::bvh::build(&mut self.current_triangles);
         queue.write_buffer(
             &self.triangle_buffer,
             0,

@@ -19,3 +19,4 @@ pub mod mesh;
 pub mod offscreen;
 pub mod raytracer;
 pub mod renderer;
+pub mod skinned;

@@ -19,6 +19,7 @@ env_logger = "0.11"
 image = "0.25"     # pour enregistrer les captures d'écran en PNG
 ash = "0.38"       # accès Vulkan brut (nécessaire pour parler à NGX/DLSS)
 glam = { version = "0.30", features = ["bytemuck"] } # maths 3D (vecteurs, matrices)
+gltf = { version = "1", features = ["import"] }      # chargement de modèles 3D (.glb/.gltf)
 bytemuck = { version = "1", features = ["derive"] }  # transmuter nos structs en octets pour le GPU
 
 # En mode debug, on compile quand même les dépendances avec optimisations :
