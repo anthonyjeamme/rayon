@@ -187,7 +187,8 @@ impl State {
         };
         surface.configure(&gpu.device, &config);
 
-        let mut raytracer = RayTracer::new(&gpu.device, format, config.width, config.height);
+        let mut raytracer =
+            RayTracer::new(&gpu.device, &gpu.queue, format, config.width, config.height);
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(

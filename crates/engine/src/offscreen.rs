@@ -89,7 +89,7 @@ pub fn render_to_rgba_with_spp(
                 .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
         OffscreenMode::RayTraced | OffscreenMode::RayTracedBruteForce | OffscreenMode::WhiteFurnace => {
-            let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
+            let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
             raytracer.samples_per_frame = spp;
             match mode {
                 OffscreenMode::RayTracedBruteForce => raytracer.use_bvh = false,

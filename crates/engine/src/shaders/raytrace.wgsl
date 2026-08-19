@@ -69,9 +69,17 @@ struct Triangle {
     n1: vec3f,
     n2: vec3f,
     albedo: vec3f,
+    // F0 : part réfléchie en miroir sous incidence normale (Fresnel).
     reflectivity: f32,
     // Lumière émise (les lampes). Zéro = surface ordinaire.
     emission: vec3f,
+    // Rugosité du reflet : 0 = poli, 1 = dépoli. Séparée de F0.
+    roughness: f32,
+    uv0: vec2f,
+    uv1: vec2f,
+    uv2: vec2f,
+    // > 0.5 : l'albedo se lit dans la texture, aux UV interpolés.
+    textured: f32,
 };
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 
@@ -129,6 +137,10 @@ struct TrianglePos {
     v2: vec3f,
 };
 @group(0) @binding(15) var<storage, read> tri_pos: array<TrianglePos>;
+
+// La texture « base color » (celle du personnage) et son échantillonneur.
+@group(0) @binding(16) var base_tex: texture_2d<f32>;
+@group(0) @binding(17) var base_sampler: sampler;
 
 // ---------------------------------------------------------------- scène --
 
@@ -196,6 +208,14 @@ fn cosine_hemisphere(n: vec3f, state: ptr<function, u32>) -> vec3f {
     return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
 }
 
+// Un vecteur unitaire uniforme sur la sphère (pour dépolir les reflets).
+fn random_unit(state: ptr<function, u32>) -> vec3f {
+    let z = 1.0 - 2.0 * rand(state);
+    let r = sqrt(max(0.0, 1.0 - z * z));
+    let phi = 6.2831853 * rand(state);
+    return vec3f(r * cos(phi), r * sin(phi), z);
+}
+
 // Une direction tirée dans le disque solaire (ombres douces).
 fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
     let to_sun = -light_dir();
@@ -214,6 +234,7 @@ struct Hit {
     normal: vec3f,
     albedo: vec3f,
     reflectivity: f32,
+    roughness: f32,
     emission: vec3f,
     // Pour les motion vectors : QUEL triangle, et OÙ dessus (barycentrique).
     // -1 = pas un triangle (sol, sphère, ciel).
@@ -319,6 +340,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = normalize(p - center);
             best.albedo = spheres[i].albedo;
             best.reflectivity = spheres[i].reflectivity;
+            best.roughness = 0.15;
             best.emission = vec3f(0.0);
             best.tri = -1;
         }
@@ -397,18 +419,26 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let checker = (i32(floor(p.x)) + i32(floor(p.z))) % 2;
         best.albedo = select(vec3f(0.85), vec3f(0.25), checker == 0);
         best.reflectivity = 0.08;
+        best.roughness = 0.3;
         best.emission = vec3f(0.0);
         best.tri = -1;
     }
 
     // L'impact retenu est un triangle : c'est MAINTENANT (une seule fois)
-    // qu'on lit ses attributs complets — normales interpolées, matière.
+    // qu'on lit ses attributs complets — normales interpolées, matière,
+    // et texture s'il en porte une.
     if best.tri >= 0 {
         let tri = triangles[u32(best.tri)];
         best.normal =
             normalize(tri.n0 * (1.0 - best.bu - best.bv) + tri.n1 * best.bu + tri.n2 * best.bv);
-        best.albedo = tri.albedo;
+        var albedo = tri.albedo;
+        if tri.textured > 0.5 {
+            let uv = tri.uv0 * (1.0 - best.bu - best.bv) + tri.uv1 * best.bu + tri.uv2 * best.bv;
+            albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
+        }
+        best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
+        best.roughness = tri.roughness;
         best.emission = tri.emission;
     }
     return best;
@@ -519,16 +549,26 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         }
 
         var albedo = hit.albedo;
-        var reflectivity = hit.reflectivity;
         if u.furnace == 1u {
             albedo = vec3f(1.0);
-            reflectivity = 0.0;
         }
 
         let p = ro + rd * hit.t;
         var n = hit.normal;
         if dot(n, rd) > 0.0 {
             n = -n; // toujours face au rayon (surfaces vues de derrière)
+        }
+
+        // Le Fresnel de Schlick : la part spéculaire n'est pas une
+        // constante, elle MONTE en incidence rasante (regarde une table
+        // vernie de loin : elle devient miroir). C'est la pondération
+        // d'entrée de la couche spéculaire — la couche diffuse, en
+        // dessous, ne reçoit que le reste (1 - F).
+        var fresnel = 0.0;
+        if u.furnace == 0u {
+            let cos_theta = max(dot(-rd, n), 0.0);
+            fresnel = hit.reflectivity
+                + (1.0 - hit.reflectivity) * pow(1.0 - cos_theta, 5.0);
         }
 
         // Lumière directe, en deux familles de sources (hors four blanc) :
@@ -539,7 +579,7 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                 let sun_dir = sample_sun_dir(state);
                 let n_dot_l = dot(n, sun_dir);
                 if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
-                    radiance += throughput * albedo * SUN_ENERGY * n_dot_l;
+                    radiance += throughput * (1.0 - fresnel) * albedo * SUN_ENERGY * n_dot_l;
                 }
             }
 
@@ -566,18 +606,27 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                     // est à t = dist, exclu par la marge).
                     if !occluded_within(p + n * SHADOW_BIAS, ldir, dist - 2.0 * SHADOW_BIAS) {
                         let geometry = cos_surface * cos_light / max(dist * dist, 1e-4);
-                        radiance += throughput * (albedo / 3.14159265)
+                        radiance += throughput * (1.0 - fresnel) * (albedo / 3.14159265)
                             * light.emission * geometry * area * f32(u.light_count);
                     }
                 }
             }
         }
 
-        // Le rebond : miroir ou diffus, tiré au sort selon la
-        // réflectivité (choisir UN lobe par rebond garde l'énergie juste :
-        // en moyenne, chaque lobe reçoit exactement sa part).
-        if rand(state) < reflectivity {
-            rd = reflect(rd, n); // miroir : l'énergie file, sans teinte
+        // Le rebond : couche spéculaire ou couche diffuse, tirée au sort
+        // selon le Fresnel (choisir UN lobe par rebond garde l'énergie
+        // juste : en moyenne, chaque lobe reçoit exactement sa part).
+        if rand(state) < fresnel {
+            // Reflet, dépoli selon la rugosité : le miroir parfait se
+            // disperse en un cône d'autant plus large que la surface est
+            // rugueuse. (Approximation simple ; le vrai GGX viendra.)
+            var r = reflect(rd, n);
+            let spread = hit.roughness * hit.roughness;
+            r = normalize(r + spread * random_unit(state));
+            if dot(r, n) < 0.0 {
+                r = normalize(r - 2.0 * dot(r, n) * n); // repassé au-dessus
+            }
+            rd = r;
             last_bounce_specular = true;
         } else {
             throughput *= albedo; // mat : la surface absorbe le reste
@@ -711,6 +760,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         textureStore(out_mv, px, vec4f(mv, 0.0, 0.0));
 
         // Normale + rugosité, albedos : les guides du débruiteur.
+        // La rugosité est désormais la VRAIE rugosité du matériau — le
+        // débruiteur ne prendra plus un reflet net pour du bruit.
         var n = vec3f(0.0);
         var diffuse = vec3f(0.0);
         var specular = vec3f(0.0);
@@ -722,7 +773,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             }
             diffuse = prim.albedo * (1.0 - prim.reflectivity);
             specular = vec3f(prim.reflectivity);
-            roughness = 1.0 - prim.reflectivity;
+            roughness = prim.roughness;
         }
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));

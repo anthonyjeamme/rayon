@@ -11,6 +11,8 @@ glam = { workspace = true }
 bytemuck = { workspace = true }
 gltf = { workspace = true }
 uuid = "1"
+# Décodage des textures embarquées dans les .glb (base color).
+image = { workspace = true }
 # L'intégration DLSS <-> wgpu de l'équipe Bevy, vendorisée et patchée pour
 # le SDK 310.7.0 (la version crates.io compatible wgpu 26 visait le 310.4.0).
 # Build : exige DLSS_SDK (voir .cargo/config.toml), VULKAN_SDK et libclang.

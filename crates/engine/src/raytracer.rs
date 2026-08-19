@@ -52,10 +52,20 @@ pub struct Triangle {
     pub n2: [f32; 3],
     _pad5: f32,
     pub albedo: [f32; 3],
+    /// F0 : la part de lumière réfléchie en miroir sous incidence
+    /// normale (Fresnel). ~0.04 pour un plastique, ~1.0 pour un métal.
     pub reflectivity: f32,
     /// Lumière émise par la surface (les lampes). Zéro = surface ordinaire.
     pub emission: [f32; 3],
-    _pad6: f32,
+    /// Rugosité de la couche spéculaire : 0 = miroir poli, 1 = dépoli.
+    /// SÉPARÉE de l'intensité (F0) — un reflet peut être faible ET net.
+    pub roughness: f32,
+    /// UV de texture par sommet + drapeau « échantillonner la texture ».
+    pub uv0: [f32; 2],
+    pub uv1: [f32; 2],
+    pub uv2: [f32; 2],
+    pub textured: f32,
+    _pad7: f32,
 }
 
 impl Triangle {
@@ -88,7 +98,12 @@ impl Triangle {
             albedo,
             reflectivity,
             emission: [0.0; 3],
-            _pad6: 0.0,
+            roughness: 1.0,
+            uv0: [0.0; 2],
+            uv1: [0.0; 2],
+            uv2: [0.0; 2],
+            textured: 0.0,
+            _pad7: 0.0,
         }
     }
 
@@ -101,6 +116,19 @@ impl Triangle {
 
     pub fn with_emission(mut self, emission: [f32; 3]) -> Self {
         self.emission = emission;
+        self
+    }
+
+    pub fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness;
+        self
+    }
+
+    pub fn with_uvs(mut self, uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2]) -> Self {
+        self.uv0 = uv0;
+        self.uv1 = uv1;
+        self.uv2 = uv2;
+        self.textured = 1.0;
         self
     }
 }
@@ -259,7 +287,9 @@ pub fn demo_triangles() -> Vec<Triangle> {
         [0.75, 0.73, 0.70],
     );
 
-    // Le cube, déplacé à l'intérieur de la pièce.
+    // Le cube, déplacé à l'intérieur de la pièce : un plastique brillant
+    // (F0 faible mais reflet NET — rugosité basse). C'est le reflet que
+    // le débruiteur mangeait quand la rugosité mentait.
     let (vertices, indices) = crate::mesh::cube();
     let rotation = glam::Mat3::from_rotation_y(0.55);
     let scale = 0.62;
@@ -267,13 +297,16 @@ pub fn demo_triangles() -> Vec<Triangle> {
     let place = |i: u16| position + rotation * (Vec3::from(vertices[i as usize].position) * scale);
     for tri in indices.chunks(3) {
         // `flat` : arêtes vives, c'est un cube.
-        triangles.push(Triangle::flat(
-            place(tri[0]),
-            place(tri[1]),
-            place(tri[2]),
-            vertices[tri[0] as usize].color,
-            0.06,
-        ));
+        triangles.push(
+            Triangle::flat(
+                place(tri[0]),
+                place(tri[1]),
+                place(tri[2]),
+                vertices[tri[0] as usize].color,
+                0.05,
+            )
+            .with_roughness(0.08),
+        );
     }
 
     // La géométrie visible des lampes (l'éclairage, lui, passe par
@@ -412,6 +445,8 @@ pub struct RayTracer {
     /// reconstruire le BVH quand le temps est figé (pause).
     last_scene_time: Option<f32>,
     sampler: wgpu::Sampler,
+    base_color_view: wgpu::TextureView,
+    base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
     size_dep: SizeDependent,
@@ -428,6 +463,7 @@ pub struct RayTracer {
 impl RayTracer {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
@@ -493,6 +529,49 @@ impl RayTracer {
         }
         let triangle_count = static_triangles.len()
             + characters.iter().map(|c| c.triangle_count()).sum::<usize>();
+
+        // La texture « base color » du (premier) personnage — ou un pixel
+        // blanc si aucun modèle n'en fournit : le shader échantillonne
+        // toujours, le drapeau `textured` par triangle décide de l'usage.
+        let (tex_w, tex_h, tex_data) = characters
+            .iter()
+            .find_map(|c| c.base_color.clone())
+            .unwrap_or((1, 1, vec![255u8; 4]));
+        let base_color_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("base color"),
+            size: wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // Les textures d'albedo sont encodées sRGB : le GPU décode en
+            // linéaire à l'échantillonnage, gratuitement.
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            base_color_texture.as_image_copy(),
+            &tex_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * tex_w),
+                rows_per_image: None,
+            },
+            base_color_texture.size(),
+        );
+        let base_color_view = base_color_texture.create_view(&Default::default());
+        let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sampler base color"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
 
         // Géométrie et arbre changent à chaque image (pose du squelette +
         // rebuild) : buffers de taille fixe, remplis dans render().
@@ -706,6 +785,23 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 16-17 : la texture base color et son échantillonneur.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 16,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 17,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -821,6 +917,8 @@ impl RayTracer {
             &prev_triangle_buffer,
             &order_buffer,
             &bvh_buffer,
+            &base_color_view,
+            &base_sampler,
             &sampler,
             width,
             height,
@@ -854,6 +952,8 @@ impl RayTracer {
             frame_index: 0,
             last_scene_time: None,
             sampler,
+            base_color_view,
+            base_sampler,
             compute_layout,
             blit_layout,
             size_dep,
@@ -880,6 +980,8 @@ impl RayTracer {
         prev_triangle_buffer: &wgpu::Buffer,
         order_buffer: &wgpu::Buffer,
         bvh_buffer: &wgpu::Buffer,
+        base_color_view: &wgpu::TextureView,
+        base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
@@ -912,7 +1014,7 @@ impl RayTracer {
         let view = texture.create_view(&Default::default());
 
         // Les sorties pour DLSS, à la résolution de rendu.
-        let mut aux = |label: &str, format: wgpu::TextureFormat| {
+        let aux = |label: &str, format: wgpu::TextureFormat| {
             device
                 .create_texture(&wgpu::TextureDescriptor {
                     label: Some(label),
@@ -1012,6 +1114,14 @@ impl RayTracer {
                     binding: 15,
                     resource: tri_pos_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 16,
+                    resource: wgpu::BindingResource::TextureView(base_color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 17,
+                    resource: wgpu::BindingResource::Sampler(base_sampler),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1053,6 +1163,8 @@ impl RayTracer {
             &self.prev_triangle_buffer,
             &self.order_buffer,
             &self.bvh_buffer,
+            &self.base_color_view,
+            &self.base_sampler,
             &self.sampler,
             self.width,
             self.height,

@@ -45,6 +45,7 @@ struct Channel {
 struct SkinVertex {
     position: Vec3,
     normal: Vec3,
+    uv: [f32; 2],
     joints: [u16; 4],
     weights: [f32; 4],
 }
@@ -63,6 +64,9 @@ pub struct SkinnedModel {
     /// debout sur le sol, à l'endroit demandé).
     placement: Mat4,
     albedo: [f32; 3],
+    /// La texture « base color » du modèle, décodée (largeur, hauteur,
+    /// pixels RGBA8) — None si le modèle n'en a pas.
+    pub base_color: Option<(u32, u32, Vec<u8>)>,
     // Tampons réutilisés à chaque frame (zéro allocation en régime établi).
     locals: Vec<Mat4>,
     globals: Vec<Mat4>,
@@ -170,6 +174,37 @@ impl SkinnedModel {
             .map(|m| Mat4::from_cols_array_2d(&m))
             .collect();
 
+        // La texture « base color » du premier matériau : décodée depuis
+        // le chunk binaire (JPEG/PNG). On ignore les autres cartes
+        // (normales, métal/rugosité…) pour l'instant.
+        let base_color = mesh
+            .primitives()
+            .next()
+            .and_then(|p| {
+                p.material()
+                    .pbr_metallic_roughness()
+                    .base_color_texture()
+            })
+            .and_then(|info| match info.texture().source().source() {
+                gltf::image::Source::View { view, .. } => {
+                    let start = view.offset();
+                    let bytes = &blob[start..start + view.length()];
+                    match image::load_from_memory(bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let (w, h) = rgba.dimensions();
+                            log::info!("texture base color : {w}x{h}");
+                            Some((w, h, rgba.into_raw()))
+                        }
+                        Err(err) => {
+                            log::warn!("texture base color illisible : {err}");
+                            None
+                        }
+                    }
+                }
+                gltf::image::Source::Uri { .. } => None,
+            });
+
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         for primitive in mesh.primitives() {
@@ -177,6 +212,12 @@ impl SkinnedModel {
             let base = vertices.len() as u32;
             let positions = reader.read_positions().context("positions")?;
             let normals: Vec<[f32; 3]> = reader.read_normals().context("normales")?.collect();
+            let uvs: Option<Vec<[f32; 2]>> = reader
+                .read_tex_coords(0)
+                .map(|t| t.into_f32().collect());
+            if uvs.is_none() {
+                log::warn!("pas de TEXCOORD_0 sur ce maillage — texture ignorée");
+            }
             let joints_v: Vec<[u16; 4]> = reader
                 .read_joints(0)
                 .context("influences (joints)")?
@@ -191,6 +232,7 @@ impl SkinnedModel {
                 vertices.push(SkinVertex {
                     position: Vec3::from(p),
                     normal: Vec3::from(normals[i]),
+                    uv: uvs.as_ref().map_or([0.0; 2], |u| u[i]),
                     joints: joints_v[i],
                     weights: weights[i],
                 });
@@ -216,6 +258,7 @@ impl SkinnedModel {
             indices,
             placement: Mat4::IDENTITY,
             albedo,
+            base_color,
             locals: vec![Mat4::IDENTITY; node_count],
             globals: vec![Mat4::IDENTITY; node_count],
             joint_matrices: vec![Mat4::IDENTITY; joint_count],
@@ -338,13 +381,24 @@ impl SkinnedModel {
             self.skinned.push((position, normal));
         }
 
+        // Avec une texture, l'albedo uni s'efface (blanc) : la couleur
+        // vient des UV, échantillonnés par le shader à chaque impact.
+        let textured = self.base_color.is_some();
+        let albedo = if textured { [1.0; 3] } else { self.albedo };
         for tri in self.indices.chunks_exact(3) {
             let (p0, n0) = self.skinned[tri[0] as usize];
             let (p1, n1) = self.skinned[tri[1] as usize];
             let (p2, n2) = self.skinned[tri[2] as usize];
-            out.push(Triangle::smooth(
-                p0, p1, p2, n0, n1, n2, self.albedo, 0.0, false,
-            ));
+            let mut t = Triangle::smooth(p0, p1, p2, n0, n1, n2, albedo, 0.03, false)
+                .with_roughness(0.55);
+            if textured {
+                t = t.with_uvs(
+                    self.vertices[tri[0] as usize].uv,
+                    self.vertices[tri[1] as usize].uv,
+                    self.vertices[tri[2] as usize].uv,
+                );
+            }
+            out.push(t);
         }
     }
 }

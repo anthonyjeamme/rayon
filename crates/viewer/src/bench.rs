@@ -35,7 +35,7 @@ pub fn run(width: u32, height: u32) -> Result<()> {
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
+    let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
 
     let mut frame = |i: u32| {
         let mut encoder = gpu
