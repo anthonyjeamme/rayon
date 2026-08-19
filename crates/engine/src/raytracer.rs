@@ -420,6 +420,7 @@ pub struct RayTracer {
     /// Les positions à plat (3 sommets/triangle, serrés) : l'entrée des
     /// structures d'accélération du pilote.
     blas_vertex_buffer: wgpu::Buffer,
+    blas_index_buffer: wgpu::Buffer,
     blas_size: wgpu::BlasTriangleGeometrySizeDescriptor,
     blas: wgpu::Blas,
     tlas: wgpu::Tlas,
@@ -618,11 +619,27 @@ impl RayTracer {
             usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Indices identité (0, 1, 2, …) : la géométrie est déjà à plat,
+        // mais le chemin NON indexé de wgpu (expérimental) passe un
+        // nombre de primitives FAUX au pilote (vertex_count au lieu de
+        // vertex_count/3) — le pilote lisait 3× trop de triangles, dont
+        // de la mémoire hors buffer : géométrie fantôme, découpes, flashs.
+        // Le chemin indexé, lui, compte juste. primitive_index reste égal
+        // à notre index de triangle.
+        let identity_indices: Vec<u32> = (0..(triangle_count * 3) as u32).collect();
+        let blas_index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("indices BLAS (identité)"),
+                contents: bytemuck::cast_slice(&identity_indices),
+                usage: wgpu::BufferUsages::BLAS_INPUT,
+            },
+        );
         let blas_size = wgpu::BlasTriangleGeometrySizeDescriptor {
             vertex_format: wgpu::VertexFormat::Float32x3,
             vertex_count: (triangle_count * 3) as u32,
-            index_format: None,
-            index_count: None,
+            index_format: Some(wgpu::IndexFormat::Uint32),
+            index_count: Some((triangle_count * 3) as u32),
             flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
         };
         let blas = device.create_blas(
@@ -1015,6 +1032,7 @@ impl RayTracer {
             sphere_count: spheres.len() as u32,
             triangle_count: triangle_count as u32,
             blas_vertex_buffer,
+            blas_index_buffer,
             blas_size,
             blas,
             tlas,
@@ -1492,7 +1510,21 @@ impl RayTracer {
                 .flat_map(|t| [t.v0, t.v1, t.v2])
                 .collect();
             queue.write_buffer(&self.blas_vertex_buffer, 0, bytemuck::cast_slice(&flat));
-            encoder.build_acceleration_structures(
+            // ATTENTION (appris à la dure) : la construction doit partir
+            // dans son PROPRE command buffer, soumis avant celui du rendu.
+            // Enregistrée sur le même encodeur que la passe de calcul,
+            // elle COURT avec elle (barrière manquante dans le wgpu
+            // expérimental) : les rayons traversent une structure à
+            // moitié construite — géométrie découpée en diagonale, flashs.
+            // Le BLAS d'abord, le TLAS ensuite, dans DEUX soumissions
+            // séparées : chaque frontière de soumission est une barrière
+            // totale — aucun doute possible sur l'ordre.
+            let mut blas_encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("construction BLAS"),
+                    });
+            blas_encoder.build_acceleration_structures(
                 std::iter::once(&wgpu::BlasBuildEntry {
                     blas: &self.blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
@@ -1501,15 +1533,23 @@ impl RayTracer {
                             vertex_buffer: &self.blas_vertex_buffer,
                             first_vertex: 0,
                             vertex_stride: 12,
-                            index_buffer: None,
-                            first_index: None,
+                            index_buffer: Some(&self.blas_index_buffer),
+                            first_index: Some(0),
                             transform_buffer: None,
                             transform_buffer_offset: None,
                         },
                     ]),
                 }),
-                std::iter::once(&self.tlas),
+                std::iter::empty(),
             );
+            queue.submit([blas_encoder.finish()]);
+            let mut tlas_encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("construction TLAS"),
+                    });
+            tlas_encoder.build_acceleration_structures(std::iter::empty(), std::iter::once(&self.tlas));
+            queue.submit([tlas_encoder.finish()]);
             queue.write_buffer(
                 &self.prev_triangle_buffer,
                 0,

@@ -31,6 +31,9 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--repro-resize") {
+        return bench::repro_resize();
+    }
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let (w, h) = args
             .get(pos + 1)
@@ -228,6 +231,7 @@ impl State {
         if width == 0 || height == 0 {
             return;
         }
+        log::info!("resize fenêtre : {width}x{height}");
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
