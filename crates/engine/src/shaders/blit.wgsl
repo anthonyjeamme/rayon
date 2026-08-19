@@ -27,3 +27,13 @@ fn vs_main(@builtin(vertex_index) index: u32) -> VsOut {
 fn fs_main(in: VsOut) -> @location(0) vec4f {
     return textureSample(src_tex, src_sampler, in.uv);
 }
+
+// Variante pour une source HDR linéaire (la sortie de DLSS) : le tone
+// mapping se fait ici, après l'upscaling.
+@fragment
+fn fs_tonemap(in: VsOut) -> @location(0) vec4f {
+    let hdr = textureSample(src_tex, src_sampler, in.uv).rgb;
+    let v = hdr * 0.8; // exposition — même valeur que dans raytrace.wgsl
+    let mapped = clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+    return vec4f(mapped, 1.0);
+}

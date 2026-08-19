@@ -8,7 +8,7 @@ use engine::gpu::GpuContext;
 use engine::offscreen::{render_to_rgba, OffscreenMode};
 
 pub fn capture(path: &str, width: u32, height: u32, mode: OffscreenMode) -> Result<()> {
-    let gpu = pollster::block_on(GpuContext::new(Some(&crate::dlss_config())))?;
+    let gpu = pollster::block_on(GpuContext::new(true))?;
     let camera = Camera::default_orbit();
     // Temps figé : la capture est déterministe, donc comparable.
     let pixels = render_to_rgba(&gpu, mode, width, height, &camera, 0.8)?;

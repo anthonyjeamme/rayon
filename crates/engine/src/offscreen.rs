@@ -96,7 +96,7 @@ pub fn render_to_rgba_with_spp(
                 OffscreenMode::WhiteFurnace => raytracer.furnace = true,
                 _ => {}
             }
-            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs, false);
+            raytracer.render(gpu, &mut encoder, &view, camera, time_secs, false);
         }
     }
 

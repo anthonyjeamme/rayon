@@ -1,0 +1,58 @@
+# VENDORISÉ depuis crates.io (dlss_wgpu 1.0.1, MIT OR Apache-2.0,
+# https://github.com/bevyengine/dlss_wgpu) avec deux corrections pour le
+# SDK DLSS 310.7.0 (structs NGX agrandies depuis le 310.4.0 d'origine).
+# À supprimer au profit de la crate officielle lors du passage à wgpu 30+.
+
+[package]
+edition = "2024"
+name = "dlss_wgpu"
+version = "1.0.1"
+build = "build.rs"
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Adds support for using DLSS with wgpu"
+documentation = "https://docs.rs/dlss_wgpu"
+readme = "README.md"
+categories = [
+    "graphics",
+    "rendering",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/bevyengine/dlss_wgpu"
+
+[features]
+debug_overlay = []
+mock = []
+
+[lib]
+name = "dlss_wgpu"
+path = "src/lib.rs"
+
+[dependencies.ash]
+version = "0.38"
+
+[dependencies.bitflags]
+version = "2"
+
+[dependencies.glam]
+version = "0.30"
+
+[dependencies.thiserror]
+version = "2"
+
+[dependencies.uuid]
+version = "1"
+
+[dependencies.wgpu]
+version = "26"
+features = ["vulkan"]
+default-features = false
+
+[build-dependencies.bindgen]
+version = "0.72"
+
+[build-dependencies.cc]
+version = "1"

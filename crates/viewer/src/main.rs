@@ -19,21 +19,9 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 use engine::camera::Camera;
-use engine::gpu::{DlssConfig, GpuContext};
+use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
 use engine::raytracer::RayTracer;
-
-/// Chemins DLSS de ce poste de travail (SDK vendorisé dans le dépôt).
-fn dlss_config() -> DlssConfig {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .components()
-        .collect::<std::path::PathBuf>();
-    DlssConfig {
-        dll_dir: root.join(r"third_party\dlss\lib\Windows_x86_64\rel"),
-        log_dir: root.join(r"target\ngx-logs"),
-    }
-}
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -83,6 +71,8 @@ struct State {
     /// fond, l'image converge vers l'étalon.
     anim_time: f32,
     paused: bool,
+    /// DLSS Super Resolution demandé (touche D).
+    dlss_wanted: bool,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
     frames: u32,
@@ -115,10 +105,20 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
-                match event.logical_key {
+                match &event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     // Espace : pause. La scène se fige, l'image converge.
                     Key::Named(NamedKey::Space) => state.paused = !state.paused,
+                    // D : DLSS Super Resolution.
+                    Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                        state.dlss_wanted = !state.dlss_wanted;
+                        state.dlss_wanted = state.raytracer.set_dlss(
+                            &state.gpu.device,
+                            &state.gpu.queue,
+                            state.gpu.dlss.as_ref(),
+                            state.dlss_wanted,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -144,7 +144,7 @@ impl State {
 
         // `block_on` : wgpu est async, mais au démarrage on peut simplement
         // attendre — il n'y a rien d'autre à faire tant que le GPU n'est pas là.
-        let gpu = pollster::block_on(GpuContext::new(Some(&dlss_config())))?;
+        let gpu = pollster::block_on(GpuContext::new(true))?;
         let surface = gpu.instance.create_surface(window.clone())?;
 
         // Le format de pixels que l'écran attend. On préfère un format sRGB :
@@ -174,7 +174,11 @@ impl State {
         };
         surface.configure(&gpu.device, &config);
 
-        let raytracer = RayTracer::new(&gpu.device, format, config.width, config.height);
+        let mut raytracer = RayTracer::new(&gpu.device, format, config.width, config.height);
+        // DLSS Super Resolution : actif d'entrée si la machine le permet
+        // (touche D pour basculer).
+        let dlss_wanted =
+            raytracer.set_dlss(&gpu.device, &gpu.queue, gpu.dlss.as_ref(), true);
 
         window.request_redraw();
         Ok(Self {
@@ -186,6 +190,7 @@ impl State {
             camera: Camera::default_orbit(),
             anim_time: 0.0,
             paused: false,
+            dlss_wanted,
             last_frame: std::time::Instant::now(),
             frames: 0,
             last_report: std::time::Instant::now(),
@@ -202,6 +207,14 @@ impl State {
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
         self.raytracer.resize(&self.gpu.device, width, height);
+        if self.dlss_wanted {
+            self.dlss_wanted = self.raytracer.set_dlss(
+                &self.gpu.device,
+                &self.gpu.queue,
+                self.gpu.dlss.as_ref(),
+                true,
+            );
+        }
     }
 
     fn render(&mut self) {
@@ -236,7 +249,7 @@ impl State {
             self.anim_time += dt;
         }
         self.raytracer.render(
-            &self.gpu.queue,
+            &self.gpu,
             &mut encoder,
             &view,
             &self.camera,
@@ -256,10 +269,16 @@ impl State {
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (Espace : pause + convergence)"
+                " (Espace : pause, D : DLSS)"
+            };
+            let dlss = if self.raytracer.dlss_active() {
+                let (rw, rh) = self.raytracer.render_resolution();
+                format!(" — DLSS SR {rw}x{rh}→{}x{}", self.config.width, self.config.height)
+            } else {
+                String::new()
             };
             self.window.set_title(&format!(
-                "rayon — path tracing — {ms:.1} ms/image ({:.0} fps){mode}",
+                "rayon — path tracing — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
                 1000.0 / ms
             ));
             self.frames = 0;

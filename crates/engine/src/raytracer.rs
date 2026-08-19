@@ -148,11 +148,39 @@ struct RtUniforms {
     samples_per_frame: u32,
     reset: u32,
     furnace: u32,
+    jitter: [f32; 2],
+    near: f32,
+    far: f32,
+    jitter_fixed: u32,
+    _pad: [u32; 3],
+}
+
+/// Les ressources qui dépendent de la résolution de RENDU : recréées à
+/// chaque changement de taille ou de mode DLSS.
+struct SizeDependent {
+    compute_bind_group: wgpu::BindGroup,
+    blit_bind_group: wgpu::BindGroup,
+    hdr_view: wgpu::TextureView,
+    depth_view: wgpu::TextureView,
+    mv_view: wgpu::TextureView,
+}
+
+/// DLSS Super Resolution actif : le path tracer rend en basse résolution,
+/// DLSS reconstruit l'image à la résolution d'affichage.
+struct DlssSr {
+    context: dlss_wgpu::super_resolution::DlssSuperResolution,
+    output_view: wgpu::TextureView,
+    output_blit_bind_group: wgpu::BindGroup,
+    /// Première image après (ré)activation : DLSS doit oublier son
+    /// historique temporel.
+    reset_history: bool,
 }
 
 pub struct RayTracer {
     compute_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
+    /// Blit avec tone mapping : pour la sortie HDR de DLSS.
+    tonemap_blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
     triangle_buffer: wgpu::Buffer,
@@ -187,11 +215,15 @@ pub struct RayTracer {
     sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
-    // Dépendent de la taille de l'image : recréés au resize.
-    compute_bind_group: wgpu::BindGroup,
-    blit_bind_group: wgpu::BindGroup,
+    size_dep: SizeDependent,
+    /// Résolution de RENDU du path tracer (= l'affichage, sauf en DLSS
+    /// où elle est plus basse — c'est tout l'intérêt).
     width: u32,
     height: u32,
+    /// Résolution d'affichage (la fenêtre ou la capture).
+    display_width: u32,
+    display_height: u32,
+    dlss: Option<DlssSr>,
 }
 
 impl RayTracer {
@@ -337,6 +369,38 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // Les sorties pour DLSS : couleur HDR, profondeur, motion vectors.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        // rg16float n'est pas un format de storage WebGPU.
+                        format: wgpu::TextureFormat::Rg32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -411,8 +475,36 @@ impl RayTracer {
             multiview: None,
             cache: None,
         });
+        // Le même triangle plein écran, mais avec tone mapping (pour la
+        // sortie HDR de DLSS).
+        let tonemap_blit_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("pipeline blit tonemap"),
+                layout: Some(&blit_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &blit_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &blit_shader,
+                    entry_point: Some("fs_tonemap"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_format,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
 
-        let (compute_bind_group, blit_bind_group) = Self::create_size_dependent(
+        let size_dep = Self::create_size_dependent(
             device,
             &compute_layout,
             &blit_layout,
@@ -428,6 +520,7 @@ impl RayTracer {
         Self {
             compute_pipeline,
             blit_pipeline,
+            tonemap_blit_pipeline,
             uniform_buffer,
             sphere_buffer,
             triangle_buffer,
@@ -446,10 +539,12 @@ impl RayTracer {
             sampler,
             compute_layout,
             blit_layout,
-            compute_bind_group,
-            blit_bind_group,
+            size_dep,
             width,
             height,
+            display_width: width,
+            display_height: height,
+            dlss: None,
         }
     }
 
@@ -467,7 +562,7 @@ impl RayTracer {
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
-    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+    ) -> SizeDependent {
         // L'accumulateur : un vec4f par pixel (rgb = somme, a = compte).
         // Créé à zéro par wgpu — l'accumulation démarre proprement.
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -494,6 +589,30 @@ impl RayTracer {
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
+
+        // Les sorties pour DLSS, à la résolution de rendu.
+        let mut aux = |label: &str, format: wgpu::TextureFormat| {
+            device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: width.max(1),
+                        height: height.max(1),
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+                .create_view(&Default::default())
+        };
+        let hdr_view = aux("couleur HDR (entrée DLSS)", wgpu::TextureFormat::Rgba16Float);
+        let depth_view = aux("profondeur (entrée DLSS)", wgpu::TextureFormat::R32Float);
+        let mv_view = aux("motion vectors (entrée DLSS)", wgpu::TextureFormat::Rg32Float);
 
         let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bind group raytracer"),
@@ -523,6 +642,18 @@ impl RayTracer {
                     binding: 5,
                     resource: accum_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(&mv_view),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -539,13 +670,17 @@ impl RayTracer {
                 },
             ],
         });
-        (compute_bind_group, blit_bind_group)
+        SizeDependent {
+            compute_bind_group,
+            blit_bind_group,
+            hdr_view,
+            depth_view,
+            mv_view,
+        }
     }
 
-    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
-        self.width = width;
-        self.height = height;
-        let (compute_bg, blit_bg) = Self::create_size_dependent(
+    fn rebuild_size_dependent(&mut self, device: &wgpu::Device) {
+        self.size_dep = Self::create_size_dependent(
             device,
             &self.compute_layout,
             &self.blit_layout,
@@ -554,11 +689,132 @@ impl RayTracer {
             &self.triangle_buffer,
             &self.bvh_buffer,
             &self.sampler,
-            width,
-            height,
+            self.width,
+            self.height,
         );
-        self.compute_bind_group = compute_bg;
-        self.blit_bind_group = blit_bg;
+    }
+
+    /// Changement de taille d'affichage. Désactive DLSS (sa feature est
+    /// liée aux résolutions) : l'appelant le réactive s'il le veut.
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.display_width = width;
+        self.display_height = height;
+        self.width = width;
+        self.height = height;
+        self.dlss = None;
+        self.rebuild_size_dependent(device);
+    }
+
+    /// DLSS Super Resolution actif ?
+    pub fn dlss_active(&self) -> bool {
+        self.dlss.is_some()
+    }
+
+    /// La résolution de rendu du path tracer.
+    pub fn render_resolution(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Active ou coupe DLSS Super Resolution. Retourne l'état effectif.
+    pub fn set_dlss(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        runtime: Option<&crate::gpu::DlssRuntime>,
+        enable: bool,
+    ) -> bool {
+        if !enable || self.dlss.is_some() {
+            if !enable && self.dlss.is_some() {
+                // Retour au rendu pleine résolution.
+                self.dlss = None;
+                self.width = self.display_width;
+                self.height = self.display_height;
+                self.rebuild_size_dependent(device);
+            }
+            return self.dlss.is_some();
+        }
+        let Some(runtime) = runtime.filter(|r| r.super_resolution_supported) else {
+            log::warn!("DLSS SR indisponible sur ce device");
+            return false;
+        };
+
+        let display = glam::UVec2::new(self.display_width, self.display_height);
+        let context = match dlss_wgpu::super_resolution::DlssSuperResolution::new(
+            display,
+            dlss_wgpu::DlssPerfQualityMode::Auto,
+            // Couleur HDR linéaire, motion vectors à la résolution de rendu,
+            // exposition gérée par DLSS.
+            dlss_wgpu::DlssFeatureFlags::HighDynamicRange
+                | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors
+                | dlss_wgpu::DlssFeatureFlags::AutoExposure,
+            std::sync::Arc::clone(&runtime.sdk),
+            device,
+            queue,
+        ) {
+            Ok(context) => context,
+            Err(err) => {
+                log::error!("création de la feature DLSS SR : {err}");
+                return false;
+            }
+        };
+
+        let render_res = context.render_resolution();
+        log::info!(
+            "DLSS SR actif : rendu {}x{} → affichage {}x{}",
+            render_res.x,
+            render_res.y,
+            display.x,
+            display.y
+        );
+
+        // La sortie de DLSS : pleine résolution, écrite par DLSS
+        // (storage) puis affichée par le blit avec tone mapping.
+        let output_view = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("sortie DLSS"),
+                size: wgpu::Extent3d {
+                    width: display.x,
+                    height: display.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                // COPY_DST : NGX efface cette image en interne (bug connu
+                // du SDK) — sans ce flag, la validation Vulkan proteste.
+                usage: wgpu::TextureUsages::STORAGE_BINDING
+                    | wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let output_blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bind group blit sortie DLSS"),
+            layout: &self.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&output_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+            ],
+        });
+
+        // Le path tracer passe en basse résolution.
+        self.width = render_res.x;
+        self.height = render_res.y;
+        self.rebuild_size_dependent(device);
+        self.dlss = Some(DlssSr {
+            context,
+            output_view,
+            output_blit_bind_group,
+            reset_history: true,
+        });
+        true
     }
 
     /// Dessine une image. `accumulate: false` = image indépendante (scène
@@ -566,13 +822,17 @@ impl RayTracer {
     /// bruit fond à mesure que les échantillons s'empilent.
     pub fn render(
         &mut self,
-        queue: &wgpu::Queue,
+        gpu: &crate::gpu::GpuContext,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         camera: &Camera,
         time_secs: f32,
         accumulate: bool,
     ) {
+        let queue = &gpu.queue;
+        // En pause (accumulation), DLSS est court-circuité : l'image qui
+        // converge est l'étalon, elle reste pure.
+        let dlss_this_frame = self.dlss.is_some() && !accumulate;
         // --- L'animation du personnage ----------------------------------
         // 1. Poser le squelette au temps t et skinner les sommets (CPU) ;
         // 2. Reconstruire le BVH sur la scène complète ;
@@ -604,6 +864,16 @@ impl RayTracer {
         let half_h = (camera.fov_y_deg.to_radians() * 0.5).tan();
         let half_w = half_h * self.width as f32 / self.height.max(1) as f32;
 
+        // Le jitter sous-pixel : imposé par DLSS quand il est actif (il
+        // doit connaître le décalage pour recombiner les images).
+        let jitter = if dlss_this_frame {
+            let d = self.dlss.as_ref().unwrap();
+            d.context
+                .suggested_jitter(self.frame_index, glam::UVec2::new(self.width, self.height))
+        } else {
+            glam::Vec2::ZERO
+        };
+
         let uniforms = RtUniforms {
             eye: camera.eye.to_array(),
             time: time_secs,
@@ -620,6 +890,11 @@ impl RayTracer {
             samples_per_frame: self.samples_per_frame,
             reset: !accumulate as u32,
             furnace: self.furnace as u32,
+            jitter: jitter.to_array(),
+            near: camera.near,
+            far: camera.far,
+            jitter_fixed: dlss_this_frame as u32,
+            _pad: [0; 3],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -630,11 +905,40 @@ impl RayTracer {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.compute_pipeline);
-            pass.set_bind_group(0, &self.compute_bind_group, &[]);
+            pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
 
-        // Passe 2 : la recopie plein écran vers la cible.
+        // Passe 2 (mode DLSS) : la reconstruction. DLSS lit couleur HDR,
+        // profondeur et motion vectors en basse résolution, et écrit
+        // l'image pleine résolution.
+        let mut blit_from_dlss = false;
+        if dlss_this_frame {
+            let dlss = self.dlss.as_mut().unwrap();
+            let params = dlss_wgpu::super_resolution::DlssSuperResolutionRenderParameters {
+                color: &self.size_dep.hdr_view,
+                depth: &self.size_dep.depth_view,
+                motion_vectors: &self.size_dep.mv_view,
+                exposure: dlss_wgpu::super_resolution::DlssSuperResolutionExposure::Automatic,
+                bias: None,
+                dlss_output: &dlss.output_view,
+                reset: dlss.reset_history,
+                jitter_offset: jitter,
+                partial_texture_size: Some(glam::UVec2::new(self.width, self.height)),
+                motion_vector_scale: None,
+            };
+            match dlss.context.render(params, encoder, &gpu.adapter) {
+                Ok(()) => {
+                    dlss.reset_history = false;
+                    blit_from_dlss = true;
+                }
+                Err(err) => log::error!("évaluation DLSS : {err}"),
+            }
+        }
+
+        // Passe 3 : la recopie plein écran vers la cible — depuis la
+        // sortie DLSS (HDR, tone mapping au passage) ou depuis l'image
+        // du path tracer (déjà tone mappée).
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("passe blit"),
@@ -651,8 +955,14 @@ impl RayTracer {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.blit_pipeline);
-            pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            if blit_from_dlss {
+                let dlss = self.dlss.as_ref().unwrap();
+                pass.set_pipeline(&self.tonemap_blit_pipeline);
+                pass.set_bind_group(0, &dlss.output_blit_bind_group, &[]);
+            } else {
+                pass.set_pipeline(&self.blit_pipeline);
+                pass.set_bind_group(0, &self.size_dep.blit_bind_group, &[]);
+            }
             pass.draw(0..3, 0..1);
         }
     }

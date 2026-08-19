@@ -44,7 +44,7 @@ fn raytraced_reference() {
 /// qu'elle attrape produit des images belles et fausses.
 #[test]
 fn white_furnace() {
-    let gpu = pollster::block_on(GpuContext::new(None)).expect("connexion GPU");
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();
     let pixels = render_to_rgba(&gpu, OffscreenMode::WhiteFurnace, WIDTH, HEIGHT, &camera, TIME)
         .expect("rendu four blanc");
@@ -86,7 +86,7 @@ fn bvh_matches_brute_force() {
     // triangles pour CHAQUE rayon — au-delà, Windows tue le GPU (TDR).
     // L'égalité se vérifie aussi bien sur 160×90 que sur du 4K.
     let render_small = |mode: OffscreenMode| -> image::RgbaImage {
-        let gpu = pollster::block_on(GpuContext::new(None)).expect("connexion GPU");
+        let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
         let camera = Camera::default_orbit();
         let pixels =
             engine::offscreen::render_to_rgba_with_spp(&gpu, mode, 160, 90, &camera, TIME, 1)
@@ -128,7 +128,7 @@ fn reference_path(name: &str) -> PathBuf {
 }
 
 fn render(mode: OffscreenMode) -> image::RgbaImage {
-    let gpu = pollster::block_on(GpuContext::new(None)).expect("connexion GPU");
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();
     let pixels =
         render_to_rgba(&gpu, mode, WIDTH, HEIGHT, &camera, TIME).expect("rendu hors écran");
@@ -166,15 +166,15 @@ fn check_against_reference(name: &str, mode: OffscreenMode) {
     let ratio = differing as f64 / (WIDTH * HEIGHT) as f64;
 
     if ratio > MAX_DIFFERING_RATIO {
-        let failure_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/golden-failures");
+        let failure_dir =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
         std::fs::create_dir_all(&failure_dir).unwrap();
         let failure_path = failure_dir.join(format!("{name}.png"));
         actual.save(&failure_path).unwrap();
         panic!(
             "l'image « {name} » a changé : {differing} pixels différents ({:.3} %). \
-             Obtenue : {} — référence : {}. Si le changement est voulu, \
-             régénère avec BLESS=1.",
+             Obtenue : {} — référence : {}. Si le changement est voulu, régénère \
+             avec bless_references.",
             ratio * 100.0,
             failure_path.display(),
             ref_path.display()

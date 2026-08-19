@@ -34,6 +34,16 @@ struct RtUniforms {
     // soleil → l'image DOIT être un blanc uniforme exact. Plus sombre =
     // énergie perdue, plus clair = énergie inventée.
     furnace: u32,
+    // Le jitter sous-pixel imposé (mode DLSS) : DLSS doit CONNAÎTRE le
+    // décalage appliqué à la caméra — on utilise donc le sien plutôt que
+    // notre hasard. jitter_fixed = 1 l'active.
+    jitter: vec2f,
+    near: f32,
+    far: f32,
+    jitter_fixed: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -71,6 +81,13 @@ struct BvhNode {
 // En flottants 32 bits — 256 niveaux ne suffiraient pas pour moyenner
 // des milliers d'images.
 @group(0) @binding(5) var<storage, read_write> accum: array<vec4f>;
+
+// Les sorties pour DLSS : la couleur AVANT tone mapping (linéaire HDR),
+// la profondeur du premier impact, et les motion vectors (le déplacement
+// écran de chaque pixel — zéro pour l'instant : caméra fixe).
+@group(0) @binding(6) var out_hdr: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(7) var out_depth: texture_storage_2d<r32float, write>;
+@group(0) @binding(8) var out_mv: texture_storage_2d<rg32float, write>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -386,15 +403,37 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
 
     var sample_sum = vec3f(0.0);
     for (var s = 0u; s < u.samples_per_frame; s++) {
-        // Le rayon part d'un point aléatoire DANS le pixel (et pas de son
-        // centre) : en accumulant, les bords d'objets se lissent —
-        // l'anti-aliasing tombe gratuitement du Monte-Carlo.
-        let jx = rand(&state);
-        let jy = rand(&state);
+        // Le rayon part d'un point décalé DANS le pixel (pas son centre) :
+        // aléatoire pour l'accumulation (anti-aliasing gratuit), ou imposé
+        // par DLSS qui a besoin de connaître le décalage exact.
+        var jx = rand(&state);
+        var jy = rand(&state);
+        if u.jitter_fixed == 1u {
+            jx = 0.5 + u.jitter.x;
+            jy = 0.5 + u.jitter.y;
+        }
         let px = (f32(gid.x) + jx) / f32(u.size.x) * 2.0 - 1.0;
         let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
         let rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
         sample_sum += trace_path(u.eye, rd, &state);
+    }
+
+    // Le mini G-buffer pour DLSS : profondeur du premier impact (au
+    // format « depth buffer » standard [0,1]) et motion vectors (zéro :
+    // la caméra ne bouge pas encore — l'alien filera, avec du ghosting,
+    // jusqu'aux vrais motion vectors).
+    {
+        let cx = (f32(gid.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
+        let cy = 1.0 - (f32(gid.y) + 0.5) / f32(u.size.y) * 2.0;
+        let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
+        let prim = intersect_scene(u.eye, rd0);
+        var view_z = u.far;
+        if prim.ok {
+            view_z = clamp(prim.t * dot(rd0, u.forward), u.near, u.far);
+        }
+        let depth = (u.far * (view_z - u.near)) / (view_z * (u.far - u.near));
+        textureStore(out_depth, vec2i(i32(gid.x), i32(gid.y)), vec4f(depth, 0.0, 0.0, 0.0));
+        textureStore(out_mv, vec2i(i32(gid.x), i32(gid.y)), vec4f(0.0));
     }
 
     // Accumulation : rgb = somme, a = nombre d'échantillons.
@@ -405,6 +444,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     accum[pixel_index] = total;
 
     let mean = total.rgb / max(total.a, 1.0);
+    // La version linéaire HDR (pré-tone mapping) : c'est elle que DLSS veut.
+    textureStore(out_hdr, vec2i(i32(gid.x), i32(gid.y)), vec4f(mean, 1.0));
     // Le four blanc se mesure en linéaire : pas de tone mapping.
     let out = select(tonemap(mean), clamp(mean, vec3f(0.0), vec3f(1.0)), u.furnace == 1u);
     textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(out, 1.0));

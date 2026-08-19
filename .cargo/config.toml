@@ -1,0 +1,10 @@
+# Variables d'environnement de build.
+[env]
+# Le SDK DLSS vendorisé (voir scripts/setup-dlss.ps1) : dlss_wgpu génère
+# ses bindings dessus à la compilation. Chemin rendu absolu par cargo.
+# `force` : prime sur un éventuel DLSS_SDK global de la machine — le build
+# du dépôt doit être reproductible.
+DLSS_SDK = { value = "third_party/dlss", relative = true, force = true }
+# bindgen (libclang) ne retrouve seul ni ses en-têtes intégrés (stddef.h…)
+# ni ceux du CRT Windows (wchar.h…) sur cette machine : on lui donne tout.
+BINDGEN_EXTRA_CLANG_ARGS = "-isystem \"C:\\Program Files\\LLVM\\lib\\clang\\21\\include\" -isystem \"E:\\Windows Kits\\10\\Include\\10.0.22000.0\\ucrt\" -isystem \"E:\\Installations\\Microsoft Visual Studio\\2022\\Community\\VC\\Tools\\MSVC\\14.35.32215\\include\" -isystem \"E:\\Windows Kits\\10\\Include\\10.0.22000.0\\um\" -isystem \"E:\\Windows Kits\\10\\Include\\10.0.22000.0\\shared\""
