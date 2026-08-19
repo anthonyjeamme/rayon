@@ -121,12 +121,6 @@ pub fn demo_triangles() -> Vec<Triangle> {
     triangles
 }
 
-/// Le personnage de démonstration, embarqué dans le binaire : CesiumMan,
-/// le modèle de test standard du format glTF (un bonhomme qui marche).
-/// C'est la même technologie qu'un export Mixamo — pour essayer un autre
-/// modèle, convertir en .glb et remplacer le fichier dans assets/.
-const CHARACTER_GLB: &[u8] = include_bytes!("../../../assets/CesiumMan.glb");
-
 /// Les sphères de la scène. Vide pour l'instant : la vedette est le
 /// personnage. (Le chemin analytique reste en place, prêt à resservir.)
 pub fn demo_scene() -> Vec<Sphere> {
@@ -220,23 +214,16 @@ impl RayTracer {
             },
         );
         let static_triangles = demo_triangles();
-        let mut characters = vec![crate::skinned::SkinnedModel::from_glb(
-            CHARACTER_GLB,
-            1.9,
-            [0.80, 0.55, 0.40],
-            glam::Vec3::new(-1.2, -1.0, 0.2),
-            std::f32::consts::PI, // CesiumMan regarde -Z : demi-tour
-        )
-        .expect("modèle embarqué invalide")];
-        // Les modèles de l'utilisateur, trop lourds pour git : chargés
-        // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
+        // Le modèle de l'utilisateur, trop lourd pour git : chargé depuis
+        // le disque s'il est là, ignoré (en le disant) sinon.
+        let mut characters = Vec::new();
         let alien_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/Alien.glb");
         match std::fs::read(alien_path) {
             Ok(bytes) => match crate::skinned::SkinnedModel::from_glb(
                 &bytes,
                 2.4,
                 [0.55, 0.80, 0.50],
-                glam::Vec3::new(1.4, -1.0, -0.4),
+                glam::Vec3::new(0.0, -1.0, 0.0),
                 0.0, // les exports Mixamo regardent déjà +Z
             ) {
                 Ok(model) => characters.push(model),
