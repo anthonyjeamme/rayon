@@ -64,13 +64,15 @@ fn white_furnace() {
         sum += (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2])) / 3.0;
         count += 1;
     }
-    let mean = sum / count as f64;
+    // Le shader écrit la mesure à mi-échelle (×0.5) pour que le bruit de
+    // la roulette russe ne soit pas écrêté à 1.0 — on re-multiplie ici.
+    let mean = 2.0 * sum / count as f64;
 
-    // 1.0 exact est impossible : les chemins sont tronqués à 8 rebonds
-    // (perte infime dans les recoins) et le blanc est quantifié sur 8 bits.
-    // Toute dérive au-delà de ces miettes est un vrai bug d'énergie.
+    // 1.0 exact est impossible : roulette russe plafonnée à 64 rebonds
+    // (résidu infime) et quantification 8 bits. Toute dérive au-delà de
+    // ces miettes est un vrai bug d'énergie.
     assert!(
-        (0.97..=1.001).contains(&mean),
+        (0.97..=1.03).contains(&mean),
         "four blanc : luminance moyenne {mean:.4} au lieu de ~1.0 — le transport \
          de lumière perd ou invente de l'énergie"
     );

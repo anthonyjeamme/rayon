@@ -44,7 +44,7 @@ struct RtUniforms {
     // 1 = profondeur linéaire (distance caméra, pour DLSS Ray
     // Reconstruction), 0 = profondeur « hardware » [0,1] (pour DLSS SR).
     depth_linear: u32,
-    _pad1: u32,
+    light_count: u32,
     _pad2: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
@@ -68,6 +68,8 @@ struct Triangle {
     n2: vec3f,
     albedo: vec3f,
     reflectivity: f32,
+    // Lumière émise (les lampes). Zéro = surface ordinaire.
+    emission: vec3f,
 };
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 
@@ -105,6 +107,15 @@ struct BvhNode {
 @group(0) @binding(11) var out_normal_rough: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var out_diffuse: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(13) var out_specular: texture_storage_2d<rgba8unorm, write>;
+
+// Les lampes rectangulaires, pour l'échantillonnage direct des sources.
+struct QuadLight {
+    corner: vec3f,
+    edge1: vec3f,
+    edge2: vec3f,
+    emission: vec3f,
+};
+@group(0) @binding(14) var<storage, read> lights: array<QuadLight>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -190,6 +201,7 @@ struct Hit {
     normal: vec3f,
     albedo: vec3f,
     reflectivity: f32,
+    emission: vec3f,
     // Pour les motion vectors : QUEL triangle, et OÙ dessus (barycentrique).
     // -1 = pas un triangle (sol, sphère, ciel).
     tri: i32,
@@ -274,6 +286,7 @@ fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
         (*best).normal = n;
         (*best).albedo = tri.albedo;
         (*best).reflectivity = tri.reflectivity;
+        (*best).emission = tri.emission;
         (*best).tri = i32(index);
         (*best).bu = h.u;
         (*best).bv = h.v;
@@ -285,6 +298,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.ok = false;
     best.t = 1e30;
     best.tri = -1;
+    best.emission = vec3f(0.0);
 
     for (var i = 0u; i < u.sphere_count; i++) {
         let center = sphere_center(i);
@@ -296,6 +310,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = normalize(p - center);
             best.albedo = spheres[i].albedo;
             best.reflectivity = spheres[i].reflectivity;
+            best.emission = vec3f(0.0);
+            best.tri = -1;
         }
     }
 
@@ -344,6 +360,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let checker = (i32(floor(p.x)) + i32(floor(p.z))) % 2;
         best.albedo = select(vec3f(0.85), vec3f(0.25), checker == 0);
         best.reflectivity = 0.08;
+        best.emission = vec3f(0.0);
+        best.tri = -1;
     }
     return best;
 }
@@ -362,14 +380,32 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     var rd = rd_in;
     var radiance = vec3f(0.0);
     var throughput = vec3f(1.0);
-    // Le four blanc rebondit plus longtemps : tronquer des chemins, c'est
+    // Le four blanc rebondit longtemps : tronquer des chemins, c'est
     // perdre de l'énergie — précisément ce que ce test doit détecter.
-    let max_bounces = select(3u, 8u, u.furnace == 1u);
+    // Le plafond à 64 n'est presque jamais atteint : la roulette russe
+    // (plus bas) termine les chemins AVANT, sans biais.
+    let max_bounces = select(3u, 64u, u.furnace == 1u);
+    // Les lampes sont déjà comptées par l'échantillonnage direct : un
+    // rebond DIFFUS qui les touche « par hasard » ne doit pas les recompter
+    // (double comptage = énergie inventée). Seuls les rayons dont le
+    // DERNIER rebond est caméra ou miroir les voient directement (le
+    // miroir, lui, ne sait pas viser une lampe — pas d'échantillonnage).
+    var last_bounce_specular = true;
 
     for (var bounce = 0u; bounce < max_bounces; bounce++) {
         let hit = intersect_scene(ro, rd);
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
+            break;
+        }
+
+        // Une lampe : elle émet, elle n'a pas de matière. (Sauf en mode
+        // four blanc, où elle redevient une surface blanche ordinaire —
+        // sinon elle absorberait des chemins et fausserait la mesure.)
+        if u.furnace == 0u && hit.emission.r + hit.emission.g + hit.emission.b > 0.0 {
+            if last_bounce_specular {
+                radiance += throughput * hit.emission;
+            }
             break;
         }
 
@@ -386,14 +422,44 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             n = -n; // toujours face au rayon (surfaces vues de derrière)
         }
 
-        // Lumière directe : un rayon vers un point aléatoire du disque
-        // solaire. Le tirage aléatoire EST la pénombre : au bord d'une
-        // ombre, une partie des tirages voit le soleil, l'autre non.
+        // Lumière directe, en deux familles de sources (hors four blanc) :
         if u.furnace == 0u {
+            // 1. Le soleil : un rayon vers un point aléatoire de son
+            //    disque. Le tirage EST la pénombre.
             let sun_dir = sample_sun_dir(state);
             let n_dot_l = dot(n, sun_dir);
             if n_dot_l > 0.0 && !occluded(p, n, sun_dir) {
                 radiance += throughput * albedo * SUN_ENERGY * n_dot_l;
+            }
+
+            // 2. Les lampes : on en tire UNE au sort, un point au hasard
+            //    sur sa surface, et un rayon d'ombre vers ce point.
+            //    Contribution = émission × BRDF × géométrie / probabilité
+            //    du tirage (1 / (aire × nb de lampes)).
+            if u.light_count > 0u {
+                let li = min(u32(rand(state) * f32(u.light_count)), u.light_count - 1u);
+                let light = lights[li];
+                let lp = light.corner + light.edge1 * rand(state) + light.edge2 * rand(state);
+                let cross_e = cross(light.edge1, light.edge2);
+                let area = length(cross_e);
+                let light_n = cross_e / max(area, 1e-6);
+
+                let to_light = lp - p;
+                let dist = length(to_light);
+                let ldir = to_light / max(dist, 1e-6);
+                let cos_surface = dot(n, ldir);
+                // La lampe éclaire des deux côtés (abs) — panneau lumineux.
+                let cos_light = abs(dot(light_n, ldir));
+                if cos_surface > 0.0 && cos_light > 0.0 {
+                    let shadow = intersect_scene(p + n * SHADOW_BIAS, ldir);
+                    // Visible si rien AVANT la lampe (la lampe elle-même
+                    // compte comme atteinte).
+                    if !shadow.ok || shadow.t >= dist - 2.0 * SHADOW_BIAS {
+                        let geometry = cos_surface * cos_light / max(dist * dist, 1e-4);
+                        radiance += throughput * (albedo / 3.14159265)
+                            * light.emission * geometry * area * f32(u.light_count);
+                    }
+                }
             }
         }
 
@@ -402,11 +468,24 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // en moyenne, chaque lobe reçoit exactement sa part).
         if rand(state) < reflectivity {
             rd = reflect(rd, n); // miroir : l'énergie file, sans teinte
+            last_bounce_specular = true;
         } else {
             throughput *= albedo; // mat : la surface absorbe le reste
             rd = cosine_hemisphere(n, state);
+            last_bounce_specular = false;
         }
         ro = p + n * SHADOW_BIAS;
+
+        // La roulette russe (mode four blanc) : au-delà de 8 rebonds, un
+        // chemin est tué avec 5 % de chances — et les survivants sont
+        // amplifiés d'autant. L'espérance est EXACTE : on coupe le calcul
+        // sans perdre d'énergie, seulement en ajoutant un peu de variance.
+        if u.furnace == 1u && bounce >= 8u {
+            if rand(state) > 0.95 {
+                break;
+            }
+            throughput /= 0.95;
+        }
     }
     return radiance;
 }
@@ -533,7 +612,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let mean = total.rgb / max(total.a, 1.0);
     // La version linéaire HDR (pré-tone mapping) : c'est elle que DLSS veut.
     textureStore(out_hdr, vec2i(i32(gid.x), i32(gid.y)), vec4f(mean, 1.0));
-    // Le four blanc se mesure en linéaire : pas de tone mapping.
-    let out = select(tonemap(mean), clamp(mean, vec3f(0.0), vec3f(1.0)), u.furnace == 1u);
+    // Le four blanc se mesure en linéaire, et à MI-ÉCHELLE (×0.5) : le
+    // bruit de la roulette russe oscille autour de 1.0, et un clamp à 1.0
+    // couperait sa moitié haute — perte d'énergie fantôme dans la mesure
+    // elle-même. À 0.5, rien n'écrête ; le test re-multiplie par 2.
+    let out = select(tonemap(mean), clamp(mean * 0.5, vec3f(0.0), vec3f(1.0)), u.furnace == 1u);
     textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(out, 1.0));
 }

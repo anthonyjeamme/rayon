@@ -53,6 +53,9 @@ pub struct Triangle {
     _pad5: f32,
     pub albedo: [f32; 3],
     pub reflectivity: f32,
+    /// Lumière émise par la surface (les lampes). Zéro = surface ordinaire.
+    pub emission: [f32; 3],
+    _pad6: f32,
 }
 
 impl Triangle {
@@ -84,6 +87,8 @@ impl Triangle {
             _pad5: 0.0,
             albedo,
             reflectivity,
+            emission: [0.0; 3],
+            _pad6: 0.0,
         }
     }
 
@@ -93,19 +98,130 @@ impl Triangle {
         let n = (v1 - v0).cross(v2 - v0).normalize();
         Self::smooth(v0, v1, v2, n, n, n, albedo, reflectivity, false)
     }
+
+    pub fn with_emission(mut self, emission: [f32; 3]) -> Self {
+        self.emission = emission;
+        self
+    }
+}
+
+/// Une lampe rectangulaire : un coin, deux arêtes, une émission.
+/// Miroir exact du `struct QuadLight` de raytrace.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct QuadLight {
+    pub corner: [f32; 3],
+    _pad0: f32,
+    pub edge1: [f32; 3],
+    _pad1: f32,
+    pub edge2: [f32; 3],
+    _pad2: f32,
+    pub emission: [f32; 3],
+    _pad3: f32,
+}
+
+impl QuadLight {
+    pub fn new(corner: Vec3, edge1: Vec3, edge2: Vec3, emission: [f32; 3]) -> Self {
+        Self {
+            corner: corner.to_array(),
+            _pad0: 0.0,
+            edge1: edge1.to_array(),
+            _pad1: 0.0,
+            edge2: edge2.to_array(),
+            _pad2: 0.0,
+            emission,
+            _pad3: 0.0,
+        }
+    }
+
+    /// Les deux triangles visibles de la lampe (pour qu'elle brille quand
+    /// on la regarde — l'éclairage, lui, passe par l'échantillonnage).
+    fn as_triangles(&self) -> [Triangle; 2] {
+        let c = Vec3::from(self.corner);
+        let e1 = Vec3::from(self.edge1);
+        let e2 = Vec3::from(self.edge2);
+        let (a, b, d, e) = (c, c + e1, c + e1 + e2, c + e2);
+        [
+            Triangle::flat(a, b, d, [0.0; 3], 0.0).with_emission(self.emission),
+            Triangle::flat(a, d, e, [0.0; 3], 0.0).with_emission(self.emission),
+        ]
+    }
 }
 
 
-/// La partie STATIQUE de la scène : le cube de l'étape 2, en spectateur.
+/// Les lampes de la scène : un grand panneau chaud au plafond, un panneau
+/// d'accent froid sur le mur du fond.
+pub fn demo_lights() -> Vec<QuadLight> {
+    vec![
+        // Panneau plafonnier, tourné vers le bas.
+        QuadLight::new(
+            Vec3::new(-0.9, 3.05, -0.6),
+            Vec3::new(0.0, 0.0, 1.6),
+            Vec3::new(1.8, 0.0, 0.0),
+            [9.0, 8.2, 6.6],
+        ),
+        // Lampe d'accent bleutée sur le mur du fond, tournée vers la pièce.
+        QuadLight::new(
+            Vec3::new(-2.6, 0.2, -2.44),
+            Vec3::new(0.9, 0.0, 0.0),
+            Vec3::new(0.0, 1.6, 0.0),
+            [1.6, 2.8, 7.5],
+        ),
+    ]
+}
+
+/// La partie STATIQUE de la scène : une pièce à la Cornell Box — sol en
+/// damier (le plan), murs colorés, plafond, OUVERTE côté caméra — plus le
+/// cube fidèle au poste et la géométrie visible des lampes.
 /// (Le personnage animé, lui, vit dans [`crate::skinned`].)
 pub fn demo_triangles() -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
-    // Le cube, posé sur le damier à gauche, pivoté pour le mettre en valeur.
+    // Un rectangle mural = deux triangles plats.
+    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3]| {
+        let (a, b, c, d) = (corner, corner + e1, corner + e1 + e2, corner + e2);
+        triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
+        triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
+    };
+
+    // La pièce : x ∈ [-3, 3], plafond y = 3.2, fond z = -2.5, ouverte
+    // derrière la caméra (z = 5). C'est la lumière INDIRECTE qui peint
+    // ici : le mur rouge teinte tout ce qui s'en approche, le vert aussi.
+    let (x0, x1, y1, z0, z1) = (-3.0f32, 3.0f32, 3.2f32, -2.5f32, 5.0f32);
+    // Mur gauche, rouge.
+    quad(
+        Vec3::new(x0, -1.0, z0),
+        Vec3::new(0.0, y1 + 1.0, 0.0),
+        Vec3::new(0.0, 0.0, z1 - z0),
+        [0.70, 0.10, 0.08],
+    );
+    // Mur droit, vert.
+    quad(
+        Vec3::new(x1, -1.0, z0),
+        Vec3::new(0.0, 0.0, z1 - z0),
+        Vec3::new(0.0, y1 + 1.0, 0.0),
+        [0.10, 0.55, 0.16],
+    );
+    // Mur du fond, neutre.
+    quad(
+        Vec3::new(x0, -1.0, z0),
+        Vec3::new(x1 - x0, 0.0, 0.0),
+        Vec3::new(0.0, y1 + 1.0, 0.0),
+        [0.72, 0.70, 0.66],
+    );
+    // Plafond, neutre.
+    quad(
+        Vec3::new(x0, y1, z0),
+        Vec3::new(0.0, 0.0, z1 - z0),
+        Vec3::new(x1 - x0, 0.0, 0.0),
+        [0.75, 0.73, 0.70],
+    );
+
+    // Le cube, déplacé à l'intérieur de la pièce.
     let (vertices, indices) = crate::mesh::cube();
     let rotation = glam::Mat3::from_rotation_y(0.55);
     let scale = 0.62;
-    let position = Vec3::new(-3.3, -1.0 + scale, -0.9);
+    let position = Vec3::new(-2.0, -1.0 + scale, -0.8);
     let place = |i: u16| position + rotation * (Vec3::from(vertices[i as usize].position) * scale);
     for tri in indices.chunks(3) {
         // `flat` : arêtes vives, c'est un cube.
@@ -116,6 +232,12 @@ pub fn demo_triangles() -> Vec<Triangle> {
             vertices[tri[0] as usize].color,
             0.06,
         ));
+    }
+
+    // La géométrie visible des lampes (l'éclairage, lui, passe par
+    // l'échantillonnage direct — voir raytrace.wgsl).
+    for light in demo_lights() {
+        triangles.extend_from_slice(&light.as_triangles());
     }
 
     triangles
@@ -153,7 +275,8 @@ struct RtUniforms {
     far: f32,
     jitter_fixed: u32,
     depth_linear: u32,
-    _pad: [u32; 2],
+    light_count: u32,
+    _pad: u32,
 }
 
 /// Les ressources qui dépendent de la résolution de RENDU : recréées à
@@ -203,6 +326,8 @@ pub struct RayTracer {
     tonemap_blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
+    light_buffer: wgpu::Buffer,
+    light_count: u32,
     triangle_buffer: wgpu::Buffer,
     /// Les triangles de la frame précédente (même ordre, stable) : la
     /// matière première des motion vectors.
@@ -284,6 +409,20 @@ impl RayTracer {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("sphères"),
                 contents: bytemuck::cast_slice(&sphere_data),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let lights = demo_lights();
+        let light_data = if lights.is_empty() {
+            vec![QuadLight::zeroed()]
+        } else {
+            lights.clone()
+        };
+        let light_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("lampes"),
+                contents: bytemuck::cast_slice(&light_data),
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
@@ -492,6 +631,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 14 : les lampes (échantillonnage direct des sources).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -601,6 +751,7 @@ impl RayTracer {
             &blit_layout,
             &uniform_buffer,
             &sphere_buffer,
+            &light_buffer,
             &triangle_buffer,
             &prev_triangle_buffer,
             &order_buffer,
@@ -616,6 +767,8 @@ impl RayTracer {
             tonemap_blit_pipeline,
             uniform_buffer,
             sphere_buffer,
+            light_buffer,
+            light_count: lights.len() as u32,
             triangle_buffer,
             prev_triangle_buffer,
             order_buffer,
@@ -653,6 +806,7 @@ impl RayTracer {
         blit_layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
         sphere_buffer: &wgpu::Buffer,
+        light_buffer: &wgpu::Buffer,
         triangle_buffer: &wgpu::Buffer,
         prev_triangle_buffer: &wgpu::Buffer,
         order_buffer: &wgpu::Buffer,
@@ -781,6 +935,10 @@ impl RayTracer {
                     binding: 13,
                     resource: wgpu::BindingResource::TextureView(&specular_view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 14,
+                    resource: light_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -816,6 +974,7 @@ impl RayTracer {
             &self.blit_layout,
             &self.uniform_buffer,
             &self.sphere_buffer,
+            &self.light_buffer,
             &self.triangle_buffer,
             &self.prev_triangle_buffer,
             &self.order_buffer,
@@ -1088,7 +1247,8 @@ impl RayTracer {
             far: camera.far,
             jitter_fixed: dlss_this_frame as u32,
             depth_linear: depth_linear as u32,
-            _pad: [0; 2],
+            light_count: self.light_count,
+            _pad: 0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

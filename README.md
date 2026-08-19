@@ -44,9 +44,15 @@ d'intégration.
    brute force — l'oracle permanent contre lequel tout s'optimisera
 4. ✅ Triangles dans le raytracer (Möller–Trumbore) + tests de référence
    (golden tests) + mesure ms/image dans le titre du viewer
-5. ⬜ Une vraie scène (glTF), puis BVH maison, puis cœurs RT (ray queries)
-6. ⬜ Path tracing (lumière globale), accumulation temporelle
-7. ⬜ Débruitage : DLSS Ray Reconstruction sur nos rayons
+5. ✅ BVH maison (+ refit), personnage glTF animé par squelette (skinning)
+6. ✅ Path tracing : lumière globale, ombres douces, accumulation (Espace),
+   four blanc automatique, roulette russe
+7. ✅ DLSS : Super Resolution et Ray Reconstruction (touche D), motion
+   vectors réels du maillage animé
+8. ✅ Scène intérieure : pièce Cornell, 2 lampes émissives, échantillonnage
+   direct des sources (NEE)
+9. ⬜ Vrais matériaux (rugosité, Fresnel en couches), textures
+10. ⬜ Caméra libre (motion vectors caméra), instances/TLAS, cœurs RT
 
 Côté DLSS : le SDK est vendorisé et `cargo run -p ngx --bin ngx-check`
 vérifie que la machine répond (voir `docs/dlss.md`).
