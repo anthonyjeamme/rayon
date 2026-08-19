@@ -408,6 +408,56 @@ impl SkinnedModel {
     }
 }
 
+#[cfg(test)]
+mod probe {
+    /// Diagnostic : la liste des primitives et matériaux de chaque glb —
+    /// combien de textures base color distinctes le modèle porte VRAIMENT.
+    /// `cargo test -p engine --lib -- --ignored dump_glb_materials --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_glb_materials() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+        for file in ["Alien.glb", "Goat.glb"] {
+            let Ok(bytes) = std::fs::read(format!("{root}{file}")) else {
+                eprintln!("{file} absent");
+                continue;
+            };
+            let gltf = gltf::Gltf::from_slice(&bytes).expect("glb illisible");
+            let doc = gltf.document;
+            eprintln!("=== {file} ===");
+            for mesh in doc.meshes() {
+                eprintln!(
+                    "maillage {:?} : {} primitives",
+                    mesh.name(),
+                    mesh.primitives().len()
+                );
+                for (i, p) in mesh.primitives().enumerate() {
+                    let mat = p.material();
+                    let pbr = mat.pbr_metallic_roughness();
+                    let tex = pbr
+                        .base_color_texture()
+                        .map(|t| t.texture().source().index());
+                    eprintln!(
+                        "  primitive {i} : matériau {:?}, base color factor {:?}, \
+                         image #{tex:?}, émissif {:?}, tex émissive {:?}, \
+                         métal {:.2}, rugosité {:.2}",
+                        mat.name(),
+                        pbr.base_color_factor(),
+                        mat.emissive_factor(),
+                        mat.emissive_texture().map(|t| t.texture().source().index()),
+                        pbr.metallic_factor(),
+                        pbr.roughness_factor(),
+                    );
+                }
+            }
+            eprintln!(
+                "{} images embarquées au total",
+                doc.images().len()
+            );
+        }
+    }
+}
+
 /// Trouve la pose clé qui précède `t`, et la fraction du chemin vers la
 /// suivante (pour interpoler).
 fn keyframe(times: &[f32], t: f32) -> (usize, f32) {
