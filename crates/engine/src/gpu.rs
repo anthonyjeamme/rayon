@@ -87,7 +87,13 @@ impl GpuContext {
             &wgpu::DeviceDescriptor {
                 label: Some("device principal (Vulkan + extensions DLSS)"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // Le path tracer écrit 7 textures de storage (image, HDR,
+                // profondeur, motion vectors, G-buffer×3) — la limite par
+                // défaut est 4.
+                required_limits: wgpu::Limits {
+                    max_storage_textures_per_shader_stage: 8,
+                    ..Default::default()
+                },
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             },
@@ -139,7 +145,13 @@ impl GpuContext {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("device principal"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // Le path tracer écrit 7 textures de storage (image, HDR,
+                // profondeur, motion vectors, G-buffer×3) — la limite par
+                // défaut est 4.
+                required_limits: wgpu::Limits {
+                    max_storage_textures_per_shader_stage: 8,
+                    ..Default::default()
+                },
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })

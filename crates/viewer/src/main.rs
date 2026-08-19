@@ -21,7 +21,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::RayTracer;
+use engine::raytracer::{DlssMode, RayTracer};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -71,8 +71,8 @@ struct State {
     /// fond, l'image converge vers l'étalon.
     anim_time: f32,
     paused: bool,
-    /// DLSS Super Resolution demandé (touche D).
-    dlss_wanted: bool,
+    /// Mode DLSS demandé (touche D pour cycler Off → SR → RR).
+    dlss_wanted: DlssMode,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
     frames: u32,
@@ -109,14 +109,18 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     // Espace : pause. La scène se fige, l'image converge.
                     Key::Named(NamedKey::Space) => state.paused = !state.paused,
-                    // D : DLSS Super Resolution.
+                    // D : cycle DLSS Off → SuperResolution → RayReconstruction.
                     Key::Character(c) if c.eq_ignore_ascii_case("d") => {
-                        state.dlss_wanted = !state.dlss_wanted;
-                        state.dlss_wanted = state.raytracer.set_dlss(
+                        let next = match state.dlss_wanted {
+                            DlssMode::Off => DlssMode::SuperResolution,
+                            DlssMode::SuperResolution => DlssMode::RayReconstruction,
+                            DlssMode::RayReconstruction => DlssMode::Off,
+                        };
+                        state.dlss_wanted = state.raytracer.set_dlss_mode(
                             &state.gpu.device,
                             &state.gpu.queue,
                             state.gpu.dlss.as_ref(),
-                            state.dlss_wanted,
+                            next,
                         );
                     }
                     _ => {}
@@ -175,10 +179,14 @@ impl State {
         surface.configure(&gpu.device, &config);
 
         let mut raytracer = RayTracer::new(&gpu.device, format, config.width, config.height);
-        // DLSS Super Resolution : actif d'entrée si la machine le permet
-        // (touche D pour basculer).
-        let dlss_wanted =
-            raytracer.set_dlss(&gpu.device, &gpu.queue, gpu.dlss.as_ref(), true);
+        // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
+        // machine le permet. Touche D pour cycler Off → SR → RR.
+        let dlss_wanted = raytracer.set_dlss_mode(
+            &gpu.device,
+            &gpu.queue,
+            gpu.dlss.as_ref(),
+            DlssMode::RayReconstruction,
+        );
 
         window.request_redraw();
         Ok(Self {
@@ -207,12 +215,12 @@ impl State {
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
         self.raytracer.resize(&self.gpu.device, width, height);
-        if self.dlss_wanted {
-            self.dlss_wanted = self.raytracer.set_dlss(
+        if self.dlss_wanted != DlssMode::Off {
+            self.dlss_wanted = self.raytracer.set_dlss_mode(
                 &self.gpu.device,
                 &self.gpu.queue,
                 self.gpu.dlss.as_ref(),
-                true,
+                self.dlss_wanted,
             );
         }
     }
@@ -271,11 +279,19 @@ impl State {
             } else {
                 " (Espace : pause, D : DLSS)"
             };
-            let dlss = if self.raytracer.dlss_active() {
-                let (rw, rh) = self.raytracer.render_resolution();
-                format!(" — DLSS SR {rw}x{rh}→{}x{}", self.config.width, self.config.height)
-            } else {
-                String::new()
+            let dlss = match self.raytracer.dlss_mode() {
+                DlssMode::Off => String::new(),
+                mode => {
+                    let (rw, rh) = self.raytracer.render_resolution();
+                    let name = match mode {
+                        DlssMode::SuperResolution => "SR",
+                        _ => "RR (débruitage)",
+                    };
+                    format!(
+                        " — DLSS {name} {rw}x{rh}→{}x{}",
+                        self.config.width, self.config.height
+                    )
+                }
             };
             self.window.set_title(&format!(
                 "rayon — path tracing — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",

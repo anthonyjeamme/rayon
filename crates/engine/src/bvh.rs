@@ -51,13 +51,20 @@ pub struct BvhNode {
     pub count: u32,
 }
 
-/// Construit l'arbre. Réordonne `triangles` (les feuilles pointent vers
-/// des plages contiguës du tableau final).
-pub fn build(triangles: &mut [Triangle]) -> Vec<BvhNode> {
+/// Construit l'arbre SANS toucher aux triangles : il retourne les nœuds
+/// et une table d'indices (`order`). Une feuille couvre la plage
+/// `order[first..first+count]`, dont chaque entrée est l'index du triangle
+/// dans le tableau d'origine.
+///
+/// Pourquoi cette indirection ? L'ordre des triangles reste STABLE d'une
+/// frame à l'autre — indispensable pour les motion vectors : « où était CE
+/// triangle à la frame précédente » n'a de sens que si l'index ne change pas.
+pub fn build(triangles: &[Triangle]) -> (Vec<BvhNode>, Vec<u32>) {
     assert!(!triangles.is_empty(), "BVH d'une scène vide");
     let mut nodes = Vec::with_capacity(triangles.len() * 2);
-    build_recursive(triangles, 0, &mut nodes);
-    nodes
+    let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
+    build_recursive(triangles, &mut order, 0, &mut nodes);
+    (nodes, order)
 }
 
 /// Le « refit » : la géométrie a bougé, mais l'arbre garde sa STRUCTURE —
@@ -71,7 +78,7 @@ pub fn build(triangles: &mut [Triangle]) -> Vec<BvhNode> {
 /// les enfants ont TOUJOURS un index plus grand que leur parent. Parcourir
 /// le tableau À L'ENVERS garantit que les boîtes des enfants sont à jour
 /// quand on traite le parent.
-pub fn refit(nodes: &mut [BvhNode], triangles: &[Triangle]) {
+pub fn refit(nodes: &mut [BvhNode], triangles: &[Triangle], order: &[u32]) {
     for i in (0..nodes.len()).rev() {
         if nodes[i].count > 0 {
             // Feuille : l'union de ses triangles.
@@ -79,7 +86,8 @@ pub fn refit(nodes: &mut [BvhNode], triangles: &[Triangle]) {
             let count = nodes[i].count as usize;
             let mut bmin = Vec3::splat(f32::INFINITY);
             let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-            for t in &triangles[first..first + count] {
+            for &t_index in &order[first..first + count] {
+                let t = &triangles[t_index as usize];
                 for v in [t.v0, t.v1, t.v2] {
                     bmin = bmin.min(Vec3::from(v));
                     bmax = bmax.max(Vec3::from(v));
@@ -103,11 +111,17 @@ fn centroid(t: &Triangle) -> Vec3 {
     (Vec3::from(t.v0) + Vec3::from(t.v1) + Vec3::from(t.v2)) / 3.0
 }
 
-fn build_recursive(tris: &mut [Triangle], first: u32, nodes: &mut Vec<BvhNode>) {
+fn build_recursive(
+    triangles: &[Triangle],
+    order: &mut [u32],
+    first: u32,
+    nodes: &mut Vec<BvhNode>,
+) {
     // La boîte du nœud : l'union de tous ses triangles.
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-    for t in tris.iter() {
+    for &t_index in order.iter() {
+        let t = &triangles[t_index as usize];
         for v in [t.v0, t.v1, t.v2] {
             bmin = bmin.min(Vec3::from(v));
             bmax = bmax.max(Vec3::from(v));
@@ -122,9 +136,9 @@ fn build_recursive(tris: &mut [Triangle], first: u32, nodes: &mut Vec<BvhNode>) 
         count: 0,
     });
 
-    if tris.len() <= LEAF_MAX_TRIANGLES {
+    if order.len() <= LEAF_MAX_TRIANGLES {
         nodes[index].left_or_first = first;
-        nodes[index].count = tris.len() as u32;
+        nodes[index].count = order.len() as u32;
         return;
     }
 
@@ -132,8 +146,8 @@ fn build_recursive(tris: &mut [Triangle], first: u32, nodes: &mut Vec<BvhNode>) 
     // là où la scène s'étend le plus sépare le mieux.
     let mut cmin = Vec3::splat(f32::INFINITY);
     let mut cmax = Vec3::splat(f32::NEG_INFINITY);
-    for t in tris.iter() {
-        let c = centroid(t);
+    for &t_index in order.iter() {
+        let c = centroid(&triangles[t_index as usize]);
         cmin = cmin.min(c);
         cmax = cmax.max(c);
     }
@@ -148,14 +162,16 @@ fn build_recursive(tris: &mut [Triangle], first: u32, nodes: &mut Vec<BvhNode>) 
 
     // Coupe à la médiane : `select_nth_unstable` partitionne sans trier
     // entièrement (O(n) au lieu de O(n log n)).
-    let mid = tris.len() / 2;
-    tris.select_nth_unstable_by(mid, |a, b| centroid(a)[axis].total_cmp(&centroid(b)[axis]));
-    let (left, right) = tris.split_at_mut(mid);
+    let mid = order.len() / 2;
+    order.select_nth_unstable_by(mid, |&a, &b| {
+        centroid(&triangles[a as usize])[axis].total_cmp(&centroid(&triangles[b as usize])[axis])
+    });
+    let (left, right) = order.split_at_mut(mid);
 
     // Enfant gauche : émis juste après ce nœud (index + 1, implicite).
-    build_recursive(left, first, nodes);
+    build_recursive(triangles, left, first, nodes);
     // Enfant droit : son index n'est connu qu'après tout le sous-arbre gauche.
     let right_index = nodes.len() as u32;
-    build_recursive(right, first + mid as u32, nodes);
+    build_recursive(triangles, right, first + mid as u32, nodes);
     nodes[index].left_or_first = right_index;
 }

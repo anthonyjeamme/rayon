@@ -41,7 +41,9 @@ struct RtUniforms {
     near: f32,
     far: f32,
     jitter_fixed: u32,
-    _pad0: u32,
+    // 1 = profondeur linéaire (distance caméra, pour DLSS Ray
+    // Reconstruction), 0 = profondeur « hardware » [0,1] (pour DLSS SR).
+    depth_linear: u32,
     _pad1: u32,
     _pad2: u32,
 };
@@ -88,6 +90,21 @@ struct BvhNode {
 @group(0) @binding(6) var out_hdr: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var out_depth: texture_storage_2d<r32float, write>;
 @group(0) @binding(8) var out_mv: texture_storage_2d<rg32float, write>;
+
+// L'ordre de parcours du BVH : les feuilles pointent dans cette table,
+// qui pointe dans le buffer de triangles — dont l'ordre, lui, est STABLE
+// d'une frame à l'autre (nécessaire aux motion vectors).
+@group(0) @binding(9) var<storage, read> tri_order: array<u32>;
+// Les triangles de la frame PRÉCÉDENTE, même ordre : « où était ce point
+// du maillage il y a une frame ? »
+@group(0) @binding(10) var<storage, read> prev_triangles: array<Triangle>;
+
+// Le G-buffer pour DLSS Ray Reconstruction : ce que le débruiteur doit
+// savoir de la surface pour séparer le bruit du détail.
+// normales (xyz) + rugosité (w) ; albedo diffus ; albedo spéculaire.
+@group(0) @binding(11) var out_normal_rough: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var out_diffuse: texture_storage_2d<rgba8unorm, write>;
+@group(0) @binding(13) var out_specular: texture_storage_2d<rgba8unorm, write>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -173,6 +190,11 @@ struct Hit {
     normal: vec3f,
     albedo: vec3f,
     reflectivity: f32,
+    // Pour les motion vectors : QUEL triangle, et OÙ dessus (barycentrique).
+    // -1 = pas un triangle (sol, sphère, ciel).
+    tri: i32,
+    bu: f32,
+    bv: f32,
 };
 
 fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
@@ -252,6 +274,9 @@ fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
         (*best).normal = n;
         (*best).albedo = tri.albedo;
         (*best).reflectivity = tri.reflectivity;
+        (*best).tri = i32(index);
+        (*best).bu = h.u;
+        (*best).bv = h.v;
     }
 }
 
@@ -259,6 +284,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     var best: Hit;
     best.ok = false;
     best.t = 1e30;
+    best.tri = -1;
 
     for (var i = 0u; i < u.sphere_count; i++) {
         let center = sphere_center(i);
@@ -285,7 +311,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t) >= 0.0 {
                 if node.count > 0u {
                     for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
-                        test_triangle(ro, rd, j, &best);
+                        test_triangle(ro, rd, tri_order[j], &best);
                     }
                 } else {
                     stack[sp] = node.left_or_first;
@@ -385,6 +411,19 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     return radiance;
 }
 
+// Projette un point du monde en coordonnées de PIXEL (le repère que
+// veulent les motion vectors de DLSS).
+fn screen_pos(world: vec3f) -> vec2f {
+    let dir = world - u.eye;
+    let z = max(dot(dir, u.forward), 1e-4);
+    let x_ndc = dot(dir, u.right) / (z * u.half_w);
+    let y_ndc = dot(dir, u.up) / (z * u.half_h);
+    return vec2f(
+        (x_ndc + 1.0) * 0.5 * f32(u.size.x),
+        (1.0 - y_ndc) * 0.5 * f32(u.size.y),
+    );
+}
+
 // Compression des hautes lumières vers l'écran (courbe « ACES » approchée,
 // la même famille que celle des appareils photo et des moteurs récents).
 fn tonemap(x: vec3f) -> vec3f {
@@ -418,22 +457,58 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         sample_sum += trace_path(u.eye, rd, &state);
     }
 
-    // Le mini G-buffer pour DLSS : profondeur du premier impact (au
-    // format « depth buffer » standard [0,1]) et motion vectors (zéro :
-    // la caméra ne bouge pas encore — l'alien filera, avec du ghosting,
-    // jusqu'aux vrais motion vectors).
+    // Le G-buffer pour DLSS : ce que le premier impact révèle de la
+    // surface. Profondeur, motion vectors (le déplacement écran du point
+    // touché depuis la frame précédente), normale+rugosité, albedos.
     {
         let cx = (f32(gid.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
         let cy = 1.0 - (f32(gid.y) + 0.5) / f32(u.size.y) * 2.0;
         let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
         let prim = intersect_scene(u.eye, rd0);
+        let px = vec2i(i32(gid.x), i32(gid.y));
+
+        // Profondeur : linéaire (distance le long de l'axe caméra) pour
+        // Ray Reconstruction, ou repliée en [0,1] pour Super Resolution.
         var view_z = u.far;
         if prim.ok {
             view_z = clamp(prim.t * dot(rd0, u.forward), u.near, u.far);
         }
-        let depth = (u.far * (view_z - u.near)) / (view_z * (u.far - u.near));
-        textureStore(out_depth, vec2i(i32(gid.x), i32(gid.y)), vec4f(depth, 0.0, 0.0, 0.0));
-        textureStore(out_mv, vec2i(i32(gid.x), i32(gid.y)), vec4f(0.0));
+        var depth = (u.far * (view_z - u.near)) / (view_z * (u.far - u.near));
+        if u.depth_linear == 1u {
+            depth = view_z;
+        }
+        textureStore(out_depth, px, vec4f(depth, 0.0, 0.0, 0.0));
+
+        // Motion vectors : le point touché appartient à un triangle dont
+        // on connaît la position d'HIER (prev_triangles, même index, même
+        // coordonnées barycentriques). On projette les deux positions à
+        // l'écran ; la différence, en pixels, est le motion vector.
+        var mv = vec2f(0.0);
+        if prim.ok && prim.tri >= 0 {
+            let prev = prev_triangles[u32(prim.tri)];
+            let prev_pos = prev.v0 * (1.0 - prim.bu - prim.bv) + prev.v1 * prim.bu + prev.v2 * prim.bv;
+            let cur_pos = u.eye + rd0 * prim.t;
+            mv = screen_pos(prev_pos) - screen_pos(cur_pos);
+        }
+        textureStore(out_mv, px, vec4f(mv, 0.0, 0.0));
+
+        // Normale + rugosité, albedos : les guides du débruiteur.
+        var n = vec3f(0.0);
+        var diffuse = vec3f(0.0);
+        var specular = vec3f(0.0);
+        var roughness = 1.0;
+        if prim.ok {
+            n = prim.normal;
+            if dot(n, rd0) > 0.0 {
+                n = -n;
+            }
+            diffuse = prim.albedo * (1.0 - prim.reflectivity);
+            specular = vec3f(prim.reflectivity);
+            roughness = 1.0 - prim.reflectivity;
+        }
+        textureStore(out_normal_rough, px, vec4f(n, roughness));
+        textureStore(out_diffuse, px, vec4f(diffuse, 1.0));
+        textureStore(out_specular, px, vec4f(specular, 1.0));
     }
 
     // Accumulation : rgb = somme, a = nombre d'échantillons.
