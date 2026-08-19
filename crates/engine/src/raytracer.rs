@@ -144,6 +144,10 @@ struct RtUniforms {
     size: [u32; 2],
     triangle_count: u32,
     use_bvh: u32,
+    frame_index: u32,
+    samples_per_frame: u32,
+    reset: u32,
+    furnace: u32,
 }
 
 pub struct RayTracer {
@@ -169,6 +173,17 @@ pub struct RayTracer {
     /// Le BVH est la voie normale ; `false` = brute force, l'oracle.
     /// Les deux doivent produire la même image — c'est testé.
     pub use_bvh: bool,
+    /// Échantillons par pixel et par image. 1 en temps réel ; plus pour
+    /// les captures et les tests (image plus propre, plus lente).
+    pub samples_per_frame: u32,
+    /// Le test du four blanc : scène toute blanche, ciel blanc, pas de
+    /// soleil — l'image doit être un blanc uniforme exact.
+    pub furnace: bool,
+    /// Numéro d'image : la graine du hasard (déterministe).
+    frame_index: u32,
+    /// Dernier temps de scène préparé : évite de re-skinner et de
+    /// reconstruire le BVH quand le temps est figé (pause).
+    last_scene_time: Option<f32>,
     sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -311,6 +326,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // L'accumulateur Monte-Carlo (lecture-écriture).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -413,6 +439,10 @@ impl RayTracer {
             current_triangles: Vec::with_capacity(triangle_count),
             nodes: Vec::new(),
             use_bvh: true,
+            samples_per_frame: 1,
+            furnace: false,
+            frame_index: 0,
+            last_scene_time: None,
             sampler,
             compute_layout,
             blit_layout,
@@ -438,6 +468,14 @@ impl RayTracer {
         width: u32,
         height: u32,
     ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        // L'accumulateur : un vec4f par pixel (rgb = somme, a = compte).
+        // Créé à zéro par wgpu — l'accumulation démarre proprement.
+        let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("accumulateur Monte-Carlo"),
+            size: (width.max(1) as u64) * (height.max(1) as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("image raytracée"),
             size: wgpu::Extent3d {
@@ -481,6 +519,10 @@ impl RayTracer {
                     binding: 4,
                     resource: bvh_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: accum_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -519,6 +561,9 @@ impl RayTracer {
         self.blit_bind_group = blit_bg;
     }
 
+    /// Dessine une image. `accumulate: false` = image indépendante (scène
+    /// en mouvement) ; `true` = s'ajoute à l'accumulateur (pause) — le
+    /// bruit fond à mesure que les échantillons s'empilent.
     pub fn render(
         &mut self,
         queue: &wgpu::Queue,
@@ -526,23 +571,30 @@ impl RayTracer {
         target: &wgpu::TextureView,
         camera: &Camera,
         time_secs: f32,
+        accumulate: bool,
     ) {
-        // --- L'animation du personnage, chaque image --------------------
+        // --- L'animation du personnage ----------------------------------
         // 1. Poser le squelette au temps t et skinner les sommets (CPU) ;
         // 2. Reconstruire le BVH sur la scène complète ;
         // 3. Renvoyer les deux au GPU.
-        self.current_triangles.clear();
-        self.current_triangles.extend_from_slice(&self.static_triangles);
-        for character in &mut self.characters {
-            character.append_triangles(time_secs, &mut self.current_triangles);
+        // Temps figé (pause) : rien de tout ça, la scène n'a pas bougé.
+        if self.last_scene_time != Some(time_secs) {
+            self.last_scene_time = Some(time_secs);
+            self.current_triangles.clear();
+            self.current_triangles
+                .extend_from_slice(&self.static_triangles);
+            for character in &mut self.characters {
+                character.append_triangles(time_secs, &mut self.current_triangles);
+            }
+            self.nodes = crate::bvh::build(&mut self.current_triangles);
+            queue.write_buffer(
+                &self.triangle_buffer,
+                0,
+                bytemuck::cast_slice(&self.current_triangles),
+            );
+            queue.write_buffer(&self.bvh_buffer, 0, bytemuck::cast_slice(&self.nodes));
         }
-        self.nodes = crate::bvh::build(&mut self.current_triangles);
-        queue.write_buffer(
-            &self.triangle_buffer,
-            0,
-            bytemuck::cast_slice(&self.current_triangles),
-        );
-        queue.write_buffer(&self.bvh_buffer, 0, bytemuck::cast_slice(&self.nodes));
+        self.frame_index = self.frame_index.wrapping_add(1);
 
         // La caméra décomposée en repère orthonormé pour fabriquer les
         // rayons : avant, droite, haut, et l'ouverture (tan du fov).
@@ -564,6 +616,10 @@ impl RayTracer {
             size: [self.width, self.height],
             triangle_count: self.triangle_count,
             use_bvh: self.use_bvh as u32,
+            frame_index: self.frame_index,
+            samples_per_frame: self.samples_per_frame,
+            reset: !accumulate as u32,
+            furnace: self.furnace as u32,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

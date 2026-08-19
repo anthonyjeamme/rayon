@@ -78,8 +78,12 @@ struct State {
     gpu: GpuContext,
     raytracer: RayTracer,
     camera: Camera,
-    /// Point de départ du chronomètre : pilote l'animation.
-    start: std::time::Instant,
+    /// Le temps de la scène. Il n'avance que hors pause : en pause, la
+    /// scène est figée et l'image ACCUMULE ses échantillons — le bruit
+    /// fond, l'image converge vers l'étalon.
+    anim_time: f32,
+    paused: bool,
+    last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
     frames: u32,
     last_report: std::time::Instant,
@@ -110,10 +114,13 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. }
-                if event.logical_key == Key::Named(NamedKey::Escape) =>
-            {
-                event_loop.exit();
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                match event.logical_key {
+                    Key::Named(NamedKey::Escape) => event_loop.exit(),
+                    // Espace : pause. La scène se fige, l'image converge.
+                    Key::Named(NamedKey::Space) => state.paused = !state.paused,
+                    _ => {}
+                }
             }
             WindowEvent::Resized(size) => state.resize(size.width, size.height),
             WindowEvent::RedrawRequested => {
@@ -177,7 +184,9 @@ impl State {
             gpu,
             raytracer,
             camera: Camera::default_orbit(),
-            start: std::time::Instant::now(),
+            anim_time: 0.0,
+            paused: false,
+            last_frame: std::time::Instant::now(),
             frames: 0,
             last_report: std::time::Instant::now(),
         })
@@ -221,9 +230,19 @@ impl State {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("encodeur de frame"),
             });
-        let time = self.start.elapsed().as_secs_f32();
-        self.raytracer
-            .render(&self.gpu.queue, &mut encoder, &view, &self.camera, time);
+        let dt = self.last_frame.elapsed().as_secs_f32();
+        self.last_frame = std::time::Instant::now();
+        if !self.paused {
+            self.anim_time += dt;
+        }
+        self.raytracer.render(
+            &self.gpu.queue,
+            &mut encoder,
+            &view,
+            &self.camera,
+            self.anim_time,
+            self.paused, // en pause : accumuler au lieu de repartir de zéro
+        );
         self.gpu.queue.submit([encoder.finish()]);
 
         self.window.pre_present_notify();
@@ -234,8 +253,13 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
+            let mode = if self.paused {
+                " — PAUSE, l'image converge (Espace pour reprendre)"
+            } else {
+                " (Espace : pause + convergence)"
+            };
             self.window.set_title(&format!(
-                "rayon — raytracing — {ms:.1} ms/image ({:.0} fps)",
+                "rayon — path tracing — {ms:.1} ms/image ({:.0} fps){mode}",
                 1000.0 / ms
             ));
             self.frames = 0;

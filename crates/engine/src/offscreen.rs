@@ -19,12 +19,18 @@ pub enum OffscreenMode {
     /// Le raytracer SANS le BVH : l'oracle. Même image attendue,
     /// beaucoup plus lentement — sert aux tests et aux comparaisons.
     RayTracedBruteForce,
+    /// Le test du four blanc : scène toute blanche sous un ciel blanc
+    /// uniforme, sans soleil ni tone mapping. Résultat attendu : du blanc
+    /// uniforme exact — l'assertion chiffrée de la conservation d'énergie.
+    WhiteFurnace,
 }
 
-/// Rend une image complète et rapatrie ses pixels vers le CPU.
-/// Le trajet : rendre dans une texture → la copier dans un buffer →
-/// attendre le GPU → lire les octets (en retirant le rembourrage de
-/// fin de ligne que le GPU impose, aligné sur 256 octets).
+/// Échantillons par pixel des rendus hors écran : assez pour une image
+/// propre et stable, déterministe (graine fixe).
+const OFFSCREEN_SPP: u32 = 16;
+
+/// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
+/// du mode choisi.
 pub fn render_to_rgba(
     gpu: &GpuContext,
     mode: OffscreenMode,
@@ -32,6 +38,27 @@ pub fn render_to_rgba(
     height: u32,
     camera: &Camera,
     time_secs: f32,
+) -> Result<Vec<u8>> {
+    let spp = match mode {
+        OffscreenMode::Raster => 1,
+        OffscreenMode::RayTraced | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
+        OffscreenMode::WhiteFurnace => 64,
+    };
+    render_to_rgba_with_spp(gpu, mode, width, height, camera, time_secs, spp)
+}
+
+/// Rend une image complète et rapatrie ses pixels vers le CPU.
+/// Le trajet : rendre dans une texture → la copier dans un buffer →
+/// attendre le GPU → lire les octets (en retirant le rembourrage de
+/// fin de ligne que le GPU impose, aligné sur 256 octets).
+pub fn render_to_rgba_with_spp(
+    gpu: &GpuContext,
+    mode: OffscreenMode,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    time_secs: f32,
+    spp: u32,
 ) -> Result<Vec<u8>> {
     // Rgba8UnormSrgb : exactement l'encodage qu'attend un PNG.
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -61,14 +88,15 @@ pub fn render_to_rgba(
             Renderer::new(&gpu.device, format, width, height)
                 .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
-        OffscreenMode::RayTraced => {
+        OffscreenMode::RayTraced | OffscreenMode::RayTracedBruteForce | OffscreenMode::WhiteFurnace => {
             let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
-            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs);
-        }
-        OffscreenMode::RayTracedBruteForce => {
-            let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
-            raytracer.use_bvh = false;
-            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs);
+            raytracer.samples_per_frame = spp;
+            match mode {
+                OffscreenMode::RayTracedBruteForce => raytracer.use_bvh = false,
+                OffscreenMode::WhiteFurnace => raytracer.furnace = true,
+                _ => {}
+            }
+            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs, false);
         }
     }
 

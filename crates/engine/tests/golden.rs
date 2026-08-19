@@ -37,14 +37,64 @@ fn raytraced_reference() {
     check_against_reference("raytrace", OffscreenMode::RayTraced);
 }
 
+/// Le test du four blanc : une scène toute blanche sous un ciel blanc
+/// uniforme doit rendre un blanc uniforme EXACT. Plus sombre = le rendu
+/// perd de l'énergie, plus clair = il en invente. C'est la seule
+/// assertion chiffrée sur la justesse du transport de lumière — le bug
+/// qu'elle attrape produit des images belles et fausses.
+#[test]
+fn white_furnace() {
+    let gpu = pollster::block_on(GpuContext::new(None)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let pixels = render_to_rgba(&gpu, OffscreenMode::WhiteFurnace, WIDTH, HEIGHT, &camera, TIME)
+        .expect("rendu four blanc");
+
+    // Moyenne de la luminance, en LINÉAIRE (les octets sont encodés sRGB).
+    let srgb_to_linear = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for px in pixels.chunks_exact(4) {
+        sum += (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2])) / 3.0;
+        count += 1;
+    }
+    let mean = sum / count as f64;
+
+    // 1.0 exact est impossible : les chemins sont tronqués à 8 rebonds
+    // (perte infime dans les recoins) et le blanc est quantifié sur 8 bits.
+    // Toute dérive au-delà de ces miettes est un vrai bug d'énergie.
+    assert!(
+        (0.97..=1.001).contains(&mean),
+        "four blanc : luminance moyenne {mean:.4} au lieu de ~1.0 — le transport \
+         de lumière perd ou invente de l'énergie"
+    );
+}
+
 /// Le test de non-régression du BVH : l'accélération ne doit RIEN changer
 /// au résultat. Même scène rendue avec et sans, comparaison stricte
 /// (zéro tolérance : les maths d'intersection sont identiques, seul
 /// l'ordre des tests diffère).
 #[test]
 fn bvh_matches_brute_force() {
-    let with_bvh = render(OffscreenMode::RayTraced);
-    let oracle = render(OffscreenMode::RayTracedBruteForce);
+    // Petite image, 1 échantillon : le brute force teste TOUS les
+    // triangles pour CHAQUE rayon — au-delà, Windows tue le GPU (TDR).
+    // L'égalité se vérifie aussi bien sur 160×90 que sur du 4K.
+    let render_small = |mode: OffscreenMode| -> image::RgbaImage {
+        let gpu = pollster::block_on(GpuContext::new(None)).expect("connexion GPU");
+        let camera = Camera::default_orbit();
+        let pixels =
+            engine::offscreen::render_to_rgba_with_spp(&gpu, mode, 160, 90, &camera, TIME, 1)
+                .expect("rendu hors écran");
+        image::RgbaImage::from_raw(160, 90, pixels).expect("dimensions incohérentes")
+    };
+    let with_bvh = render_small(OffscreenMode::RayTraced);
+    let oracle = render_small(OffscreenMode::RayTracedBruteForce);
     let differing = with_bvh
         .pixels()
         .zip(oracle.pixels())

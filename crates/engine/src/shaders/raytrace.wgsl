@@ -1,47 +1,56 @@
-// Le raytracer v0 — volontairement simple et lent.
+// Le path tracer — la lumière calculée pour de vrai.
 //
-// C'est un COMPUTE shader : pas de triangles, pas de rastérisation. Le GPU
-// lance ce programme une fois par pixel, et chaque invocation répond à la
-// question : « qu'est-ce que ce pixel voit ? »
+// Différence avec le raytracer v0 : quand un rayon touche une surface, il
+// ne pose plus seulement la question « la lampe est-elle visible ? » — il
+// REBONDIT dans une direction aléatoire pour mesurer la lumière qui arrive
+// de partout (le damier qui éclaire les jambes, le ciel qui éclaire les
+// épaules…). C'est du Monte-Carlo : chaque échantillon est bruité, la
+// MOYENNE converge vers la vérité physique.
 //
-// Le principe tient en trois lignes :
-//   1. lancer un rayon depuis l'œil à travers le pixel ;
-//   2. trouver le PREMIER objet qu'il touche (le plus proche) ;
-//   3. calculer la couleur en ce point : lumière directe ? ombre ? reflet ?
+// Deux régimes :
+// - en mouvement : 1 échantillon/pixel/image → bruité, mais fluide ;
+// - en pause : les images s'ACCUMULENT dans un buffer flottant, le bruit
+//   fond en une seconde. C'est notre étalon — la version lente qui dit la
+//   vérité, contre laquelle tout futur temps réel se validera.
 //
-// Tout ce que la rastérisation obtient par des astuces (ombres, reflets)
-// tombe ici naturellement : une ombre, c'est juste un rayon de plus vers
-// la lampe ; un reflet, un rayon de plus qui rebondit.
+// Le « hasard » est simulé (hash du pixel + numéro d'image) : même graine,
+// même image — le rendu reste déterministe et testable.
 
 struct RtUniforms {
-    // La caméra, décomposée pour fabriquer les rayons :
     eye: vec3f,      time: f32,
-    right: vec3f,    half_w: f32,   // demi-largeur du plan image (tan du fov)
+    right: vec3f,    half_w: f32,
     up: vec3f,       half_h: f32,
     forward: vec3f,  sphere_count: u32,
     size: vec2u,     triangle_count: u32,
-    // 1 = parcours BVH, 0 = brute force (l'oracle, gardé pour toujours :
-    // les deux DOIVENT produire la même image).
+    // 1 = parcours BVH, 0 = brute force (l'oracle géométrie).
     use_bvh: u32,
+    frame_index: u32,
+    // Échantillons calculés par invocation (1 en temps réel, plus pour
+    // les captures et les tests).
+    samples_per_frame: u32,
+    // 1 = repartir de zéro (scène en mouvement), 0 = accumuler (pause).
+    reset: u32,
+    // Le test du four blanc : tout blanc, ciel blanc uniforme, pas de
+    // soleil → l'image DOIT être un blanc uniforme exact. Plus sombre =
+    // énergie perdue, plus clair = énergie inventée.
+    furnace: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
 struct Sphere {
     center: vec3f,
     radius: f32,
-    albedo: vec3f,        // la couleur propre de la surface
-    reflectivity: f32,    // 0 = mat, 1 = miroir parfait
+    albedo: vec3f,
+    reflectivity: f32,
 };
 @group(0) @binding(1) var<storage, read> spheres: array<Sphere>;
 
-// L'image de sortie : on écrit les pixels nous-mêmes, un par un.
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
 struct Triangle {
     v0: vec3f,
     v1: vec3f,
     v2: vec3f,
-    // Normales par sommet, interpolées sur la surface (smooth shading).
     n0: vec3f,
     n1: vec3f,
     n2: vec3f,
@@ -50,9 +59,6 @@ struct Triangle {
 };
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 
-// L'arbre d'accélération, à plat (voir crates/engine/src/bvh.rs).
-// count == 0 : nœud interne — enfant gauche = index + 1, droit = left_or_first.
-// count > 0 : feuille — triangles [left_or_first, left_or_first + count).
 struct BvhNode {
     aabb_min: vec3f,
     left_or_first: u32,
@@ -61,27 +67,89 @@ struct BvhNode {
 };
 @group(0) @binding(4) var<storage, read> bvh: array<BvhNode>;
 
+// L'accumulateur : rgb = somme des échantillons, a = leur nombre.
+// En flottants 32 bits — 256 niveaux ne suffiraient pas pour moyenner
+// des milliers d'images.
+@group(0) @binding(5) var<storage, read_write> accum: array<vec4f>;
+
 // ---------------------------------------------------------------- scène --
 
 const GROUND_Y: f32 = -1.0;
-const MAX_BOUNCES: u32 = 3u;
+const SHADOW_BIAS: f32 = 4e-3;
+// L'énergie du soleil (radiance × angle solide, prête à multiplier par
+// cos θ). Réglée à l'œil — le four blanc ne teste pas le soleil, il est
+// éteint dans ce mode.
+const SUN_ENERGY: vec3f = vec3f(1.9, 1.72, 1.42);
+// Rayon angulaire (élargi) du disque solaire : c'est LUI qui fait les
+// ombres douces — plus la lampe est grosse, plus la pénombre est large.
+const SUN_ANGULAR_RADIUS: f32 = 0.06;
 
 fn light_dir() -> vec3f {
-    // Direction DE la lumière (elle descend). Un « soleil » : tous les
-    // rayons sont parallèles, comme une lampe infiniment lointaine.
     return normalize(vec3f(-0.45, -1.0, -0.25));
 }
 
-// Position animée d'une sphère : un flottement vertical, chacune déphasée.
+fn sky_radiance(rd: vec3f) -> vec3f {
+    if u.furnace == 1u {
+        return vec3f(1.0); // le four : un blanc uniforme, partout
+    }
+    let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
+    return mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);
+}
+
 fn sphere_center(i: u32) -> vec3f {
     let s = spheres[i];
     return s.center + vec3f(0.0, 0.15 * sin(u.time * 1.3 + f32(i) * 1.9), 0.0);
 }
 
+// ------------------------------------------------------------- hasard ----
+
+// PCG : un générateur de pseudo-hasard minuscule et de bonne qualité.
+// L'état avance à chaque tirage ; la graine initiale dépend du pixel et
+// du numéro d'image → chaque pixel a sa séquence, reproductible.
+fn pcg_next(state: ptr<function, u32>) -> u32 {
+    *state = *state * 747796405u + 2891336453u;
+    let word = ((*state >> ((*state >> 28u) + 4u)) ^ *state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
+fn rand(state: ptr<function, u32>) -> f32 {
+    return f32(pcg_next(state)) * (1.0 / 4294967296.0);
+}
+
+// Un repère orthonormé autour de `n`, pour orienter les tirages.
+fn make_tangent(n: vec3f) -> vec3f {
+    if abs(n.y) < 0.99 {
+        return normalize(cross(n, vec3f(0.0, 1.0, 0.0)));
+    }
+    return normalize(cross(n, vec3f(1.0, 0.0, 0.0)));
+}
+
+// Tirage « cosinus » sur l'hémisphère au-dessus de `n` : les directions
+// proches de la normale sortent plus souvent — exactement dans la
+// proportion où elles comptent (loi de Lambert). Grâce à ça, l'estimateur
+// se réduit à `throughput *= albedo`, sans facteurs correctifs.
+fn cosine_hemisphere(n: vec3f, state: ptr<function, u32>) -> vec3f {
+    let u1 = rand(state);
+    let u2 = rand(state);
+    let r = sqrt(u1);
+    let phi = 6.2831853 * u2;
+    let t = make_tangent(n);
+    let b = cross(n, t);
+    return normalize(t * (r * cos(phi)) + b * (r * sin(phi)) + n * sqrt(max(0.0, 1.0 - u1)));
+}
+
+// Une direction tirée dans le disque solaire (ombres douces).
+fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
+    let to_sun = -light_dir();
+    let t = make_tangent(to_sun);
+    let b = cross(to_sun, t);
+    let r = SUN_ANGULAR_RADIUS * sqrt(rand(state));
+    let phi = 6.2831853 * rand(state);
+    return normalize(to_sun + t * (r * cos(phi)) + b * (r * sin(phi)));
+}
+
 // ---------------------------------------------------- intersections -----
 
-// Ce que le rayon a rencontré. t = distance le long du rayon (l'objet le
-// plus proche est celui au plus petit t positif).
 struct Hit {
     ok: bool,
     t: f32,
@@ -90,8 +158,6 @@ struct Hit {
     reflectivity: f32,
 };
 
-// Rayon contre sphère : on résout ||o + t·d - centre||² = r², une simple
-// équation du second degré. Discriminant négatif = le rayon passe à côté.
 fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
     let oc = ro - center;
     let b = dot(oc, rd);
@@ -100,24 +166,16 @@ fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
     if disc < 0.0 {
         return -1.0;
     }
-    let t = -b - sqrt(disc); // la plus proche des deux solutions
-    return t;
+    return -b - sqrt(disc);
 }
 
-// Rayon contre triangle : l'algorithme de Möller–Trumbore, LE classique
-// du domaine (c'est aussi ce que les cœurs RT des cartes NVIDIA câblent
-// en silicium). Idée : exprimer le point d'impact en coordonnées
-// barycentriques (u, v) — « à quel point suis-je proche de chaque
-// sommet » — et vérifier qu'il tombe bien DANS le triangle :
-// u ≥ 0, v ≥ 0, u + v ≤ 1.
-// t < 0 = raté. u et v sont les coordonnées barycentriques de l'impact —
-// on les garde : elles servent aussi à interpoler les normales.
 struct TriHit {
     t: f32,
     u: f32,
     v: f32,
 };
 
+// Möller–Trumbore : l'impact en coordonnées barycentriques (u, v).
 fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> TriHit {
     var miss: TriHit;
     miss.t = -1.0;
@@ -126,31 +184,27 @@ fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> TriHit {
     let pvec = cross(rd, e2);
     let det = dot(e1, pvec);
     if abs(det) < 1e-8 {
-        return miss; // rayon dans le plan du triangle
+        return miss;
     }
     let inv_det = 1.0 / det;
     let tvec = ro - tri.v0;
-    let u = dot(tvec, pvec) * inv_det;
-    if u < 0.0 || u > 1.0 {
+    let bu = dot(tvec, pvec) * inv_det;
+    if bu < 0.0 || bu > 1.0 {
         return miss;
     }
     let qvec = cross(tvec, e1);
-    let v = dot(rd, qvec) * inv_det;
-    if v < 0.0 || u + v > 1.0 {
+    let bv = dot(rd, qvec) * inv_det;
+    if bv < 0.0 || bu + bv > 1.0 {
         return miss;
     }
     var hit: TriHit;
     hit.t = dot(e2, qvec) * inv_det;
-    hit.u = u;
-    hit.v = v;
+    hit.u = bu;
+    hit.v = bv;
     return hit;
 }
 
-// Rayon contre boîte (AABB) : la méthode des « slabs ». Pour chaque axe,
-// l'intervalle de t pendant lequel le rayon est entre les deux faces ;
-// si les trois intervalles se recouvrent, le rayon traverse la boîte.
-// Retourne -1.0 si raté ou plus loin que t_max (inutile de descendre :
-// on a déjà trouvé plus proche).
+// AABB par la méthode des slabs.
 fn hit_aabb(ro: vec3f, inv_rd: vec3f, aabb_min: vec3f, aabb_max: vec3f, t_max: f32) -> f32 {
     let t0 = (aabb_min - ro) * inv_rd;
     let t1 = (aabb_max - ro) * inv_rd;
@@ -164,24 +218,17 @@ fn hit_aabb(ro: vec3f, inv_rd: vec3f, aabb_min: vec3f, aabb_max: vec3f, t_max: f
     return t_enter;
 }
 
-// Rayon contre le sol (plan horizontal y = GROUND_Y).
 fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
     if abs(rd.y) < 1e-5 {
-        return -1.0; // rayon parallèle au sol
+        return -1.0;
     }
     return (GROUND_Y - ro.y) / rd.y;
 }
 
-// Teste le triangle `index` et met à jour `best` s'il est plus proche.
-// Partagé par le parcours BVH et l'oracle brute force : le même code
-// exactement, seule la SÉLECTION des triangles à tester change.
 fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     let tri = triangles[index];
     let h = hit_triangle(ro, rd, tri);
     if h.t > 1e-3 && h.t < (*best).t {
-        // La normale lissée : le mélange des trois normales de sommets,
-        // pondéré par la position de l'impact dans le triangle (u, v).
-        // C'est ce qui fait paraître RONDE une surface faite de facettes.
         let n = normalize(tri.n0 * (1.0 - h.u - h.v) + tri.n1 * h.u + tri.n2 * h.v);
         (*best).ok = true;
         (*best).t = h.t;
@@ -191,8 +238,6 @@ fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     }
 }
 
-// Teste la scène entière (sphères + triangles + sol) et garde l'impact
-// le plus proche. Les triangles passent par le BVH — ou par l'oracle.
 fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     var best: Hit;
     best.ok = false;
@@ -212,29 +257,20 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     }
 
     if u.use_bvh == 1u {
-        // Parcours du BVH, sans récursion (interdite sur GPU) : une pile
-        // d'indices de nœuds à visiter. On ne descend dans un nœud que si
-        // le rayon touche sa boîte PLUS PRÈS que le meilleur impact connu.
-        // Division sécurisée : un rayon pile parallèle à un axe donnerait 0.
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
         let inv_rd = 1.0 / safe_rd;
-
         var stack: array<u32, 32>;
-        var sp = 0u;       // hauteur de pile
-        var node_idx = 0u; // on part de la racine
-
+        var sp = 0u;
+        var node_idx = 0u;
         loop {
             let node = bvh[node_idx];
             var descend = false;
             if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t) >= 0.0 {
                 if node.count > 0u {
-                    // Feuille : les quelques triangles, testés pour de vrai.
                     for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
                         test_triangle(ro, rd, j, &best);
                     }
                 } else {
-                    // Nœud interne : l'enfant droit attendra sur la pile,
-                    // on descend d'abord à gauche.
                     stack[sp] = node.left_or_first;
                     sp += 1u;
                     node_idx += 1u;
@@ -243,15 +279,14 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
             if !descend {
                 if sp == 0u {
-                    break; // plus rien à visiter
+                    break;
                 }
                 sp -= 1u;
                 node_idx = stack[sp];
             }
         }
     } else {
-        // L'oracle : chaque triangle, un par un. Lent exprès — c'est la
-        // version dont la justesse est évidente, celle qui juge les autres.
+        // L'oracle géométrie : chaque triangle, un par un.
         for (var i = 0u; i < u.triangle_count; i++) {
             test_triangle(ro, rd, i, &best);
         }
@@ -263,7 +298,6 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.ok = true;
         best.t = t;
         best.normal = vec3f(0.0, 1.0, 0.0);
-        // Un damier : les cases selon la parité de floor(x)+floor(z).
         let checker = (i32(floor(p.x)) + i32(floor(p.z))) % 2;
         best.albedo = select(vec3f(0.85), vec3f(0.25), checker == 0);
         best.reflectivity = 0.08;
@@ -271,75 +305,107 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     return best;
 }
 
-// Le point est-il à l'ombre ? On lance un rayon VERS la lampe : si
-// quelque chose se trouve sur le chemin, la lumière n'arrive pas.
-//
-// Le décalage `n * BIAS` évite l'« acné d'ombre » : parti pile de la
-// surface, le rayon se re-toucherait lui-même (erreurs d'arrondi) et la
-// surface se moucheté de faux points d'ombre. Trop petit = acné sur les
-// maillages denses ; trop grand = ombres qui « décollent » des objets.
-const SHADOW_BIAS: f32 = 4e-3;
-
-fn in_shadow(p: vec3f, n: vec3f) -> bool {
-    let shadow = intersect_scene(p + n * SHADOW_BIAS, -light_dir());
-    return shadow.ok;
+fn occluded(p: vec3f, n: vec3f, dir: vec3f) -> bool {
+    return intersect_scene(p + n * SHADOW_BIAS, dir).ok;
 }
 
-// Le ciel : un dégradé selon la hauteur du rayon. C'est ce que « voit »
-// un rayon qui ne touche rien.
-fn sky(rd: vec3f) -> vec3f {
-    let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
-    return mix(vec3f(0.35, 0.42, 0.55), vec3f(0.05, 0.10, 0.25), t);
+// ------------------------------------------------------- le chemin ------
+
+// Suit UN chemin de lumière : caméra → surface → rebond → … → ciel.
+// `throughput` = la fraction d'énergie qui survit aux rebonds (chaque
+// surface mate absorbe 1 - albedo).
+fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
+    var ro = ro_in;
+    var rd = rd_in;
+    var radiance = vec3f(0.0);
+    var throughput = vec3f(1.0);
+    // Le four blanc rebondit plus longtemps : tronquer des chemins, c'est
+    // perdre de l'énergie — précisément ce que ce test doit détecter.
+    let max_bounces = select(3u, 8u, u.furnace == 1u);
+
+    for (var bounce = 0u; bounce < max_bounces; bounce++) {
+        let hit = intersect_scene(ro, rd);
+        if !hit.ok {
+            radiance += throughput * sky_radiance(rd);
+            break;
+        }
+
+        var albedo = hit.albedo;
+        var reflectivity = hit.reflectivity;
+        if u.furnace == 1u {
+            albedo = vec3f(1.0);
+            reflectivity = 0.0;
+        }
+
+        let p = ro + rd * hit.t;
+        var n = hit.normal;
+        if dot(n, rd) > 0.0 {
+            n = -n; // toujours face au rayon (surfaces vues de derrière)
+        }
+
+        // Lumière directe : un rayon vers un point aléatoire du disque
+        // solaire. Le tirage aléatoire EST la pénombre : au bord d'une
+        // ombre, une partie des tirages voit le soleil, l'autre non.
+        if u.furnace == 0u {
+            let sun_dir = sample_sun_dir(state);
+            let n_dot_l = dot(n, sun_dir);
+            if n_dot_l > 0.0 && !occluded(p, n, sun_dir) {
+                radiance += throughput * albedo * SUN_ENERGY * n_dot_l;
+            }
+        }
+
+        // Le rebond : miroir ou diffus, tiré au sort selon la
+        // réflectivité (choisir UN lobe par rebond garde l'énergie juste :
+        // en moyenne, chaque lobe reçoit exactement sa part).
+        if rand(state) < reflectivity {
+            rd = reflect(rd, n); // miroir : l'énergie file, sans teinte
+        } else {
+            throughput *= albedo; // mat : la surface absorbe le reste
+            rd = cosine_hemisphere(n, state);
+        }
+        ro = p + n * SHADOW_BIAS;
+    }
+    return radiance;
 }
 
-// ------------------------------------------------------------- rendu ----
+// Compression des hautes lumières vers l'écran (courbe « ACES » approchée,
+// la même famille que celle des appareils photo et des moteurs récents).
+fn tonemap(x: vec3f) -> vec3f {
+    let v = x * 0.8; // exposition
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
+}
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
     if gid.x >= u.size.x || gid.y >= u.size.y {
         return;
     }
+    let pixel_index = gid.y * u.size.x + gid.x;
+    // La graine : pixel + numéro d'image, brassés.
+    var state = pixel_index * 9781u + u.frame_index * 26699u + 1u;
 
-    // Du pixel au rayon : coordonnées normalisées [-1, 1] (y vers le haut),
-    // puis direction = avant + un peu de droite + un peu de haut.
-    let px = (f32(gid.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
-    let py = 1.0 - (f32(gid.y) + 0.5) / f32(u.size.y) * 2.0;
-    var ro = u.eye;
-    var rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
-
-    var color = vec3f(0.0);
-    var throughput = vec3f(1.0); // ce qui reste d'énergie après les rebonds
-
-    // Les reflets sans récursion (interdite sur GPU) : une boucle.
-    // À chaque rebond, `throughput` s'atténue selon la réflectivité.
-    for (var bounce = 0u; bounce < MAX_BOUNCES; bounce++) {
-        let hit = intersect_scene(ro, rd);
-        if !hit.ok {
-            color += throughput * sky(rd);
-            break;
-        }
-
-        let p = ro + rd * hit.t;
-
-        // Lumière directe : loi de Lambert (plus la surface fait face à la
-        // lampe, plus elle est éclairée) × ombre portée (0 ou 1).
-        let facing = max(dot(hit.normal, -light_dir()), 0.0);
-        var direct = facing * 1.15;
-        if facing > 0.0 && in_shadow(p, hit.normal) {
-            direct = 0.0;
-        }
-        let ambient = 0.18 * sky(hit.normal); // le ciel éclaire un peu tout
-
-        color += throughput * (1.0 - hit.reflectivity) * hit.albedo * (direct + ambient);
-
-        if hit.reflectivity < 0.02 {
-            break; // surface mate : le trajet s'arrête ici
-        }
-        // Rebond miroir : le rayon repart symétriquement à la normale.
-        throughput *= hit.reflectivity;
-        rd = reflect(rd, hit.normal);
-        ro = p + hit.normal * SHADOW_BIAS; // décollé de la surface (sinon il se re-touche)
+    var sample_sum = vec3f(0.0);
+    for (var s = 0u; s < u.samples_per_frame; s++) {
+        // Le rayon part d'un point aléatoire DANS le pixel (et pas de son
+        // centre) : en accumulant, les bords d'objets se lissent —
+        // l'anti-aliasing tombe gratuitement du Monte-Carlo.
+        let jx = rand(&state);
+        let jy = rand(&state);
+        let px = (f32(gid.x) + jx) / f32(u.size.x) * 2.0 - 1.0;
+        let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
+        let rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
+        sample_sum += trace_path(u.eye, rd, &state);
     }
 
-    textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(color, 1.0));
+    // Accumulation : rgb = somme, a = nombre d'échantillons.
+    var total = vec4f(sample_sum, f32(u.samples_per_frame));
+    if u.reset == 0u {
+        total += accum[pixel_index];
+    }
+    accum[pixel_index] = total;
+
+    let mean = total.rgb / max(total.a, 1.0);
+    // Le four blanc se mesure en linéaire : pas de tone mapping.
+    let out = select(tonemap(mean), clamp(mean, vec3f(0.0), vec3f(1.0)), u.furnace == 1u);
+    textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(out, 1.0));
 }
