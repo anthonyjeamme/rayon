@@ -27,8 +27,8 @@ bytemuck = { version = "1", features = ["derive"] }  # transmuter nos structs en
 [profile.dev.package."*"]
 opt-level = 2
 
-# Et notre propre code garde un minimum d'optimisation : la déformation et
-# le refit brassent 65k triangles par image sur le CPU — en opt-level 0,
-# c'est 10-20× plus lent et ça devient LE goulot d'étranglement.
+# Et notre propre code est optimisé à fond même en dev : le skinning et le
+# BVH brassent ~36k triangles par frame sur le CPU — chaque niveau d'opt
+# compte, et on ne débogue pas au pas-à-pas dans ce projet.
 [profile.dev]
-opt-level = 1
+opt-level = 3

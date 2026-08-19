@@ -45,7 +45,9 @@ struct RtUniforms {
     // Reconstruction), 0 = profondeur « hardware » [0,1] (pour DLSS SR).
     depth_linear: u32,
     light_count: u32,
-    _pad2: u32,
+    // 0 = pas de soleil (scène intérieure : le plafond le bloque de toute
+    // façon, autant économiser un rayon d'ombre par rebond).
+    sun_enabled: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -116,6 +118,17 @@ struct QuadLight {
     emission: vec3f,
 };
 @group(0) @binding(14) var<storage, read> lights: array<QuadLight>;
+
+// Les positions SEULES des triangles : le buffer « chaud » de la
+// traversée. Un test d'intersection n'a besoin que de 48 octets — pas
+// des 144 du triangle complet (normales, albedo, émission…), qu'on ne
+// lit qu'UNE fois, à l'impact retenu.
+struct TrianglePos {
+    v0: vec3f,
+    v1: vec3f,
+    v2: vec3f,
+};
+@group(0) @binding(15) var<storage, read> tri_pos: array<TrianglePos>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -227,7 +240,7 @@ struct TriHit {
 };
 
 // Möller–Trumbore : l'impact en coordonnées barycentriques (u, v).
-fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> TriHit {
+fn hit_triangle(ro: vec3f, rd: vec3f, tri: TrianglePos) -> TriHit {
     var miss: TriHit;
     miss.t = -1.0;
     let e1 = tri.v1 - tri.v0;
@@ -276,17 +289,13 @@ fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
     return (GROUND_Y - ro.y) / rd.y;
 }
 
+// La boucle chaude : positions seules, et RIEN d'autre. Les attributs de
+// l'impact retenu sont résolus une fois la traversée terminée.
 fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
-    let tri = triangles[index];
-    let h = hit_triangle(ro, rd, tri);
+    let h = hit_triangle(ro, rd, tri_pos[index]);
     if h.t > 1e-3 && h.t < (*best).t {
-        let n = normalize(tri.n0 * (1.0 - h.u - h.v) + tri.n1 * h.u + tri.n2 * h.v);
         (*best).ok = true;
         (*best).t = h.t;
-        (*best).normal = n;
-        (*best).albedo = tri.albedo;
-        (*best).reflectivity = tri.reflectivity;
-        (*best).emission = tri.emission;
         (*best).tri = i32(index);
         (*best).bu = h.u;
         (*best).bv = h.v;
@@ -318,30 +327,58 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     if u.use_bvh == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
         let inv_rd = 1.0 / safe_rd;
-        var stack: array<u32, 32>;
+        // Taille calibrée : l'arbre (coupe médiane) est équilibré, sa
+        // profondeur est ~log2(n/4) ≈ 14 pour 40k triangles. Une pile
+        // trop grande gaspille des registres GPU → moins de threads
+        // résidents → tout ralentit.
+        var stack: array<u32, 20>;
         var sp = 0u;
         var node_idx = 0u;
-        loop {
-            let node = bvh[node_idx];
-            var descend = false;
-            if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t) >= 0.0 {
+        // La racine se teste une fois ; ensuite, chaque nœud interne teste
+        // les boîtes de ses DEUX enfants et descend d'abord dans la plus
+        // PROCHE — l'impact qu'on y trouve raccourcit best.t, ce qui
+        // permet très souvent d'élaguer l'autre enfant sans le visiter.
+        if hit_aabb(ro, inv_rd, bvh[0].aabb_min, bvh[0].aabb_max, best.t) >= 0.0 {
+            loop {
+                let node = bvh[node_idx];
+                var descend = false;
                 if node.count > 0u {
                     for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
                         test_triangle(ro, rd, tri_order[j], &best);
                     }
                 } else {
-                    stack[sp] = node.left_or_first;
-                    sp += 1u;
-                    node_idx += 1u;
-                    descend = true;
+                    let left = node_idx + 1u;
+                    let right = node.left_or_first;
+                    let lnode = bvh[left];
+                    let rnode = bvh[right];
+                    let tl = hit_aabb(ro, inv_rd, lnode.aabb_min, lnode.aabb_max, best.t);
+                    let tr = hit_aabb(ro, inv_rd, rnode.aabb_min, rnode.aabb_max, best.t);
+                    if tl >= 0.0 && tr >= 0.0 {
+                        // Les deux : la plus proche d'abord, l'autre en attente.
+                        if tl <= tr {
+                            node_idx = left;
+                            stack[sp] = right;
+                        } else {
+                            node_idx = right;
+                            stack[sp] = left;
+                        }
+                        sp += 1u;
+                        descend = true;
+                    } else if tl >= 0.0 {
+                        node_idx = left;
+                        descend = true;
+                    } else if tr >= 0.0 {
+                        node_idx = right;
+                        descend = true;
+                    }
                 }
-            }
-            if !descend {
-                if sp == 0u {
-                    break;
+                if !descend {
+                    if sp == 0u {
+                        break;
+                    }
+                    sp -= 1u;
+                    node_idx = stack[sp];
                 }
-                sp -= 1u;
-                node_idx = stack[sp];
             }
         }
     } else {
@@ -363,11 +400,84 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.emission = vec3f(0.0);
         best.tri = -1;
     }
+
+    // L'impact retenu est un triangle : c'est MAINTENANT (une seule fois)
+    // qu'on lit ses attributs complets — normales interpolées, matière.
+    if best.tri >= 0 {
+        let tri = triangles[u32(best.tri)];
+        best.normal =
+            normalize(tri.n0 * (1.0 - best.bu - best.bv) + tri.n1 * best.bu + tri.n2 * best.bv);
+        best.albedo = tri.albedo;
+        best.reflectivity = tri.reflectivity;
+        best.emission = tri.emission;
+    }
     return best;
 }
 
-fn occluded(p: vec3f, n: vec3f, dir: vec3f) -> bool {
-    return intersect_scene(p + n * SHADOW_BIAS, dir).ok;
+// Le test d'ombre : y a-t-il QUELQUE CHOSE entre le point et la source,
+// à moins de t_max ? Contrairement à intersect_scene, on n'a pas besoin
+// de l'impact LE PLUS PROCHE — le premier venu suffit pour dire « bouché »,
+// et on s'arrête là. C'est ~2× moins cher, et les rayons d'ombre sont
+// majoritaires dans une scène éclairée par des lampes.
+fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
+    for (var i = 0u; i < u.sphere_count; i++) {
+        let t = hit_sphere(ro, rd, sphere_center(i), spheres[i].radius);
+        if t > 1e-3 && t < t_max {
+            return true;
+        }
+    }
+    let tg = hit_ground(ro, rd);
+    if tg > 1e-3 && tg < t_max {
+        return true;
+    }
+
+    if u.use_bvh == 1u {
+        let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
+        let inv_rd = 1.0 / safe_rd;
+        // Taille calibrée : l'arbre (coupe médiane) est équilibré, sa
+        // profondeur est ~log2(n/4) ≈ 14 pour 40k triangles. Une pile
+        // trop grande gaspille des registres GPU → moins de threads
+        // résidents → tout ralentit.
+        var stack: array<u32, 20>;
+        var sp = 0u;
+        var node_idx = 0u;
+        loop {
+            let node = bvh[node_idx];
+            var descend = false;
+            if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, t_max) >= 0.0 {
+                if node.count > 0u {
+                    for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
+                        let h = hit_triangle(ro, rd, tri_pos[tri_order[j]]);
+                        if h.t > 1e-3 && h.t < t_max {
+                            return true; // bouché — inutile de chercher mieux
+                        }
+                    }
+                } else {
+                    // Pas de tri par distance ici : n'importe quel impact
+                    // fait l'affaire, l'ordre de visite est indifférent.
+                    stack[sp] = node.left_or_first;
+                    sp += 1u;
+                    node_idx += 1u;
+                    descend = true;
+                }
+            }
+            if !descend {
+                if sp == 0u {
+                    break;
+                }
+                sp -= 1u;
+                node_idx = stack[sp];
+            }
+        }
+    } else {
+        for (var i = 0u; i < u.triangle_count; i++) {
+            let h = hit_triangle(ro, rd, tri_pos[i]);
+            if h.t > 1e-3 && h.t < t_max {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // ------------------------------------------------------- le chemin ------
@@ -380,11 +490,10 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     var rd = rd_in;
     var radiance = vec3f(0.0);
     var throughput = vec3f(1.0);
-    // Le four blanc rebondit longtemps : tronquer des chemins, c'est
-    // perdre de l'énergie — précisément ce que ce test doit détecter.
-    // Le plafond à 64 n'est presque jamais atteint : la roulette russe
-    // (plus bas) termine les chemins AVANT, sans biais.
-    let max_bounces = select(3u, 64u, u.furnace == 1u);
+    // Le plafond de rebonds n'est presque jamais atteint : la roulette
+    // russe (en bas de boucle) termine les chemins AVANT, sans biais —
+    // fini le « 3 rebonds et on coupe » qui assombrissait les intérieurs.
+    let max_bounces = select(8u, 64u, u.furnace == 1u);
     // Les lampes sont déjà comptées par l'échantillonnage direct : un
     // rebond DIFFUS qui les touche « par hasard » ne doit pas les recompter
     // (double comptage = énergie inventée). Seuls les rayons dont le
@@ -426,10 +535,12 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         if u.furnace == 0u {
             // 1. Le soleil : un rayon vers un point aléatoire de son
             //    disque. Le tirage EST la pénombre.
-            let sun_dir = sample_sun_dir(state);
-            let n_dot_l = dot(n, sun_dir);
-            if n_dot_l > 0.0 && !occluded(p, n, sun_dir) {
-                radiance += throughput * albedo * SUN_ENERGY * n_dot_l;
+            if u.sun_enabled == 1u {
+                let sun_dir = sample_sun_dir(state);
+                let n_dot_l = dot(n, sun_dir);
+                if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
+                    radiance += throughput * albedo * SUN_ENERGY * n_dot_l;
+                }
             }
 
             // 2. Les lampes : on en tire UNE au sort, un point au hasard
@@ -451,10 +562,9 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                 // La lampe éclaire des deux côtés (abs) — panneau lumineux.
                 let cos_light = abs(dot(light_n, ldir));
                 if cos_surface > 0.0 && cos_light > 0.0 {
-                    let shadow = intersect_scene(p + n * SHADOW_BIAS, ldir);
-                    // Visible si rien AVANT la lampe (la lampe elle-même
-                    // compte comme atteinte).
-                    if !shadow.ok || shadow.t >= dist - 2.0 * SHADOW_BIAS {
+                    // Visible si rien AVANT la lampe (le quad de la lampe
+                    // est à t = dist, exclu par la marge).
+                    if !occluded_within(p + n * SHADOW_BIAS, ldir, dist - 2.0 * SHADOW_BIAS) {
                         let geometry = cos_surface * cos_light / max(dist * dist, 1e-4);
                         radiance += throughput * (albedo / 3.14159265)
                             * light.emission * geometry * area * f32(u.light_count);
@@ -476,15 +586,32 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         }
         ro = p + n * SHADOW_BIAS;
 
-        // La roulette russe (mode four blanc) : au-delà de 8 rebonds, un
-        // chemin est tué avec 5 % de chances — et les survivants sont
-        // amplifiés d'autant. L'espérance est EXACTE : on coupe le calcul
-        // sans perdre d'énergie, seulement en ajoutant un peu de variance.
-        if u.furnace == 1u && bounce >= 8u {
-            if rand(state) > 0.95 {
+        // La roulette russe : un chemin est tué au hasard — et les
+        // survivants amplifiés d'autant. L'espérance est EXACTE : on coupe
+        // le calcul sans perdre d'énergie, en ajoutant un peu de variance.
+        if u.furnace == 1u {
+            // Four blanc : survie fixe élevée après 8 rebonds.
+            if bounce >= 8u {
+                if rand(state) > 0.95 {
+                    break;
+                }
+                throughput /= 0.95;
+            }
+        } else if bounce >= 1u {
+            // Temps réel : la survie suit l'énergie restante — un chemin
+            // qui ne transporte presque plus rien meurt vite. Le facteur
+            // 0.75 durcit la roulette : plus de bruit par image, mais le
+            // débruiteur s'en charge — et chaque rebond économisé se paie
+            // en fps. Toujours sans biais : les survivants compensent.
+            let p_survive = clamp(
+                0.75 * max(throughput.r, max(throughput.g, throughput.b)),
+                0.05,
+                0.90,
+            );
+            if rand(state) >= p_survive {
                 break;
             }
-            throughput /= 0.95;
+            throughput /= p_survive;
         }
     }
     return radiance;

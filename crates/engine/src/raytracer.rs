@@ -105,6 +105,33 @@ impl Triangle {
     }
 }
 
+/// Les positions SEULES d'un triangle (48 octets au lieu de 144) : c'est
+/// tout ce que la traversée du BVH a besoin de lire, et elle en lit des
+/// millions par frame — la bande passante mémoire est le nerf de la guerre.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct TrianglePos {
+    pub v0: [f32; 3],
+    _pad0: f32,
+    pub v1: [f32; 3],
+    _pad1: f32,
+    pub v2: [f32; 3],
+    _pad2: f32,
+}
+
+impl From<&Triangle> for TrianglePos {
+    fn from(t: &Triangle) -> Self {
+        Self {
+            v0: t.v0,
+            _pad0: 0.0,
+            v1: t.v1,
+            _pad1: 0.0,
+            v2: t.v2,
+            _pad2: 0.0,
+        }
+    }
+}
+
 /// Une lampe rectangulaire : un coin, deux arêtes, une émission.
 /// Miroir exact du `struct QuadLight` de raytrace.wgsl.
 #[repr(C)]
@@ -177,11 +204,26 @@ pub fn demo_lights() -> Vec<QuadLight> {
 pub fn demo_triangles() -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
-    // Un rectangle mural = deux triangles plats.
+    // Un rectangle mural, découpé en grille 8×8 : des triangles géants
+    // (murs entiers) donnent des boîtes de BVH énormes que chaque rayon
+    // de la pièce doit visiter — les découper resserre l'arbre.
     let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3]| {
-        let (a, b, c, d) = (corner, corner + e1, corner + e1 + e2, corner + e2);
-        triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
-        triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
+        const N: u32 = 8;
+        for i in 0..N {
+            for j in 0..N {
+                let o = corner
+                    + e1 * (i as f32 / N as f32)
+                    + e2 * (j as f32 / N as f32);
+                let (a, b, c, d) = (
+                    o,
+                    o + e1 / N as f32,
+                    o + e1 / N as f32 + e2 / N as f32,
+                    o + e2 / N as f32,
+                );
+                triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
+                triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
+            }
+        }
     };
 
     // La pièce : x ∈ [-3, 3], plafond y = 3.2, fond z = -2.5, ouverte
@@ -276,7 +318,7 @@ struct RtUniforms {
     jitter_fixed: u32,
     depth_linear: u32,
     light_count: u32,
-    _pad: u32,
+    sun_enabled: u32,
 }
 
 /// Les ressources qui dépendent de la résolution de RENDU : recréées à
@@ -329,6 +371,8 @@ pub struct RayTracer {
     light_buffer: wgpu::Buffer,
     light_count: u32,
     triangle_buffer: wgpu::Buffer,
+    /// Les positions seules (buffer « chaud » de la traversée).
+    tri_pos_buffer: wgpu::Buffer,
     /// Les triangles de la frame précédente (même ordre, stable) : la
     /// matière première des motion vectors.
     prev_triangle_buffer: wgpu::Buffer,
@@ -343,11 +387,10 @@ pub struct RayTracer {
     current_triangles: Vec<Triangle>,
     /// La géométrie de la frame précédente (motion vectors).
     prev_triangles: Vec<Triangle>,
-    /// L'arbre, RECONSTRUIT à chaque image : un personnage qui marche
-    /// déforme trop pour un simple refit, et à cette échelle (~15k
-    /// triangles) le rebuild complet coûte ~1 ms. Le refit reprendra du
-    /// service pour les grandes scènes.
+    /// L'arbre : rebuild complet 1 frame sur 4, refit sinon.
     nodes: Vec<crate::bvh::BvhNode>,
+    /// La table d'indices qui va avec (stable entre deux rebuilds).
+    order: Vec<u32>,
     sphere_count: u32,
     triangle_count: u32,
     /// Le BVH est la voie normale ; `false` = brute force, l'oracle.
@@ -359,6 +402,10 @@ pub struct RayTracer {
     /// Le test du four blanc : scène toute blanche, ciel blanc, pas de
     /// soleil — l'image doit être un blanc uniforme exact.
     pub furnace: bool,
+    /// Le soleil. Éteint par défaut : la scène est une pièce dont le
+    /// plafond le bloque — chaque rayon d'ombre vers lui serait payé
+    /// pour rien.
+    pub sun_enabled: bool,
     /// Numéro d'image : la graine du hasard (déterministe).
     frame_index: u32,
     /// Dernier temps de scène préparé : évite de re-skinner et de
@@ -454,6 +501,12 @@ impl RayTracer {
         let triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("triangles"),
             size: (triangle_count * std::mem::size_of::<Triangle>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tri_pos_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("positions des triangles"),
+            size: (triangle_count * std::mem::size_of::<TrianglePos>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -642,6 +695,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 15 : les positions seules (traversée).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 15,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -753,6 +817,7 @@ impl RayTracer {
             &sphere_buffer,
             &light_buffer,
             &triangle_buffer,
+            &tri_pos_buffer,
             &prev_triangle_buffer,
             &order_buffer,
             &bvh_buffer,
@@ -770,6 +835,7 @@ impl RayTracer {
             light_buffer,
             light_count: lights.len() as u32,
             triangle_buffer,
+            tri_pos_buffer,
             prev_triangle_buffer,
             order_buffer,
             bvh_buffer,
@@ -780,9 +846,11 @@ impl RayTracer {
             current_triangles: Vec::with_capacity(triangle_count),
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
+            order: Vec::new(),
             use_bvh: true,
             samples_per_frame: 1,
             furnace: false,
+            sun_enabled: false,
             frame_index: 0,
             last_scene_time: None,
             sampler,
@@ -808,6 +876,7 @@ impl RayTracer {
         sphere_buffer: &wgpu::Buffer,
         light_buffer: &wgpu::Buffer,
         triangle_buffer: &wgpu::Buffer,
+        tri_pos_buffer: &wgpu::Buffer,
         prev_triangle_buffer: &wgpu::Buffer,
         order_buffer: &wgpu::Buffer,
         bvh_buffer: &wgpu::Buffer,
@@ -939,6 +1008,10 @@ impl RayTracer {
                     binding: 14,
                     resource: light_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 15,
+                    resource: tri_pos_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -976,6 +1049,7 @@ impl RayTracer {
             &self.sphere_buffer,
             &self.light_buffer,
             &self.triangle_buffer,
+            &self.tri_pos_buffer,
             &self.prev_triangle_buffer,
             &self.order_buffer,
             &self.bvh_buffer,
@@ -1069,7 +1143,12 @@ impl RayTracer {
             DlssMode::RayReconstruction if runtime.ray_reconstruction_supported => {
                 match dlss_wgpu::ray_reconstruction::DlssRayReconstruction::new(
                     display,
-                    dlss_wgpu::DlssPerfQualityMode::Auto,
+                    // Performance (rendu à la moitié de la résolution dans
+                    // chaque dimension = 4× moins de rayons) : la traversée
+                    // logicielle du BVH est notre plafond tant que les
+                    // cœurs RT ne sont pas branchés — le débruiteur
+                    // reconstruit très bien à ce ratio.
+                    dlss_wgpu::DlssPerfQualityMode::Performance,
                     flags,
                     // La rugosité voyage dans le canal alpha des normales.
                     dlss_wgpu::ray_reconstruction::DlssRayReconstructionRoughnessMode::Packed,
@@ -1187,19 +1266,31 @@ impl RayTracer {
             if self.prev_triangles.is_empty() {
                 self.prev_triangles = self.current_triangles.clone();
             }
-            let (nodes, order) = crate::bvh::build(&self.current_triangles);
-            self.nodes = nodes;
+            // L'arbre : RECONSTRUIT une frame sur quatre, REGONFLÉ (refit,
+            // même structure, boîtes mises à jour) le reste du temps —
+            // le refit est O(n) et bien plus léger. Sur une animation qui
+            // boucle en ~1 s, la structure ne se périme pas en 4 frames.
+            if self.nodes.is_empty() || self.frame_index % 4 == 0 {
+                let (nodes, order) = crate::bvh::build(&self.current_triangles);
+                self.nodes = nodes;
+                self.order = order;
+                queue.write_buffer(&self.order_buffer, 0, bytemuck::cast_slice(&self.order));
+            } else {
+                crate::bvh::refit(&mut self.nodes, &self.current_triangles, &self.order);
+            }
             queue.write_buffer(
                 &self.triangle_buffer,
                 0,
                 bytemuck::cast_slice(&self.current_triangles),
             );
+            let positions: Vec<TrianglePos> =
+                self.current_triangles.iter().map(TrianglePos::from).collect();
+            queue.write_buffer(&self.tri_pos_buffer, 0, bytemuck::cast_slice(&positions));
             queue.write_buffer(
                 &self.prev_triangle_buffer,
                 0,
                 bytemuck::cast_slice(&self.prev_triangles),
             );
-            queue.write_buffer(&self.order_buffer, 0, bytemuck::cast_slice(&order));
             queue.write_buffer(&self.bvh_buffer, 0, bytemuck::cast_slice(&self.nodes));
         }
         self.frame_index = self.frame_index.wrapping_add(1);
@@ -1248,7 +1339,7 @@ impl RayTracer {
             jitter_fixed: dlss_this_frame as u32,
             depth_linear: depth_linear as u32,
             light_count: self.light_count,
-            _pad: 0,
+            sun_enabled: self.sun_enabled as u32,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

@@ -7,6 +7,7 @@
 //!   une image hors écran, l'enregistre en PNG et s'arrête. `--raster`
 //!   pour l'ancien rendu rastérisé (conservé comme point de comparaison).
 
+mod bench;
 mod screenshot;
 
 use std::sync::Arc;
@@ -30,6 +31,14 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
+    if let Some(pos) = args.iter().position(|a| a == "--bench") {
+        let (w, h) = args
+            .get(pos + 1)
+            .and_then(|s| s.split_once('x'))
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .unwrap_or((2560, 1417));
+        return bench::run(w, h);
+    }
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let path = args
             .get(pos + 1)
