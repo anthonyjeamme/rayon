@@ -41,15 +41,30 @@ pub struct Triangle {
     _pad1: f32,
     pub v2: [f32; 3],
     _pad2: f32,
+    /// Normales PAR SOMMET : le shader les interpole sur la surface du
+    /// triangle (« smooth shading »). C'est ce qui fait paraître ronde
+    /// une surface faite de facettes plates — sans ça, chaque facette a
+    /// sa normale et l'éclairage saute d'une facette à l'autre.
+    pub n0: [f32; 3],
+    _pad3: f32,
+    pub n1: [f32; 3],
+    _pad4: f32,
+    pub n2: [f32; 3],
+    _pad5: f32,
     pub albedo: [f32; 3],
     pub reflectivity: f32,
 }
 
 impl Triangle {
-    pub fn new(
+    /// Triangle « lisse » : une normale par sommet (surfaces courbes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn smooth(
         v0: Vec3,
         v1: Vec3,
         v2: Vec3,
+        n0: Vec3,
+        n1: Vec3,
+        n2: Vec3,
         albedo: [f32; 3],
         reflectivity: f32,
         deformable: bool,
@@ -61,9 +76,22 @@ impl Triangle {
             _pad1: 0.0,
             v2: v2.to_array(),
             _pad2: 0.0,
+            n0: n0.to_array(),
+            _pad3: 0.0,
+            n1: n1.to_array(),
+            _pad4: 0.0,
+            n2: n2.to_array(),
+            _pad5: 0.0,
             albedo,
             reflectivity,
         }
+    }
+
+    /// Triangle « plat » : la normale de la face aux trois sommets
+    /// (arêtes vives voulues, comme un cube).
+    pub fn flat(v0: Vec3, v1: Vec3, v2: Vec3, albedo: [f32; 3], reflectivity: f32) -> Self {
+        let n = (v1 - v0).cross(v2 - v0).normalize();
+        Self::smooth(v0, v1, v2, n, n, n, albedo, reflectivity, false)
     }
 }
 
@@ -75,10 +103,23 @@ fn deform(rest: &Triangle, time: f32) -> Triangle {
     if rest.deformable == 0.0 {
         return *rest;
     }
+    const AMPLITUDE: f32 = 0.12;
     let mut t = *rest;
-    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+    for (v, n) in [
+        (&mut t.v0, &mut t.n0),
+        (&mut t.v1, &mut t.n1),
+        (&mut t.v2, &mut t.n2),
+    ] {
         let phase = 3.0 * (v[0] + v[2]) + 4.0 * time;
-        v[1] += 0.10 * phase.sin();
+        v[1] += AMPLITUDE * phase.sin();
+        // La vague penche aussi les normales : pour une surface déplacée
+        // en hauteur, la normale s'incline à l'opposé de la pente
+        // (n' ∝ (nx - ny·∂d/∂x, ny, nz - ny·∂d/∂z)).
+        let slope = 3.0 * AMPLITUDE * phase.cos();
+        let old = Vec3::from(*n);
+        *n = Vec3::new(old.x - old.y * slope, old.y, old.z - old.y * slope)
+            .normalize()
+            .to_array();
     }
     t
 }
@@ -96,75 +137,57 @@ pub fn demo_triangles() -> Vec<Triangle> {
     let position = Vec3::new(-3.3, -1.0 + scale, -0.9);
     let place = |i: u16| position + rotation * (Vec3::from(vertices[i as usize].position) * scale);
     for tri in indices.chunks(3) {
-        triangles.push(Triangle::new(
+        // `flat` : arêtes vives, c'est un cube.
+        triangles.push(Triangle::flat(
             place(tri[0]),
             place(tri[1]),
             place(tri[2]),
             vertices[tri[0] as usize].color,
             0.06,
-            false, // le cube reste rigide
         ));
     }
 
     // Un tore : deux angles, le tour du grand cercle (theta) et le tour
     // du tube (phi) ; on maille en quads, chaque quad donne 2 triangles.
-    // Surélevé pour que l'ondulation (±0.10) ne passe pas sous le sol.
-    let center = Vec3::new(3.4, -0.65, -0.8);
-    let (big_r, small_r) = (0.62f32, 0.24f32);
-    let (rings, sides) = (40u32, 20u32);
+    // Au centre de la scène, surélevé pour que l'ondulation (±0.12)
+    // ne passe pas sous le sol.
+    let center = Vec3::new(0.0, -0.30, 0.0);
+    let (big_r, small_r) = (1.30f32, 0.45f32);
+    // Maillage dense : 256 × 128 quads = 65 536 triangles. C'est 40× la
+    // scène précédente — le stress test du couple BVH + refit.
+    let (rings, sides) = (256u32, 128u32);
     let point = |i: u32, j: u32| {
         let theta = i as f32 / rings as f32 * std::f32::consts::TAU;
         let phi = j as f32 / sides as f32 * std::f32::consts::TAU;
         let ring_dir = Vec3::new(theta.cos(), 0.0, theta.sin());
         center + ring_dir * (big_r + small_r * phi.cos()) + Vec3::Y * (small_r * phi.sin())
     };
+    // La normale EXACTE du tore : la direction du centre du tube vers la
+    // surface. C'est le luxe des formes analytiques — pour un maillage
+    // importé, on moyennera les normales des faces autour de chaque sommet.
+    let normal = |i: u32, j: u32| {
+        let theta = i as f32 / rings as f32 * std::f32::consts::TAU;
+        let ring_dir = Vec3::new(theta.cos(), 0.0, theta.sin());
+        let tube_center = center + ring_dir * big_r;
+        (point(i, j) - tube_center).normalize()
+    };
     let albedo = [0.20, 0.65, 0.60];
     for i in 0..rings {
         for j in 0..sides {
             let (a, b, c, d) = (point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1));
-            triangles.push(Triangle::new(a, b, c, albedo, 0.15, true));
-            triangles.push(Triangle::new(a, c, d, albedo, 0.15, true));
+            let (na, nb, nc, nd) = (normal(i, j), normal(i + 1, j), normal(i + 1, j + 1), normal(i, j + 1));
+            triangles.push(Triangle::smooth(a, b, c, na, nb, nc, albedo, 0.15, true));
+            triangles.push(Triangle::smooth(a, c, d, na, nc, nd, albedo, 0.15, true));
         }
     }
 
     triangles
 }
 
-/// La scène de démonstration : quelques sphères sur le damier.
+/// Les sphères de la scène. Vide pour l'instant : la vedette est le tore.
+/// (Le chemin analytique reste en place, prêt à resservir.)
 pub fn demo_scene() -> Vec<Sphere> {
-    vec![
-        // La grosse boule miroir au centre.
-        Sphere {
-            center: [0.0, 0.1, 0.0],
-            radius: 1.1,
-            albedo: [0.95, 0.95, 0.95],
-            reflectivity: 0.85,
-        },
-        Sphere {
-            center: [-2.1, -0.35, 0.9],
-            radius: 0.65,
-            albedo: [0.85, 0.25, 0.20],
-            reflectivity: 0.05,
-        },
-        Sphere {
-            center: [1.9, -0.4, 1.2],
-            radius: 0.6,
-            albedo: [0.20, 0.45, 0.85],
-            reflectivity: 0.25,
-        },
-        Sphere {
-            center: [0.9, -0.6, -1.8],
-            radius: 0.4,
-            albedo: [0.95, 0.75, 0.20],
-            reflectivity: 0.05,
-        },
-        Sphere {
-            center: [-1.2, -0.55, -1.1],
-            radius: 0.45,
-            albedo: [0.30, 0.80, 0.40],
-            reflectivity: 0.5,
-        },
-    ]
+    Vec::new()
 }
 
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
@@ -232,11 +255,19 @@ impl RayTracer {
 
         // --- Les données de la scène ------------------------------------
         let spheres = demo_scene();
+        // Un buffer de taille zéro est interdit : s'il n'y a pas de sphère,
+        // on alloue une entrée factice que le shader ne lira jamais
+        // (sphere_count = 0).
+        let sphere_data = if spheres.is_empty() {
+            vec![Sphere::zeroed()]
+        } else {
+            spheres.clone()
+        };
         let sphere_buffer = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("sphères"),
-                contents: bytemuck::cast_slice(&spheres),
+                contents: bytemuck::cast_slice(&sphere_data),
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );

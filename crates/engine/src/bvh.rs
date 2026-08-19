@@ -19,6 +19,15 @@
 //! parcours en profondeur), seul l'enfant droit a besoin d'un index.
 //! Les triangles sont réordonnés pendant la construction pour que chaque
 //! feuille pointe vers une plage contiguë.
+//!
+//! ── Pense-bête pour le futur BVH à deux étages (TLAS/BLAS) ──────────────
+//! Les deux étages introduisent une classe de bugs nouvelle : les erreurs
+//! de repère (rayon mal transformé, normale non renormalisée après
+//! transformation, distance mesurée dans le mauvais espace). Ils produisent
+//! des images PRESQUE justes — que l'œil ne rattrape pas. Le test qui les
+//! attrape, à écrire en même temps que le TLAS : la même scène rendue deux
+//! fois, une fois avec les objets « cuits » aux bonnes coordonnées monde,
+//! une fois via des instances transformées — images identiques au pixel.
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;

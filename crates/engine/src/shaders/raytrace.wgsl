@@ -41,6 +41,10 @@ struct Triangle {
     v0: vec3f,
     v1: vec3f,
     v2: vec3f,
+    // Normales par sommet, interpolées sur la surface (smooth shading).
+    n0: vec3f,
+    n1: vec3f,
+    n2: vec3f,
     albedo: vec3f,
     reflectivity: f32,
 };
@@ -106,26 +110,40 @@ fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
 // barycentriques (u, v) — « à quel point suis-je proche de chaque
 // sommet » — et vérifier qu'il tombe bien DANS le triangle :
 // u ≥ 0, v ≥ 0, u + v ≤ 1.
-fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> f32 {
+// t < 0 = raté. u et v sont les coordonnées barycentriques de l'impact —
+// on les garde : elles servent aussi à interpoler les normales.
+struct TriHit {
+    t: f32,
+    u: f32,
+    v: f32,
+};
+
+fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> TriHit {
+    var miss: TriHit;
+    miss.t = -1.0;
     let e1 = tri.v1 - tri.v0;
     let e2 = tri.v2 - tri.v0;
     let pvec = cross(rd, e2);
     let det = dot(e1, pvec);
     if abs(det) < 1e-8 {
-        return -1.0; // rayon dans le plan du triangle
+        return miss; // rayon dans le plan du triangle
     }
     let inv_det = 1.0 / det;
     let tvec = ro - tri.v0;
     let u = dot(tvec, pvec) * inv_det;
     if u < 0.0 || u > 1.0 {
-        return -1.0;
+        return miss;
     }
     let qvec = cross(tvec, e1);
     let v = dot(rd, qvec) * inv_det;
     if v < 0.0 || u + v > 1.0 {
-        return -1.0;
+        return miss;
     }
-    return dot(e2, qvec) * inv_det;
+    var hit: TriHit;
+    hit.t = dot(e2, qvec) * inv_det;
+    hit.u = u;
+    hit.v = v;
+    return hit;
 }
 
 // Rayon contre boîte (AABB) : la méthode des « slabs ». Pour chaque axe,
@@ -159,16 +177,14 @@ fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
 // exactement, seule la SÉLECTION des triangles à tester change.
 fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     let tri = triangles[index];
-    let t = hit_triangle(ro, rd, tri);
-    if t > 1e-3 && t < (*best).t {
-        var n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
-        // Triangles « double face » : la normale regarde toujours
-        // vers le rayon (sinon la face arrière serait noire).
-        if dot(n, rd) > 0.0 {
-            n = -n;
-        }
+    let h = hit_triangle(ro, rd, tri);
+    if h.t > 1e-3 && h.t < (*best).t {
+        // La normale lissée : le mélange des trois normales de sommets,
+        // pondéré par la position de l'impact dans le triangle (u, v).
+        // C'est ce qui fait paraître RONDE une surface faite de facettes.
+        let n = normalize(tri.n0 * (1.0 - h.u - h.v) + tri.n1 * h.u + tri.n2 * h.v);
         (*best).ok = true;
-        (*best).t = t;
+        (*best).t = h.t;
         (*best).normal = n;
         (*best).albedo = tri.albedo;
         (*best).reflectivity = tri.reflectivity;
@@ -257,8 +273,15 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 
 // Le point est-il à l'ombre ? On lance un rayon VERS la lampe : si
 // quelque chose se trouve sur le chemin, la lumière n'arrive pas.
+//
+// Le décalage `n * BIAS` évite l'« acné d'ombre » : parti pile de la
+// surface, le rayon se re-toucherait lui-même (erreurs d'arrondi) et la
+// surface se moucheté de faux points d'ombre. Trop petit = acné sur les
+// maillages denses ; trop grand = ombres qui « décollent » des objets.
+const SHADOW_BIAS: f32 = 4e-3;
+
 fn in_shadow(p: vec3f, n: vec3f) -> bool {
-    let shadow = intersect_scene(p + n * 1e-3, -light_dir());
+    let shadow = intersect_scene(p + n * SHADOW_BIAS, -light_dir());
     return shadow.ok;
 }
 
@@ -315,7 +338,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // Rebond miroir : le rayon repart symétriquement à la normale.
         throughput *= hit.reflectivity;
         rd = reflect(rd, hit.normal);
-        ro = p + hit.normal * 1e-3; // décollé de la surface (sinon il se re-touche)
+        ro = p + hit.normal * SHADOW_BIAS; // décollé de la surface (sinon il se re-touche)
     }
 
     textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(color, 1.0));
