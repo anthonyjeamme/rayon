@@ -1,0 +1,4 @@
+/target
+/captures/
+# SDK NVIDIA vendorisés, trop lourds pour git : voir scripts/setup-dlss.ps1
+/third_party/

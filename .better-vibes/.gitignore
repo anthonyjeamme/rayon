@@ -1,0 +1,17 @@
+# Written by better-vibes.
+
+# Sortie d'exécution, et les transcriptions de conversation avec elle.
+Ça se régénère et ça ne se relit pas.
+logs/
+
+# L'état de mon poste : quels fils sont ouverts, dans quel cadre, de
+# quelle couleur. Personne d'autre n'en veut, et les identifiants de
+# session qu'il désigne vivent hors du dépôt — cloné, il ne rouvrirait
+# rien. Il change aussi à chaque onglet ouvert ou fermé : versionné, il
+# salit `git status` toute la journée.
+conversations.json
+
+# Les images collées dans une conversation. Une conversation est
+# éphémère ; une tâche ne l'est pas, et ses photos à elle sont dans
+# captures/.
+attachments/

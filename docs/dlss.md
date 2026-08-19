@@ -1,0 +1,70 @@
+# DLSS dans rayon — état des lieux et plan
+
+## Ce qu'on a installé
+
+`third_party/dlss/` (via `scripts/setup-dlss.ps1`) contient le **SDK NGX**
+officiel de NVIDIA, public sur GitHub. Il n'y a rien d'autre à « installer » :
+c'est un SDK à compiler avec le moteur, pas un logiciel.
+
+Ce qui nous servira :
+
+- `include/nvsdk_ngx_vk.h` + `nvsdk_ngx_helpers_vk.h` — l'API C côté **Vulkan**
+  (c'est notre chemin, wgpu tournant sur Vulkan sous Windows) ;
+- `lib/Windows_x86_64/x64/nvsdk_ngx_s.lib` — la lib statique à lier (MSVC) ;
+- `lib/Windows_x86_64/rel/nvngx_dlss.dll` — le runtime à copier près de
+  l'exécutable (chargé par NGX au démarrage).
+
+## Ce que la RTX 3060 sait faire
+
+| Fonction | Support | DLL |
+|---|---|---|
+| **Super Resolution** (upscaling, « le » DLSS) | ✅ | `nvngx_dlss.dll` |
+| **Ray Reconstruction** (débruitage RT par IA — très intéressant pour notre raytracer) | ✅ | `nvngx_dlssd.dll` |
+| Frame Generation (images interpolées) | ❌ série 40+ uniquement | `nvngx_dlssg.dll` |
+
+## Le vrai morceau : le pont wgpu ↔ NGX
+
+DLSS ne se branche pas « sur wgpu » : l'API NGX veut des objets **Vulkan bruts**
+(`VkInstance`, `VkDevice`, `VkCommandBuffer`, `VkImageView`…). Deux contraintes
+structurantes :
+
+1. **À la création du device** : NGX exige des extensions Vulkan précises
+   (listées par `NVSDK_NGX_VULKAN_RequiredExtensions`). Il faudra donc créer
+   l'instance et le device Vulkan **nous-mêmes** (crate `ash`), puis les
+   donner à wgpu via son interop `wgpu-hal` (`from_raw`). wgpu continue de
+   tout piloter ; NGX partage juste le même device.
+2. **À chaque frame** : rendre en basse résolution → donner à DLSS la couleur,
+   la profondeur et les **motion vectors** (le déplacement de chaque pixel
+   depuis la frame précédente) → il sort l'image haute résolution. Les motion
+   vectors n'existent pas encore dans notre moteur : ils arrivent naturellement
+   avec la caméra et les matrices (étape 2 du plan).
+
+## Plan d'intégration (dans l'ordre)
+
+1. ✅ FFI Rust minimal vers NGX (`crates/ngx`, écrit à la main, sans bindgen) :
+   `cargo run -p ngx --bin ngx-check` crée un device Vulkan avec les
+   extensions NGX, initialise NGX et interroge les capacités. Vérifié le
+   2026-08-19 : Super Resolution ✅, Ray Reconstruction ✅ (pilote 591.86).
+2. ⬜ Interop wgpu-hal : le moteur tourne comme avant, mais sur *notre*
+   device Vulkan (créé par ash avec les extensions NGX).
+3. ⬜ Rendu en basse résolution + buffer de motion vectors + profondeur.
+4. ⬜ Évaluation DLSS par frame, comparaison A/B (captures natif vs upscalé).
+
+Les étapes 3–4 dépendent d'une vraie scène en mouvement (caméra, matrices —
+fait) et de buffers supplémentaires (motion vectors — à venir).
+
+### Pièges déjà rencontrés (pour ne pas les repayer)
+
+- La lib statique `nvsdk_ngx_d.lib` a besoin d'`advapi32` et `user32` en plus
+  (registre Windows + logs) : liés dans `crates/ngx/build.rs`.
+- Ne jamais donner à NGX un chemin issu de `canonicalize()` : le préfixe
+  `\\?\` de Windows le fait échouer en silence — les capacités remontent
+  alors toutes à « non disponible ».
+- Les logs NGX (précieux) s'écrivent dans le dossier passé à l'init :
+  chez nous `target/ngx-logs/`.
+
+## Licence
+
+Le SDK est sous licence NVIDIA (`third_party/dlss/LICENSE.txt`) : usage et
+redistribution du runtime avec l'application autorisés, pas de reverse
+engineering des DLL. Rien de bloquant pour nous.

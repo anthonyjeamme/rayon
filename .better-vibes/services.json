@@ -1,0 +1,88 @@
+{
+  "services": [
+    {
+      "id": "cargo-build",
+      "name": "rayon · cargo build",
+      "dir": "",
+      "command": "cargo build",
+      "port": null,
+      "description": "",
+      "kind": "build",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "cargo-test",
+      "name": "rayon · cargo test",
+      "dir": "",
+      "command": "cargo test",
+      "port": null,
+      "description": "",
+      "kind": "check",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "crates-engine-cargo-build",
+      "name": "engine · cargo build",
+      "dir": "crates/engine",
+      "command": "cargo build",
+      "port": null,
+      "description": "",
+      "kind": "build",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "crates-engine-cargo-test",
+      "name": "engine · cargo test",
+      "dir": "crates/engine",
+      "command": "cargo test",
+      "port": null,
+      "description": "",
+      "kind": "check",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "crates-viewer-cargo-run",
+      "name": "viewer · cargo run",
+      "dir": "crates/viewer",
+      "command": "cargo run",
+      "port": null,
+      "description": "",
+      "kind": "service",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "crates-viewer-cargo-build",
+      "name": "viewer · cargo build",
+      "dir": "crates/viewer",
+      "command": "cargo build",
+      "port": null,
+      "description": "",
+      "kind": "build",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "crates-viewer-cargo-test",
+      "name": "viewer · cargo test",
+      "dir": "crates/viewer",
+      "command": "cargo test",
+      "port": null,
+      "description": "",
+      "kind": "check",
+      "locks": [
+        "target:root"
+      ]
+    }
+  ]
+}

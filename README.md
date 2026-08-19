@@ -1,0 +1,43 @@
+# rayon
+
+Un moteur de rendu 3D écrit à la main en Rust, sur [wgpu](https://wgpu.rs).
+Objectif : comprendre et construire toute la chaîne — rastérisation d'abord,
+raytracing ensuite — sans boîte noire.
+
+## Structure
+
+- `crates/engine` — le moteur (bibliothèque) : connexion GPU, rendu.
+  Ne dépend ni d'une fenêtre ni du clavier : réutilisable par un éditeur,
+  des tests, des captures automatiques.
+- `crates/viewer` — l'application : ouvre une fenêtre et affiche le rendu.
+
+## Lancer
+
+```sh
+# La fenêtre interactive (Échap pour quitter)
+cargo run -p viewer
+
+# Rendre une image hors écran et l'enregistrer (aucune fenêtre)
+# Sans chemin : captures/capture.png. Le dossier captures/ n'est pas versionné.
+cargo run -p viewer -- --screenshot
+
+# Voir les logs (GPU choisi, backend…)
+$env:RUST_LOG="info"; cargo run -p viewer
+```
+
+## DLSS
+
+Le SDK NGX de NVIDIA vit dans `third_party/dlss` (non versionné) :
+`scripts/setup-dlss.ps1` l'installe. Voir `docs/dlss.md` pour le plan
+d'intégration.
+
+## Étapes
+
+1. ✅ Fenêtre + GPU + premier triangle (rastérisation, shader WGSL)
+2. ✅ La 3D : caméra, matrices, profondeur, un cube qui tourne
+3. ⬜ Vrais objets : chargement glTF, plusieurs instances
+4. ⬜ Première lumière (Blinn-Phong)
+5. ⬜ Raytracing en compute shader, puis accélération matérielle (RTX)
+
+Côté DLSS : le SDK est vendorisé et `cargo run -p ngx --bin ngx-check`
+vérifie que la machine répond (voir `docs/dlss.md`).

@@ -1,0 +1,16 @@
+[package]
+name = "ngx"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = { workspace = true }
+anyhow = { workspace = true }
+log = { workspace = true }
+
+[dev-dependencies]
+env_logger = { workspace = true }
+
+[[bin]]
+name = "ngx-check"
+path = "src/bin/ngx-check.rs"

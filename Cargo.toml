@@ -1,0 +1,25 @@
+# Espace de travail Cargo : plusieurs crates (paquets Rust) qui vivent ensemble.
+# `engine` est le moteur (une bibliothèque, réutilisable par un futur éditeur),
+# `viewer` est la petite application qui ouvre une fenêtre et affiche le rendu.
+[workspace]
+resolver = "2"
+members = ["crates/engine", "crates/ngx", "crates/viewer"]
+
+# Les versions des dépendances sont déclarées une seule fois ici,
+# et chaque crate y fait référence avec `workspace = true`.
+[workspace.dependencies]
+wgpu = "26"        # l'accès portable au GPU (Vulkan/DX12/Metal en dessous)
+winit = "0.30"     # la gestion des fenêtres et des entrées clavier/souris
+pollster = "0.4"   # pour exécuter les fonctions async de wgpu sans framework
+anyhow = "1"       # gestion d'erreurs confortable
+log = "0.4"
+env_logger = "0.11"
+image = "0.25"     # pour enregistrer les captures d'écran en PNG
+ash = "0.38"       # accès Vulkan brut (nécessaire pour parler à NGX/DLSS)
+glam = { version = "0.30", features = ["bytemuck"] } # maths 3D (vecteurs, matrices)
+bytemuck = { version = "1", features = ["derive"] }  # transmuter nos structs en octets pour le GPU
+
+# En mode debug, on compile quand même les dépendances avec optimisations :
+# wgpu non optimisé est très lent, et on ne le débogue pas, lui.
+[profile.dev.package."*"]
+opt-level = 2
