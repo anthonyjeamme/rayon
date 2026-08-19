@@ -440,6 +440,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // La graine : pixel + numéro d'image, brassés.
     var state = pixel_index * 9781u + u.frame_index * 26699u + 1u;
 
+    // Le décalage sous-pixel imposé par DLSS. ATTENTION au sens : DLSS
+    // annule ce décalage pour recombiner ses images — un signe inversé et
+    // il le DOUBLE au lieu de l'annuler (image qui tremble). Convention
+    // alignée sur Bevy (même auteur que dlss_wgpu) : le contenu se déplace
+    // de +jitter.x vers la droite et +jitter.y vers le BAS de l'écran —
+    // notre grille d'échantillonnage bouge donc à l'opposé sur les deux axes.
+    let fjx = select(0.5, 0.5 - u.jitter.x, u.jitter_fixed == 1u);
+    let fjy = select(0.5, 0.5 - u.jitter.y, u.jitter_fixed == 1u);
+
     var sample_sum = vec3f(0.0);
     for (var s = 0u; s < u.samples_per_frame; s++) {
         // Le rayon part d'un point décalé DANS le pixel (pas son centre) :
@@ -448,8 +457,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         var jx = rand(&state);
         var jy = rand(&state);
         if u.jitter_fixed == 1u {
-            jx = 0.5 + u.jitter.x;
-            jy = 0.5 + u.jitter.y;
+            jx = fjx;
+            jy = fjy;
         }
         let px = (f32(gid.x) + jx) / f32(u.size.x) * 2.0 - 1.0;
         let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
@@ -461,8 +470,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // surface. Profondeur, motion vectors (le déplacement écran du point
     // touché depuis la frame précédente), normale+rugosité, albedos.
     {
-        let cx = (f32(gid.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
-        let cy = 1.0 - (f32(gid.y) + 0.5) / f32(u.size.y) * 2.0;
+        // Le même point de visée que la couleur : DLSS exige que la
+        // profondeur et les motion vectors regardent exactement là où la
+        // couleur a été calculée.
+        let cx = (f32(gid.x) + fjx) / f32(u.size.x) * 2.0 - 1.0;
+        let cy = 1.0 - (f32(gid.y) + fjy) / f32(u.size.y) * 2.0;
         let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
         let prim = intersect_scene(u.eye, rd0);
         let px = vec2i(i32(gid.x), i32(gid.y));
