@@ -78,24 +78,22 @@ fn white_furnace() {
     );
 }
 
-/// Le test de non-régression du BVH : l'accélération ne doit RIEN changer
-/// au résultat. Même scène rendue avec et sans, comparaison stricte
-/// (zéro tolérance : les maths d'intersection sont identiques, seul
-/// l'ordre des tests diffère).
-#[test]
-fn bvh_matches_brute_force() {
+fn render_small(mode: OffscreenMode) -> image::RgbaImage {
     // Petite image, 1 échantillon : le brute force teste TOUS les
     // triangles pour CHAQUE rayon — au-delà, Windows tue le GPU (TDR).
-    // L'égalité se vérifie aussi bien sur 160×90 que sur du 4K.
-    let render_small = |mode: OffscreenMode| -> image::RgbaImage {
-        let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
-        let camera = Camera::default_orbit();
-        let pixels =
-            engine::offscreen::render_to_rgba_with_spp(&gpu, mode, 160, 90, &camera, TIME, 1)
-                .expect("rendu hors écran");
-        image::RgbaImage::from_raw(160, 90, pixels).expect("dimensions incohérentes")
-    };
-    let with_bvh = render_small(OffscreenMode::RayTraced);
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let pixels = engine::offscreen::render_to_rgba_with_spp(&gpu, mode, 160, 90, &camera, TIME, 1)
+        .expect("rendu hors écran");
+    image::RgbaImage::from_raw(160, 90, pixels).expect("dimensions incohérentes")
+}
+
+/// Le test de non-régression du BVH logiciel : l'accélération ne doit
+/// RIEN changer au résultat. Comparaison stricte (zéro tolérance : les
+/// maths d'intersection sont identiques, seul l'ordre des tests diffère).
+#[test]
+fn bvh_matches_brute_force() {
+    let with_bvh = render_small(OffscreenMode::RayTracedSoftware);
     let oracle = render_small(OffscreenMode::RayTracedBruteForce);
     let differing = with_bvh
         .pixels()
@@ -105,6 +103,33 @@ fn bvh_matches_brute_force() {
     assert_eq!(
         differing, 0,
         "le BVH change l'image : {differing} pixels diffèrent de l'oracle brute force"
+    );
+}
+
+/// Le test des cœurs RT : le matériel doit raconter la même scène que
+/// notre BVH logiciel. Pas d'égalité stricte ici — l'arithmétique des
+/// unités RT diffère légèrement de la nôtre (arrondis, ordre des tests),
+/// quelques pixels de bordure peuvent basculer. Au-delà du seuil, c'est
+/// un vrai bug (mauvais triangle, barycentriques inversées…).
+#[test]
+fn hardware_matches_software() {
+    let hardware = render_small(OffscreenMode::RayTraced);
+    let software = render_small(OffscreenMode::RayTracedSoftware);
+    let differing = hardware
+        .pixels()
+        .zip(software.pixels())
+        .filter(|(a, b)| {
+            a.0.iter()
+                .zip(b.0.iter())
+                .any(|(&x, &y)| x.abs_diff(y) > CHANNEL_TOLERANCE)
+        })
+        .count();
+    let ratio = differing as f64 / (160.0 * 90.0);
+    assert!(
+        ratio <= 0.01,
+        "matériel vs logiciel : {differing} pixels diffèrent ({:.2} %) — les cœurs RT \
+         ne voient pas la même scène",
+        ratio * 100.0
     );
 }
 

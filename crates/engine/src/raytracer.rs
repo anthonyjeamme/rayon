@@ -340,7 +340,7 @@ struct RtUniforms {
     sphere_count: u32,
     size: [u32; 2],
     triangle_count: u32,
-    use_bvh: u32,
+    traversal: u32,
     frame_index: u32,
     samples_per_frame: u32,
     reset: u32,
@@ -365,6 +365,17 @@ struct SizeDependent {
     normal_rough_view: wgpu::TextureView,
     diffuse_view: wgpu::TextureView,
     specular_view: wgpu::TextureView,
+}
+
+/// Comment les rayons trouvent leurs intersections.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Traversal {
+    /// Chaque triangle, un par un. L'oracle absolu.
+    BruteForce,
+    /// Notre BVH maison, parcouru en compute. L'oracle du matériel.
+    SoftwareBvh,
+    /// Les cœurs RT de la carte (ray queries) : le même test, en silicium.
+    Hardware,
 }
 
 /// Le mode DLSS demandé/actif.
@@ -404,8 +415,14 @@ pub struct RayTracer {
     light_buffer: wgpu::Buffer,
     light_count: u32,
     triangle_buffer: wgpu::Buffer,
-    /// Les positions seules (buffer « chaud » de la traversée).
+    /// Les positions seules (buffer « chaud » de la traversée logicielle).
     tri_pos_buffer: wgpu::Buffer,
+    /// Les positions à plat (3 sommets/triangle, serrés) : l'entrée des
+    /// structures d'accélération du pilote.
+    blas_vertex_buffer: wgpu::Buffer,
+    blas_size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: wgpu::Blas,
+    tlas: wgpu::Tlas,
     /// Les triangles de la frame précédente (même ordre, stable) : la
     /// matière première des motion vectors.
     prev_triangle_buffer: wgpu::Buffer,
@@ -426,9 +443,9 @@ pub struct RayTracer {
     order: Vec<u32>,
     sphere_count: u32,
     triangle_count: u32,
-    /// Le BVH est la voie normale ; `false` = brute force, l'oracle.
-    /// Les deux doivent produire la même image — c'est testé.
-    pub use_bvh: bool,
+    /// Matériel par défaut ; les deux voies logicielles restent les
+    /// oracles — les trois doivent produire la même image, c'est testé.
+    pub traversal: Traversal,
     /// Échantillons par pixel et par image. 1 en temps réel ; plus pour
     /// les captures et les tests (image plus propre, plus lente).
     pub samples_per_frame: u32,
@@ -589,6 +606,54 @@ impl RayTracer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+
+        // --- Les structures d'accélération du pilote (cœurs RT) ----------
+        // Un BLAS sur toute la scène (liste de triangles non indexée :
+        // primitive_index == notre index de triangle, aucune table de
+        // correspondance), et un TLAS d'une instance identité. Les
+        // instances multiples viendront avec la horde.
+        let blas_vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sommets BLAS"),
+            size: (triangle_count * 3 * 12) as u64, // 3 sommets × vec3<f32>
+            usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let blas_size = wgpu::BlasTriangleGeometrySizeDescriptor {
+            vertex_format: wgpu::VertexFormat::Float32x3,
+            vertex_count: (triangle_count * 3) as u32,
+            index_format: None,
+            index_count: None,
+            flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+        };
+        let blas = device.create_blas(
+            &wgpu::CreateBlasDescriptor {
+                label: Some("BLAS scène"),
+                // Reconstruit à chaque frame (squelette animé) : priorité
+                // à la vitesse de CONSTRUCTION.
+                flags: wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD,
+                update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+            },
+            wgpu::BlasGeometrySizeDescriptors::Triangles {
+                descriptors: vec![blas_size.clone()],
+            },
+        );
+        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+            label: Some("TLAS scène"),
+            max_instances: 1,
+            flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        });
+        // L'unique instance : la scène, sans transformation (identité 4×3).
+        tlas[0] = Some(wgpu::TlasInstance::new(
+            &blas,
+            [
+                1.0, 0.0, 0.0, 0.0, //
+                0.0, 1.0, 0.0, 0.0, //
+                0.0, 0.0, 1.0, 0.0,
+            ],
+            0,
+            0xFF,
+        ));
         let prev_triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("triangles précédents"),
             size: (triangle_count * std::mem::size_of::<Triangle>()) as u64,
@@ -785,6 +850,15 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 18 : la structure d'accélération matérielle (TLAS).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 18,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::AccelerationStructure {
+                        vertex_return: false,
+                    },
+                    count: None,
+                },
                 // 16-17 : la texture base color et son échantillonneur.
                 wgpu::BindGroupLayoutEntry {
                     binding: 16,
@@ -917,6 +991,7 @@ impl RayTracer {
             &prev_triangle_buffer,
             &order_buffer,
             &bvh_buffer,
+            &tlas,
             &base_color_view,
             &base_sampler,
             &sampler,
@@ -939,13 +1014,17 @@ impl RayTracer {
             bvh_buffer,
             sphere_count: spheres.len() as u32,
             triangle_count: triangle_count as u32,
+            blas_vertex_buffer,
+            blas_size,
+            blas,
+            tlas,
             static_triangles,
             characters,
             current_triangles: Vec::with_capacity(triangle_count),
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
             order: Vec::new(),
-            use_bvh: true,
+            traversal: Traversal::Hardware,
             samples_per_frame: 1,
             furnace: false,
             sun_enabled: false,
@@ -980,6 +1059,7 @@ impl RayTracer {
         prev_triangle_buffer: &wgpu::Buffer,
         order_buffer: &wgpu::Buffer,
         bvh_buffer: &wgpu::Buffer,
+        tlas: &wgpu::Tlas,
         base_color_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
@@ -1122,6 +1202,10 @@ impl RayTracer {
                     binding: 17,
                     resource: wgpu::BindingResource::Sampler(base_sampler),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 18,
+                    resource: wgpu::BindingResource::AccelerationStructure(tlas),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1163,6 +1247,7 @@ impl RayTracer {
             &self.prev_triangle_buffer,
             &self.order_buffer,
             &self.bvh_buffer,
+            &self.tlas,
             &self.base_color_view,
             &self.base_sampler,
             &self.sampler,
@@ -1398,6 +1483,33 @@ impl RayTracer {
             let positions: Vec<TrianglePos> =
                 self.current_triangles.iter().map(TrianglePos::from).collect();
             queue.write_buffer(&self.tri_pos_buffer, 0, bytemuck::cast_slice(&positions));
+            // Les sommets à plat pour le pilote, et la (re)construction
+            // des structures d'accélération — enregistrée sur l'encodeur,
+            // AVANT la passe de calcul qui s'en servira.
+            let flat: Vec<[f32; 3]> = self
+                .current_triangles
+                .iter()
+                .flat_map(|t| [t.v0, t.v1, t.v2])
+                .collect();
+            queue.write_buffer(&self.blas_vertex_buffer, 0, bytemuck::cast_slice(&flat));
+            encoder.build_acceleration_structures(
+                std::iter::once(&wgpu::BlasBuildEntry {
+                    blas: &self.blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size: &self.blas_size,
+                            vertex_buffer: &self.blas_vertex_buffer,
+                            first_vertex: 0,
+                            vertex_stride: 12,
+                            index_buffer: None,
+                            first_index: None,
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                }),
+                std::iter::once(&self.tlas),
+            );
             queue.write_buffer(
                 &self.prev_triangle_buffer,
                 0,
@@ -1440,7 +1552,11 @@ impl RayTracer {
             sphere_count: self.sphere_count,
             size: [self.width, self.height],
             triangle_count: self.triangle_count,
-            use_bvh: self.use_bvh as u32,
+            traversal: match self.traversal {
+                Traversal::BruteForce => 0,
+                Traversal::SoftwareBvh => 1,
+                Traversal::Hardware => 2,
+            },
             frame_index: self.frame_index,
             samples_per_frame: self.samples_per_frame,
             reset: !accumulate as u32,

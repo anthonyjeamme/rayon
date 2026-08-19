@@ -22,7 +22,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::{DlssMode, RayTracer};
+use engine::raytracer::{DlssMode, RayTracer, Traversal};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -118,6 +118,13 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     // Espace : pause. La scène se fige, l'image converge.
                     Key::Named(NamedKey::Space) => state.paused = !state.paused,
+                    // T : bascule cœurs RT ↔ BVH logiciel (comparaison).
+                    Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                        state.raytracer.traversal = match state.raytracer.traversal {
+                            Traversal::Hardware => Traversal::SoftwareBvh,
+                            _ => Traversal::Hardware,
+                        };
+                    }
                     // D : cycle DLSS Off → SuperResolution → RayReconstruction.
                     Key::Character(c) if c.eq_ignore_ascii_case("d") => {
                         let next = match state.dlss_wanted {
@@ -284,10 +291,15 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
+            let rt = match self.raytracer.traversal {
+                Traversal::Hardware => " [RT matériel]",
+                Traversal::SoftwareBvh => " [BVH logiciel]",
+                Traversal::BruteForce => " [brute force]",
+            };
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (Espace : pause, D : DLSS)"
+                " (Espace : pause, D : DLSS, T : matériel/logiciel)"
             };
             let dlss = match self.raytracer.dlss_mode() {
                 DlssMode::Off => String::new(),
@@ -304,7 +316,7 @@ impl State {
                 }
             };
             self.window.set_title(&format!(
-                "rayon — path tracing — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
+                "rayon — path tracing{rt} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
                 1000.0 / ms
             ));
             self.frames = 0;

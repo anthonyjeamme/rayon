@@ -9,15 +9,18 @@ use anyhow::{Context, Result};
 
 use crate::camera::Camera;
 use crate::gpu::GpuContext;
-use crate::raytracer::RayTracer;
+use crate::raytracer::{RayTracer, Traversal};
 use crate::renderer::Renderer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OffscreenMode {
     Raster,
+    /// Le path tracer, voie par défaut (cœurs RT).
     RayTraced,
-    /// Le raytracer SANS le BVH : l'oracle. Même image attendue,
-    /// beaucoup plus lentement — sert aux tests et aux comparaisons.
+    /// Le path tracer sur notre BVH logiciel : l'oracle du matériel.
+    RayTracedSoftware,
+    /// Le path tracer en brute force : l'oracle absolu. Très lent —
+    /// réservé aux tests, en petit.
     RayTracedBruteForce,
     /// Le test du four blanc : scène toute blanche sous un ciel blanc
     /// uniforme, sans soleil ni tone mapping. Résultat attendu : du blanc
@@ -41,7 +44,9 @@ pub fn render_to_rgba(
 ) -> Result<Vec<u8>> {
     let spp = match mode {
         OffscreenMode::Raster => 1,
-        OffscreenMode::RayTraced | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
+        OffscreenMode::RayTraced
+        | OffscreenMode::RayTracedSoftware
+        | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
         OffscreenMode::WhiteFurnace => 64,
     };
     render_to_rgba_with_spp(gpu, mode, width, height, camera, time_secs, spp)
@@ -88,11 +93,19 @@ pub fn render_to_rgba_with_spp(
             Renderer::new(&gpu.device, format, width, height)
                 .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
-        OffscreenMode::RayTraced | OffscreenMode::RayTracedBruteForce | OffscreenMode::WhiteFurnace => {
+        OffscreenMode::RayTraced
+        | OffscreenMode::RayTracedSoftware
+        | OffscreenMode::RayTracedBruteForce
+        | OffscreenMode::WhiteFurnace => {
             let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
             raytracer.samples_per_frame = spp;
             match mode {
-                OffscreenMode::RayTracedBruteForce => raytracer.use_bvh = false,
+                OffscreenMode::RayTracedSoftware => {
+                    raytracer.traversal = Traversal::SoftwareBvh
+                }
+                OffscreenMode::RayTracedBruteForce => {
+                    raytracer.traversal = Traversal::BruteForce
+                }
                 OffscreenMode::WhiteFurnace => raytracer.furnace = true,
                 _ => {}
             }

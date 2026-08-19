@@ -86,14 +86,12 @@ impl GpuContext {
             &adapter,
             &wgpu::DeviceDescriptor {
                 label: Some("device principal (Vulkan + extensions DLSS)"),
-                required_features: wgpu::Features::empty(),
-                // Le path tracer écrit 7 textures de storage (image, HDR,
-                // profondeur, motion vectors, G-buffer×3) — la limite par
-                // défaut est 4.
-                required_limits: wgpu::Limits {
-                    max_storage_textures_per_shader_stage: 8,
-                    ..Default::default()
-                },
+                // Le raytracing MATÉRIEL (expérimental dans wgpu) : les
+                // structures d'accélération du pilote + les ray queries
+                // dans les shaders — les cœurs RT de la carte.
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE,
+                required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             },
@@ -144,14 +142,12 @@ impl GpuContext {
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("device principal"),
-                required_features: wgpu::Features::empty(),
-                // Le path tracer écrit 7 textures de storage (image, HDR,
-                // profondeur, motion vectors, G-buffer×3) — la limite par
-                // défaut est 4.
-                required_limits: wgpu::Limits {
-                    max_storage_textures_per_shader_stage: 8,
-                    ..Default::default()
-                },
+                // Le raytracing MATÉRIEL (expérimental dans wgpu) : les
+                // structures d'accélération du pilote + les ray queries
+                // dans les shaders — les cœurs RT de la carte.
+                required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
+                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE,
+                required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             })
@@ -164,6 +160,22 @@ impl GpuContext {
             device,
             queue,
         })
+    }
+}
+
+/// Les limites du device : la base WebGPU, plus ce que nos besoins réels
+/// exigent — 7 textures de storage (limite par défaut : 4) et les limites
+/// de raytracing matériel, qui valent ZÉRO tant qu'on ne les demande pas.
+fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let adapter_limits = adapter.limits();
+    wgpu::Limits {
+        max_storage_textures_per_shader_stage: 8,
+        max_blas_geometry_count: adapter_limits.max_blas_geometry_count,
+        max_blas_primitive_count: adapter_limits.max_blas_primitive_count,
+        max_tlas_instance_count: adapter_limits.max_tlas_instance_count,
+        max_acceleration_structures_per_shader_stage: adapter_limits
+            .max_acceleration_structures_per_shader_stage,
+        ..Default::default()
     }
 }
 

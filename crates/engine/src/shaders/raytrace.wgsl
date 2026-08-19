@@ -22,8 +22,9 @@ struct RtUniforms {
     up: vec3f,       half_h: f32,
     forward: vec3f,  sphere_count: u32,
     size: vec2u,     triangle_count: u32,
-    // 1 = parcours BVH, 0 = brute force (l'oracle géométrie).
-    use_bvh: u32,
+    // 0 = brute force (oracle absolu), 1 = BVH logiciel (oracle du
+    // matériel), 2 = cœurs RT (ray queries).
+    traversal: u32,
     frame_index: u32,
     // Échantillons calculés par invocation (1 en temps réel, plus pour
     // les captures et les tests).
@@ -141,6 +142,15 @@ struct TrianglePos {
 // La texture « base color » (celle du personnage) et son échantillonneur.
 @group(0) @binding(16) var base_tex: texture_2d<f32>;
 @group(0) @binding(17) var base_sampler: sampler;
+
+// La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
+// les cœurs RT de la carte. Même question, même réponse que notre BVH
+// maison — en silicium.
+@group(0) @binding(18) var acc_struct: acceleration_structure;
+
+// Drapeaux DXR des rayons.
+const RAY_FLAG_FORCE_OPAQUE: u32 = 0x1u;
+const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 0x4u;
 
 // ---------------------------------------------------------------- scène --
 
@@ -346,7 +356,26 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
     }
 
-    if u.use_bvh == 1u {
+    if u.traversal == 2u {
+        // La voie matérielle : les cœurs RT répondent directement.
+        var rq: ray_query;
+        rayQueryInitialize(
+            &rq,
+            acc_struct,
+            RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 1e-3, best.t, ro, rd),
+        );
+        rayQueryProceed(&rq);
+        let hit = rayQueryGetCommittedIntersection(&rq);
+        if hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            best.ok = true;
+            best.t = hit.t;
+            // Géométrie non indexée, 3 sommets par triangle :
+            // primitive_index EST notre index de triangle.
+            best.tri = i32(hit.primitive_index);
+            best.bu = hit.barycentrics.x;
+            best.bv = hit.barycentrics.y;
+        }
+    } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
         let inv_rd = 1.0 / safe_rd;
         // Taille calibrée : l'arbre (coupe médiane) est équilibré, sa
@@ -461,7 +490,26 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
         return true;
     }
 
-    if u.use_bvh == 1u {
+    if u.traversal == 2u {
+        // Rayon d'ombre matériel : « premier impact et stop ».
+        var rq: ray_query;
+        rayQueryInitialize(
+            &rq,
+            acc_struct,
+            RayDesc(
+                RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT,
+                0xFFu,
+                1e-3,
+                t_max,
+                ro,
+                rd,
+            ),
+        );
+        rayQueryProceed(&rq);
+        if rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            return true;
+        }
+    } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
         let inv_rd = 1.0 / safe_rd;
         // Taille calibrée : l'arbre (coupe médiane) est équilibré, sa
