@@ -45,8 +45,13 @@ structurantes :
    `cargo run -p ngx --bin ngx-check` crée un device Vulkan avec les
    extensions NGX, initialise NGX et interroge les capacités. Vérifié le
    2026-08-19 : Super Resolution ✅, Ray Reconstruction ✅ (pilote 591.86).
-2. ⬜ Interop wgpu-hal : le moteur tourne comme avant, mais sur *notre*
-   device Vulkan (créé par ash avec les extensions NGX).
+2. ✅ Interop wgpu-hal (`engine/src/gpu.rs`, voie DLSS) : l'instance et le
+   device Vulkan sont créés par nous (ash) avec les extensions NGX, NGX
+   s'initialise dessus, puis wgpu adopte le tout (`Instance::from_raw`,
+   `device_from_raw`, `create_device_from_hal`). Le viewer et les captures
+   tournent sur ce device partagé ; en cas de pépin, repli automatique
+   (avec warning) sur la voie wgpu classique. Vérifié le 2026-08-19 :
+   rendu identique, DLSS actif sur le device du moteur.
 3. ⬜ Rendu en basse résolution + buffer de motion vectors + profondeur.
 4. ⬜ Évaluation DLSS par frame, comparaison A/B (captures natif vs upscalé).
 

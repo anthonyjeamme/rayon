@@ -159,6 +159,114 @@ pub fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// NGX initialisé sur un device Vulkan. Éteint proprement au `Drop`.
+///
+/// IMPORTANT : le device Vulkan doit survivre à cette valeur — il faut
+/// la lâcher AVANT de détruire le device.
+pub struct NgxVulkan {
+    device: vk::Device,
+}
+
+/// Ce que le couple GPU + pilote sait faire, d'après NGX.
+#[derive(Debug, Clone, Copy)]
+pub struct NgxCapabilities {
+    /// DLSS Super Resolution (l'upscaling).
+    pub super_resolution: bool,
+    /// DLSS Ray Reconstruction (débruitage raytracing par IA).
+    pub ray_reconstruction: bool,
+    /// DLSS Frame Generation (série 40+ uniquement).
+    pub frame_generation: bool,
+}
+
+impl NgxVulkan {
+    /// Initialise NGX sur un device Vulkan existant.
+    ///
+    /// `dll_dir` : dossier contenant les `nvngx_dlss*.dll` du SDK.
+    /// `log_dir` : dossier (créé si besoin) où NGX écrit ses logs.
+    ///
+    /// # Safety
+    /// Les trois handles Vulkan doivent être valides, et le device doit
+    /// rester en vie tant que ce `NgxVulkan` existe.
+    pub unsafe fn init(
+        instance: vk::Instance,
+        physical_device: vk::PhysicalDevice,
+        device: vk::Device,
+        dll_dir: &std::path::Path,
+        log_dir: &std::path::Path,
+    ) -> Result<Self, String> {
+        // Jamais de chemin `canonicalize()` ici : son préfixe `\\?\` fait
+        // échouer NGX en silence (capacités toutes à zéro).
+        std::fs::create_dir_all(log_dir).map_err(|e| e.to_string())?;
+        let dll_dir_w = to_wide(dll_dir.to_str().ok_or("chemin DLL non UTF-8")?);
+        let dll_paths = [dll_dir_w.as_ptr()];
+        let log_dir_w = to_wide(log_dir.to_str().ok_or("chemin logs non UTF-8")?);
+
+        let feature_info = FeatureCommonInfo {
+            path_list_info: PathListInfo {
+                path: dll_paths.as_ptr(),
+                length: dll_paths.len() as u32,
+            },
+            internal_data: std::ptr::null_mut(),
+            logging_info: LoggingInfo {
+                logging_callback: None,
+                minimum_logging_level: 1, // ON (2 = VERBOSE pour déboguer)
+                disable_other_logging_sinks: false,
+            },
+        };
+
+        // Sans app ID fourni par NVIDIA, on s'identifie par un GUID projet.
+        let project_id = c"f4bbc39a-2f60-4b1a-9d5e-2c1a7d5e0b3c";
+        let engine_version = c"0.1.0";
+
+        let res = NVSDK_NGX_VULKAN_Init_with_ProjectID(
+            project_id.as_ptr(),
+            ENGINE_TYPE_CUSTOM,
+            engine_version.as_ptr(),
+            log_dir_w.as_ptr(),
+            instance,
+            physical_device,
+            device,
+            std::ptr::null(),
+            std::ptr::null(),
+            &feature_info,
+            NGX_VERSION_API,
+        );
+        if !res.is_ok() {
+            return Err(format!("NVSDK_NGX_VULKAN_Init : {res:?}"));
+        }
+        Ok(Self { device })
+    }
+
+    /// Interroge le pilote sur les fonctions DLSS disponibles.
+    pub fn capabilities(&self) -> Result<NgxCapabilities, String> {
+        let mut params: *mut NgxParameter = std::ptr::null_mut();
+        let res = unsafe { NVSDK_NGX_VULKAN_GetCapabilityParameters(&mut params) };
+        if !res.is_ok() {
+            return Err(format!("GetCapabilityParameters : {res:?}"));
+        }
+        let get = |name: &'static [u8]| -> bool {
+            let mut value = 0i32;
+            let res = unsafe {
+                NVSDK_NGX_Parameter_GetI(params, name.as_ptr() as *const c_char, &mut value)
+            };
+            res.is_ok() && value == 1
+        };
+        let caps = NgxCapabilities {
+            super_resolution: get(PARAM_SUPERSAMPLING_AVAILABLE),
+            ray_reconstruction: get(PARAM_RAY_RECONSTRUCTION_AVAILABLE),
+            frame_generation: get(PARAM_FRAME_GENERATION_AVAILABLE),
+        };
+        unsafe { NVSDK_NGX_VULKAN_DestroyParameters(params) };
+        Ok(caps)
+    }
+}
+
+impl Drop for NgxVulkan {
+    fn drop(&mut self) {
+        unsafe { NVSDK_NGX_VULKAN_Shutdown1(self.device) };
+    }
+}
+
 /// Les extensions Vulkan (instance et device) que NGX exige.
 /// Les pointeurs retournés vivent dans la lib statique : valides pour
 /// toute la durée du programme.

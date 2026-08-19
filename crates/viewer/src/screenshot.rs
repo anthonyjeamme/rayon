@@ -11,8 +11,7 @@ use engine::gpu::GpuContext;
 use engine::renderer::Renderer;
 
 pub fn capture(path: &str, width: u32, height: u32) -> Result<()> {
-    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-    let gpu = pollster::block_on(GpuContext::new(&instance, None))?;
+    let gpu = pollster::block_on(GpuContext::new(Some(&crate::dlss_config())))?;
 
     // Rgba8UnormSrgb : 8 bits par canal, encodage sRGB — exactement ce
     // qu'attend un PNG, donc les octets copiés sont directement les bons.

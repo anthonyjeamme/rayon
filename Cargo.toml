@@ -8,7 +8,9 @@ members = ["crates/engine", "crates/ngx", "crates/viewer"]
 # Les versions des dépendances sont déclarées une seule fois ici,
 # et chaque crate y fait référence avec `workspace = true`.
 [workspace.dependencies]
-wgpu = "26"        # l'accès portable au GPU (Vulkan/DX12/Metal en dessous)
+# l'accès portable au GPU. La feature "vulkan" ouvre l'interop bas niveau
+# (wgpu::hal) dont on a besoin pour partager notre device Vulkan avec DLSS.
+wgpu = { version = "26", features = ["vulkan"] }
 winit = "0.30"     # la gestion des fenêtres et des entrées clavier/souris
 pollster = "0.4"   # pour exécuter les fonctions async de wgpu sans framework
 anyhow = "1"       # gestion d'erreurs confortable

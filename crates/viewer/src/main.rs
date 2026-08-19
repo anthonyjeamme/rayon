@@ -17,8 +17,20 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-use engine::gpu::GpuContext;
+use engine::gpu::{DlssConfig, GpuContext};
 use engine::renderer::Renderer;
+
+/// Chemins DLSS de ce poste de travail (SDK vendorisé dans le dépôt).
+fn dlss_config() -> DlssConfig {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .components()
+        .collect::<std::path::PathBuf>();
+    DlssConfig {
+        dll_dir: root.join(r"third_party\dlss\lib\Windows_x86_64\rel"),
+        log_dir: root.join(r"target\ngx-logs"),
+    }
+}
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -108,11 +120,10 @@ impl State {
                 .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
         )?);
 
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance.create_surface(window.clone())?;
         // `block_on` : wgpu est async, mais au démarrage on peut simplement
         // attendre — il n'y a rien d'autre à faire tant que le GPU n'est pas là.
-        let gpu = pollster::block_on(GpuContext::new(&instance, Some(&surface)))?;
+        let gpu = pollster::block_on(GpuContext::new(Some(&dlss_config())))?;
+        let surface = gpu.instance.create_surface(window.clone())?;
 
         // Le format de pixels que l'écran attend. On préfère un format sRGB :
         // le GPU y convertit nos couleurs « linéaires » (celles dans
