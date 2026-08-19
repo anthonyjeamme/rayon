@@ -10,13 +10,14 @@
 mod bench;
 mod screenshot;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::Result;
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{DeviceEvent, DeviceId, ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, NamedKey};
+use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use engine::camera::Camera;
@@ -85,6 +86,12 @@ struct State {
     paused: bool,
     /// Mode DLSS demandé (touche D pour cycler Off → SR → RR).
     dlss_wanted: DlssMode,
+    // La caméra libre : touches physiques ZQSD/WASD enfoncées, regard à
+    // la souris (bouton droit maintenu), orientation en yaw/pitch.
+    pressed: HashSet<KeyCode>,
+    looking: bool,
+    yaw: f32,
+    pitch: f32,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
     frames: u32,
@@ -110,26 +117,66 @@ impl ApplicationHandler for App {
         }
     }
 
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+        // Le regard : les deltas BRUTS de la souris (indépendants du
+        // curseur), tant que le bouton droit est maintenu.
+        if let (Some(state), DeviceEvent::MouseMotion { delta }) = (self.state.as_mut(), event) {
+            if state.looking && !state.paused {
+                state.yaw += delta.0 as f32 * 0.0032;
+                state.pitch = (state.pitch - delta.1 as f32 * 0.0032).clamp(-1.5, 1.5);
+            }
+        }
+    }
+
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         let Some(state) = self.state.as_mut() else {
             return;
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // Le regard : bouton droit maintenu.
+            WindowEvent::MouseInput {
+                state: button_state,
+                button: MouseButton::Right,
+                ..
+            } => {
+                state.looking = button_state == ElementState::Pressed;
+                state.window.set_cursor_visible(!state.looking);
+            }
+            // Le déplacement : touches PHYSIQUES (ZQSD sur un clavier
+            // français, WASD ailleurs — même position, winit s'en charge).
+            WindowEvent::KeyboardInput { event, .. }
+                if matches!(
+                    event.physical_key,
+                    PhysicalKey::Code(
+                        KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                    )
+                ) =>
+            {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    if event.state.is_pressed() {
+                        state.pressed.insert(code);
+                    } else {
+                        state.pressed.remove(&code);
+                    }
+                }
+                // (les lettres tombent aussi dans les raccourcis logiques
+                // plus bas via un nouvel événement — pas ici)
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     // Espace : pause. La scène se fige, l'image converge.
                     Key::Named(NamedKey::Space) => state.paused = !state.paused,
-                    // T : bascule cœurs RT ↔ BVH logiciel (comparaison).
-                    Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                    // F2 : bascule cœurs RT ↔ BVH logiciel (comparaison).
+                    Key::Named(NamedKey::F2) => {
                         state.raytracer.traversal = match state.raytracer.traversal {
                             Traversal::Hardware => Traversal::SoftwareBvh,
                             _ => Traversal::Hardware,
                         };
                     }
-                    // D : cycle DLSS Off → SuperResolution → RayReconstruction.
-                    Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                    // F1 : cycle DLSS Off → SuperResolution → RayReconstruction.
+                    Key::Named(NamedKey::F1) => {
                         let next = match state.dlss_wanted {
                             DlssMode::Off => DlssMode::SuperResolution,
                             DlssMode::SuperResolution => DlssMode::RayReconstruction,
@@ -209,16 +256,25 @@ impl State {
         );
 
         window.request_redraw();
+        // L'orientation initiale, déduite de la caméra par défaut.
+        let camera = Camera::default_orbit();
+        let dir = (camera.target - camera.eye).normalize();
+        let yaw = dir.x.atan2(-dir.z);
+        let pitch = dir.y.asin();
         Ok(Self {
             window,
             surface,
             config,
             gpu,
             raytracer,
-            camera: Camera::default_orbit(),
+            camera,
             anim_time: 0.0,
             paused: false,
             dlss_wanted,
+            pressed: HashSet::new(),
+            looking: false,
+            yaw,
+            pitch,
             last_frame: std::time::Instant::now(),
             frames: 0,
             last_report: std::time::Instant::now(),
@@ -276,6 +332,30 @@ impl State {
         self.last_frame = std::time::Instant::now();
         if !self.paused {
             self.anim_time += dt;
+
+            // La caméra libre : l'orientation vient du yaw/pitch (souris),
+            // le déplacement des touches — dans le plan du regard.
+            let forward = glam::Vec3::new(
+                self.pitch.cos() * self.yaw.sin(),
+                self.pitch.sin(),
+                -self.pitch.cos() * self.yaw.cos(),
+            );
+            let right = forward.cross(glam::Vec3::Y).normalize();
+            let mut movement = glam::Vec3::ZERO;
+            if self.pressed.contains(&KeyCode::KeyW) {
+                movement += forward;
+            }
+            if self.pressed.contains(&KeyCode::KeyS) {
+                movement -= forward;
+            }
+            if self.pressed.contains(&KeyCode::KeyD) {
+                movement += right;
+            }
+            if self.pressed.contains(&KeyCode::KeyA) {
+                movement -= right;
+            }
+            self.camera.eye += movement.normalize_or_zero() * 3.0 * dt;
+            self.camera.target = self.camera.eye + forward;
         }
         self.raytracer.render(
             &self.gpu,
@@ -303,7 +383,7 @@ impl State {
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (Espace : pause, D : DLSS, T : matériel/logiciel)"
+                " (ZQSD + clic droit : caméra, Espace : pause, F1 : DLSS, F2 : matériel/logiciel)"
             };
             let dlss = match self.raytracer.dlss_mode() {
                 DlssMode::Off => String::new(),

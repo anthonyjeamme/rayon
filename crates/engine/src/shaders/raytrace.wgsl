@@ -49,6 +49,19 @@ struct RtUniforms {
     // 0 = pas de soleil (scène intérieure : le plafond le bloque de toute
     // façon, autant économiser un rayon d'ombre par rebond).
     sun_enabled: u32,
+    // Voie matérielle : offset des attributs de l'alien dans le buffer
+    // groupé [décor | alien local].
+    static_tri_count: u32,
+    _pad3: u32,
+    _pad4: u32,
+    _pad5: u32,
+    // La caméra de la frame PRÉCÉDENTE : les motion vectors projettent
+    // « où c'était hier » avec l'œil d'hier — indispensable dès que la
+    // caméra bouge.
+    prev_eye: vec3f,     prev_half_w: f32,
+    prev_right: vec3f,   prev_half_h: f32,
+    prev_up: vec3f,      _pad6: f32,
+    prev_forward: vec3f, _pad7: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -247,10 +260,15 @@ struct Hit {
     roughness: f32,
     emission: vec3f,
     // Pour les motion vectors : QUEL triangle, et OÙ dessus (barycentrique).
-    // -1 = pas un triangle (sol, sphère, ciel).
+    // -1 = pas un triangle (sol, sphère, ciel) ; -2 = déjà résolu (voie
+    // matérielle, qui résout dans sa branche — elle a besoin de la
+    // transformation de l'instance touchée).
     tri: i32,
     bu: f32,
     bv: f32,
+    // Où ce point de surface était à la frame PRÉCÉDENTE (espace monde).
+    prev_pos: vec3f,
+    prev_valid: bool,
 };
 
 fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
@@ -339,6 +357,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.t = 1e30;
     best.tri = -1;
     best.emission = vec3f(0.0);
+    best.prev_valid = false;
 
     for (var i = 0u; i < u.sphere_count; i++) {
         let center = sphere_center(i);
@@ -367,13 +386,50 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         rayQueryProceed(&rq);
         let hit = rayQueryGetCommittedIntersection(&rq);
         if hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            // Résolution COMPLÈTE ici : l'instance touchée porte sa
+            // transformation (object_to_world), indispensable pour
+            // ramener normales et positions du repère LOCAL de l'alien
+            // au repère MONDE. custom_data : 0 = décor (déjà en monde),
+            // 1 = alien (attributs à l'offset static_tri_count).
+            let custom = hit.instance_custom_data;
+            let base = select(0u, u.static_tri_count, custom == 1u);
+            let index = base + hit.primitive_index;
+            let tri = triangles[index];
+            let prev = prev_triangles[index];
+            let bu = hit.barycentrics.x;
+            let bv = hit.barycentrics.y;
+            let w0 = 1.0 - bu - bv;
+
+            var n = normalize(tri.n0 * w0 + tri.n1 * bu + tri.n2 * bv);
+            var prev_pos = prev.v0 * w0 + prev.v1 * bu + prev.v2 * bv;
+            if custom == 1u {
+                // Du local au monde : la rotation de l'instance pour la
+                // normale, la transformation complète pour la position.
+                // (Piège classique des deux étages — voir le pense-bête
+                // dans bvh.rs : c'est exactement ce que le test « cuit vs
+                // instancié » vérifie au pixel près.)
+                let o2w = hit.object_to_world;
+                let rot = mat3x3f(o2w[0].xyz, o2w[1].xyz, o2w[2].xyz);
+                n = normalize(rot * n);
+                prev_pos = (o2w * vec4f(prev_pos, 1.0)).xyz;
+            }
+
+            var albedo = tri.albedo;
+            if tri.textured > 0.5 {
+                let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
+                albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
+            }
+
             best.ok = true;
             best.t = hit.t;
-            // Géométrie non indexée, 3 sommets par triangle :
-            // primitive_index EST notre index de triangle.
-            best.tri = i32(hit.primitive_index);
-            best.bu = hit.barycentrics.x;
-            best.bv = hit.barycentrics.y;
+            best.tri = -2; // déjà résolu
+            best.normal = n;
+            best.albedo = albedo;
+            best.reflectivity = tri.reflectivity;
+            best.roughness = tri.roughness;
+            best.emission = tri.emission;
+            best.prev_pos = prev_pos;
+            best.prev_valid = true;
         }
     } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
@@ -453,22 +509,25 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.tri = -1;
     }
 
-    // L'impact retenu est un triangle : c'est MAINTENANT (une seule fois)
-    // qu'on lit ses attributs complets — normales interpolées, matière,
-    // et texture s'il en porte une.
+    // L'impact retenu est un triangle des voies LOGICIELLES (la voie
+    // matérielle a déjà tout résolu dans sa branche) : lecture unique des
+    // attributs complets. Ici tout est en espace monde (scène cuite).
     if best.tri >= 0 {
         let tri = triangles[u32(best.tri)];
-        best.normal =
-            normalize(tri.n0 * (1.0 - best.bu - best.bv) + tri.n1 * best.bu + tri.n2 * best.bv);
+        let w0 = 1.0 - best.bu - best.bv;
+        best.normal = normalize(tri.n0 * w0 + tri.n1 * best.bu + tri.n2 * best.bv);
         var albedo = tri.albedo;
         if tri.textured > 0.5 {
-            let uv = tri.uv0 * (1.0 - best.bu - best.bv) + tri.uv1 * best.bu + tri.uv2 * best.bv;
+            let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
             albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
         best.roughness = tri.roughness;
         best.emission = tri.emission;
+        let prev = prev_triangles[u32(best.tri)];
+        best.prev_pos = prev.v0 * w0 + prev.v1 * best.bu + prev.v2 * best.bv;
+        best.prev_valid = true;
     }
     return best;
 }
@@ -727,6 +786,18 @@ fn screen_pos(world: vec3f) -> vec2f {
     );
 }
 
+// La même projection, avec la caméra d'HIER.
+fn screen_pos_prev(world: vec3f) -> vec2f {
+    let dir = world - u.prev_eye;
+    let z = max(dot(dir, u.prev_forward), 1e-4);
+    let x_ndc = dot(dir, u.prev_right) / (z * u.prev_half_w);
+    let y_ndc = dot(dir, u.prev_up) / (z * u.prev_half_h);
+    return vec2f(
+        (x_ndc + 1.0) * 0.5 * f32(u.size.x),
+        (1.0 - y_ndc) * 0.5 * f32(u.size.y),
+    );
+}
+
 // Compression des hautes lumières vers l'écran (courbe « ACES » approchée,
 // la même famille que celle des appareils photo et des moteurs récents).
 fn tonemap(x: vec3f) -> vec3f {
@@ -794,16 +865,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         }
         textureStore(out_depth, px, vec4f(depth, 0.0, 0.0, 0.0));
 
-        // Motion vectors : le point touché appartient à un triangle dont
-        // on connaît la position d'HIER (prev_triangles, même index, même
-        // coordonnées barycentriques). On projette les deux positions à
-        // l'écran ; la différence, en pixels, est le motion vector.
+        // Motion vectors : le point touché sait où il était HIER
+        // (prev_pos, résolu par la traversée, transformations d'instance
+        // comprises). On projette les deux positions à l'écran ; la
+        // différence, en pixels, est le motion vector.
         var mv = vec2f(0.0);
-        if prim.ok && prim.tri >= 0 {
-            let prev = prev_triangles[u32(prim.tri)];
-            let prev_pos = prev.v0 * (1.0 - prim.bu - prim.bv) + prev.v1 * prim.bu + prev.v2 * prim.bv;
+        if prim.ok && prim.prev_valid {
             let cur_pos = u.eye + rd0 * prim.t;
-            mv = screen_pos(prev_pos) - screen_pos(cur_pos);
+            mv = screen_pos_prev(prim.prev_pos) - screen_pos(cur_pos);
+        } else if prim.ok {
+            // Sol et sphères : immobiles — le mouvement vient de la caméra.
+            let cur_pos = u.eye + rd0 * prim.t;
+            mv = screen_pos_prev(cur_pos) - screen_pos(cur_pos);
         }
         textureStore(out_mv, px, vec4f(mv, 0.0, 0.0));
 

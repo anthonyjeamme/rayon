@@ -5,6 +5,7 @@ edition = "2021"
 
 [dependencies]
 engine = { path = "../engine" }
+glam = { workspace = true }
 wgpu = { workspace = true }
 winit = { workspace = true }
 pollster = { workspace = true }

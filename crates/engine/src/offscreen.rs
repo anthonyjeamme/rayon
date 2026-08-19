@@ -32,6 +32,18 @@ pub enum OffscreenMode {
 /// propre et stable, déterministe (graine fixe).
 const OFFSCREEN_SPP: u32 = 16;
 
+/// Configuration fine d'un rendu hors écran (surtout pour les tests).
+#[derive(Clone, Copy, Default)]
+pub struct OffscreenConfig {
+    /// Voie de traversée forcée (None = celle par défaut, matérielle).
+    pub traversal: Option<crate::raytracer::Traversal>,
+    /// Mode four blanc.
+    pub furnace: bool,
+    /// Horde réduite à n instances (l'oracle brute force ne peut pas
+    /// avaler la horde entière dans le délai GPU de Windows).
+    pub instance_limit: Option<usize>,
+}
+
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
 /// du mode choisi.
 pub fn render_to_rgba(
@@ -64,6 +76,36 @@ pub fn render_to_rgba_with_spp(
     camera: &Camera,
     time_secs: f32,
     spp: u32,
+) -> Result<Vec<u8>> {
+    let config = match mode {
+        OffscreenMode::Raster | OffscreenMode::RayTraced => OffscreenConfig::default(),
+        OffscreenMode::RayTracedSoftware => OffscreenConfig {
+            traversal: Some(Traversal::SoftwareBvh),
+            ..Default::default()
+        },
+        OffscreenMode::RayTracedBruteForce => OffscreenConfig {
+            traversal: Some(Traversal::BruteForce),
+            ..Default::default()
+        },
+        OffscreenMode::WhiteFurnace => OffscreenConfig {
+            furnace: true,
+            ..Default::default()
+        },
+    };
+    render_to_rgba_configured(gpu, mode, width, height, camera, time_secs, spp, config)
+}
+
+/// La variante la plus explicite : tout se règle.
+#[allow(clippy::too_many_arguments)]
+pub fn render_to_rgba_configured(
+    gpu: &GpuContext,
+    mode: OffscreenMode,
+    width: u32,
+    height: u32,
+    camera: &Camera,
+    time_secs: f32,
+    spp: u32,
+    config: OffscreenConfig,
 ) -> Result<Vec<u8>> {
     // Rgba8UnormSrgb : exactement l'encodage qu'attend un PNG.
     let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -99,15 +141,12 @@ pub fn render_to_rgba_with_spp(
         | OffscreenMode::WhiteFurnace => {
             let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
             raytracer.samples_per_frame = spp;
-            match mode {
-                OffscreenMode::RayTracedSoftware => {
-                    raytracer.traversal = Traversal::SoftwareBvh
-                }
-                OffscreenMode::RayTracedBruteForce => {
-                    raytracer.traversal = Traversal::BruteForce
-                }
-                OffscreenMode::WhiteFurnace => raytracer.furnace = true,
-                _ => {}
+            raytracer.furnace = config.furnace;
+            if let Some(traversal) = config.traversal {
+                raytracer.traversal = traversal;
+            }
+            if let Some(n) = config.instance_limit {
+                raytracer.limit_instances_for_tests(n);
             }
             raytracer.render(gpu, &mut encoder, &view, camera, time_secs, false);
         }

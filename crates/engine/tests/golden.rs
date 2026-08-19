@@ -78,14 +78,19 @@ fn white_furnace() {
     );
 }
 
+// Très petite image, 1 échantillon : le brute force teste TOUS les
+// triangles (~430k avec la horde cuite) pour CHAQUE rayon — au-delà,
+// Windows tue le GPU (TDR, ~2 s par commande).
+const SMALL_W: u32 = 48;
+const SMALL_H: u32 = 27;
+
 fn render_small(mode: OffscreenMode) -> image::RgbaImage {
-    // Petite image, 1 échantillon : le brute force teste TOUS les
-    // triangles pour CHAQUE rayon — au-delà, Windows tue le GPU (TDR).
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();
-    let pixels = engine::offscreen::render_to_rgba_with_spp(&gpu, mode, 160, 90, &camera, TIME, 1)
-        .expect("rendu hors écran");
-    image::RgbaImage::from_raw(160, 90, pixels).expect("dimensions incohérentes")
+    let pixels =
+        engine::offscreen::render_to_rgba_with_spp(&gpu, mode, SMALL_W, SMALL_H, &camera, TIME, 1)
+            .expect("rendu hors écran");
+    image::RgbaImage::from_raw(SMALL_W, SMALL_H, pixels).expect("dimensions incohérentes")
 }
 
 /// Le test de non-régression du BVH logiciel : l'accélération ne doit
@@ -93,8 +98,31 @@ fn render_small(mode: OffscreenMode) -> image::RgbaImage {
 /// maths d'intersection sont identiques, seul l'ordre des tests diffère).
 #[test]
 fn bvh_matches_brute_force() {
-    let with_bvh = render_small(OffscreenMode::RayTracedSoftware);
-    let oracle = render_small(OffscreenMode::RayTracedBruteForce);
+    // Horde réduite à UNE instance : l'oracle brute force ne peut pas
+    // avaler 430k triangles dans le délai GPU de Windows (TDR ~2 s), et
+    // l'égalité des traversées se vérifie aussi bien à cette échelle.
+    let render_reduced = |traversal| -> image::RgbaImage {
+        let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+        let camera = Camera::default_orbit();
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            SMALL_W,
+            SMALL_H,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                traversal: Some(traversal),
+                furnace: false,
+                instance_limit: Some(1),
+            },
+        )
+        .expect("rendu hors écran");
+        image::RgbaImage::from_raw(SMALL_W, SMALL_H, pixels).expect("dimensions incohérentes")
+    };
+    let with_bvh = render_reduced(engine::raytracer::Traversal::SoftwareBvh);
+    let oracle = render_reduced(engine::raytracer::Traversal::BruteForce);
     let differing = with_bvh
         .pixels()
         .zip(oracle.pixels())
@@ -124,11 +152,11 @@ fn hardware_matches_software() {
                 .any(|(&x, &y)| x.abs_diff(y) > CHANNEL_TOLERANCE)
         })
         .count();
-    let ratio = differing as f64 / (160.0 * 90.0);
+    let ratio = differing as f64 / (SMALL_W as f64 * SMALL_H as f64);
     assert!(
         ratio <= 0.01,
-        "matériel vs logiciel : {differing} pixels diffèrent ({:.2} %) — les cœurs RT \
-         ne voient pas la même scène",
+        "matériel (scène instanciée) vs logiciel (scène cuite) : {differing} pixels \
+         diffèrent ({:.2} %) — erreur de repère probable (le piège des deux étages)",
         ratio * 100.0
     );
 }
