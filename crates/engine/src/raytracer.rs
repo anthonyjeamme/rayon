@@ -353,9 +353,11 @@ struct RtUniforms {
     light_count: u32,
     sun_enabled: u32,
     /// Nombre de triangles du décor : dans le buffer groupé (voie
-    /// matérielle), les attributs de l'alien commencent à cet offset.
+    /// matérielle), les attributs de la première espèce commencent à
+    /// cet offset, ceux de la seconde à static + char0.
     static_tri_count: u32,
-    _pad: [u32; 3],
+    char0_tri_count: u32,
+    _pad: [u32; 2],
     // La caméra de la frame précédente (motion vectors).
     prev_eye: [f32; 3],
     prev_half_w: f32,
@@ -407,6 +409,19 @@ enum DlssKind {
     RayReconstruction(dlss_wgpu::ray_reconstruction::DlssRayReconstruction),
 }
 
+/// Une espèce de la horde : le modèle animé, sa pose de la frame (espace
+/// LOCAL, pieds à l'origine — le TLAS place les instances), et son BLAS.
+struct CharacterSlot {
+    model: crate::skinned::SkinnedModel,
+    local: Vec<Triangle>,
+    local_prev: Vec<Triangle>,
+    tri_count: usize,
+    blas_vertex_buffer: wgpu::Buffer,
+    blas_index_buffer: wgpu::Buffer,
+    blas_size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: wgpu::Blas,
+}
+
 /// DLSS actif : le path tracer rend en basse résolution, DLSS reconstruit
 /// (et, en Ray Reconstruction, débruite) à la résolution d'affichage.
 struct DlssState {
@@ -431,13 +446,9 @@ pub struct RayTracer {
     /// Les positions seules (buffer « chaud » de la traversée logicielle).
     tri_pos_buffer: wgpu::Buffer,
     /// Les structures d'accélération du pilote : le décor est construit
-    /// une fois (son BLAS reste référencé par le TLAS), l'alien est
-    /// reconstruit à chaque pose.
+    /// une fois (son BLAS reste référencé par le TLAS), chaque personnage
+    /// est reconstruit à chaque pose.
     _static_blas: wgpu::Blas,
-    alien_blas_vertex_buffer: wgpu::Buffer,
-    alien_blas_index_buffer: wgpu::Buffer,
-    alien_blas_size: wgpu::BlasTriangleGeometrySizeDescriptor,
-    alien_blas: wgpu::Blas,
     tlas: wgpu::Tlas,
     /// Les triangles de la frame précédente (même ordre, stable) : la
     /// matière première des motion vectors.
@@ -447,14 +458,10 @@ pub struct RayTracer {
     bvh_buffer: wgpu::Buffer,
     /// La partie fixe de la scène (pièce, cube, lampes), en espace MONDE.
     static_triangles: Vec<Triangle>,
-    /// Les personnages animés par squelette.
-    characters: Vec<crate::skinned::SkinnedModel>,
-    /// Les transformations des instances de la horde (une par alien).
-    instances: Vec<glam::Mat4>,
-    /// La pose de la frame de l'alien, en espace LOCAL (pieds à l'origine) :
-    /// partagée par toutes les instances, c'est le TLAS qui les place.
-    alien_local: Vec<Triangle>,
-    alien_local_prev: Vec<Triangle>,
+    /// Les espèces de la horde : un modèle skinné + son BLAS chacun.
+    slots: Vec<CharacterSlot>,
+    /// Les instances de la horde : (espèce, transformation monde).
+    instances: Vec<(u32, glam::Mat4)>,
     /// La géométrie envoyée au GPU cette frame. En mode matériel :
     /// [statique | alien local]. En mode logiciel/brute : la scène CUITE
     /// (chaque instance dupliquée en espace monde) — l'oracle.
@@ -493,6 +500,7 @@ pub struct RayTracer {
     prev_camera: Option<(Vec3, Vec3, Vec3, Vec3, f32, f32)>,
     sampler: wgpu::Sampler,
     base_color_view: wgpu::TextureView,
+    base_color2_view: wgpu::TextureView,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -557,56 +565,79 @@ impl RayTracer {
             },
         );
         let static_triangles = demo_triangles();
-        // Le modèle de l'utilisateur, trop lourd pour git : chargé depuis
-        // le disque s'il est là, ignoré (en le disant) sinon.
-        let mut characters = Vec::new();
-        let alien_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/Alien.glb");
-        match std::fs::read(alien_path) {
-            Ok(bytes) => match crate::skinned::SkinnedModel::from_glb(
-                &bytes,
-                2.4,
-                [0.55, 0.80, 0.50],
-                // Espace LOCAL : pieds à l'origine — ce sont les instances
-                // du TLAS qui posent chaque alien dans la pièce.
-                glam::Vec3::ZERO,
-                0.0, // les exports Mixamo regardent déjà +Z
-            ) {
-                Ok(model) => characters.push(model),
-                Err(err) => log::warn!("Alien.glb illisible : {err:#}"),
-            },
-            Err(_) => log::warn!("assets/Alien.glb absent — scène sans l'alien"),
+        // Les modèles de l'utilisateur, trop lourds pour git : chargés
+        // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
+        // Espace LOCAL (pieds à l'origine) : ce sont les instances du
+        // TLAS qui posent chaque personnage dans la pièce.
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+        let load = |file: &str, height: f32, albedo: [f32; 3]| {
+            match std::fs::read(format!("{root}{file}")) {
+                Ok(bytes) => match crate::skinned::SkinnedModel::from_glb(
+                    &bytes,
+                    height,
+                    albedo,
+                    glam::Vec3::ZERO,
+                    0.0, // les exports Mixamo regardent déjà +Z
+                ) {
+                    Ok(model) => Some(model),
+                    Err(err) => {
+                        log::warn!("{file} illisible : {err:#}");
+                        None
+                    }
+                },
+                Err(_) => {
+                    log::warn!("assets/{file} absent — scène sans lui");
+                    None
+                }
+            }
+        };
+        let mut models = Vec::new();
+        if let Some(m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
+            models.push(m);
         }
-        // La horde : une grille d'instances du même alien dans la pièce,
-        // chacune sa position et son orientation. La GÉOMÉTRIE n'existe
-        // qu'une fois — c'est le TLAS qui la duplique, gratuitement.
-        let mut instances = Vec::new();
-        for row in 0..3 {
-            for col in 0..4 {
-                let x = -2.1 + col as f32 * 1.4;
-                let z = -1.6 + row as f32 * 1.7;
-                let yaw = (row * 4 + col) as f32 * 1.3;
-                instances.push(
-                    glam::Mat4::from_translation(glam::Vec3::new(x, -1.0, z))
-                        * glam::Mat4::from_rotation_y(yaw),
-                );
+        if let Some(m) = load("Goat.glb", 1.9, [0.80, 0.74, 0.66]) {
+            models.push(m);
+        }
+        // Chaque espèce annonce SA texture au shader (1.0, 2.0, …).
+        for (i, m) in models.iter_mut().enumerate() {
+            m.texture_slot = (i + 1) as f32;
+        }
+
+        // La horde : une grille d'instances dans la pièce, les espèces en
+        // alternance, chacune sa position et son orientation. La GÉOMÉTRIE
+        // n'existe qu'une fois par espèce — le TLAS duplique, gratuitement.
+        let mut instances: Vec<(u32, glam::Mat4)> = Vec::new();
+        if !models.is_empty() {
+            for row in 0..3u32 {
+                for col in 0..4u32 {
+                    let i = row * 4 + col;
+                    let x = -2.1 + col as f32 * 1.4;
+                    let z = -1.6 + row as f32 * 1.7;
+                    let yaw = i as f32 * 1.3;
+                    instances.push((
+                        i % models.len() as u32,
+                        glam::Mat4::from_translation(glam::Vec3::new(x, -1.0, z))
+                            * glam::Mat4::from_rotation_y(yaw),
+                    ));
+                }
             }
         }
 
         let static_count = static_triangles.len();
-        let alien_count = characters.iter().map(|c| c.triangle_count()).sum::<usize>();
-        // Deux tailles de scène selon la voie : groupée [statique | alien
-        // local] pour le matériel, CUITE (instances dupliquées) pour les
-        // oracles logiciels. Les buffers sont dimensionnés au pire.
-        let grouped_count = static_count + alien_count;
-        let baked_count = static_count + alien_count * instances.len().max(1);
-        let triangle_count = baked_count;
+        let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
+        // Deux tailles de scène selon la voie : groupée [statique |
+        // espèces locales] pour le matériel, CUITE (instances dupliquées)
+        // pour les oracles logiciels. Buffers dimensionnés au pire.
+        let grouped_count = static_count + models_count;
+        let max_model_count = models.iter().map(|c| c.triangle_count()).max().unwrap_or(0);
+        let baked_count = static_count + max_model_count * instances.len().max(1);
+        let triangle_count = baked_count.max(grouped_count);
 
-        // La texture « base color » du (premier) personnage — ou un pixel
-        // blanc si aucun modèle n'en fournit : le shader échantillonne
-        // toujours, le drapeau `textured` par triangle décide de l'usage.
-        let (tex_w, tex_h, tex_data) = characters
-            .iter()
-            .find_map(|c| c.base_color.clone())
+        // Les textures « base color » (une par espèce, deux emplacements) —
+        // pixel blanc si absente : le drapeau `textured` décide de l'usage.
+        let (tex_w, tex_h, tex_data) = models
+            .first()
+            .and_then(|c| c.base_color.clone())
             .unwrap_or((1, 1, vec![255u8; 4]));
         let base_color_texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("base color"),
@@ -635,6 +666,36 @@ impl RayTracer {
             base_color_texture.size(),
         );
         let base_color_view = base_color_texture.create_view(&Default::default());
+        // La texture de la deuxième espèce (emplacement 2.0).
+        let (tex2_w, tex2_h, tex2_data) = models
+            .get(1)
+            .and_then(|c| c.base_color.clone())
+            .unwrap_or((1, 1, vec![255u8; 4]));
+        let base_color2_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("base color 2"),
+            size: wgpu::Extent3d {
+                width: tex2_w,
+                height: tex2_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            base_color2_texture.as_image_copy(),
+            &tex2_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * tex2_w),
+                rows_per_image: None,
+            },
+            base_color2_texture.size(),
+        );
+        let base_color2_view = base_color2_texture.create_view(&Default::default());
         let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sampler base color"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -662,9 +723,9 @@ impl RayTracer {
         });
 
         // --- Les structures d'accélération du pilote (cœurs RT) ----------
-        // Deux BLAS : le décor (espace monde, construit UNE fois) et
-        // l'alien (espace local, reconstruit à chaque pose). Le TLAS
-        // place 1 instance de décor + N instances d'alien.
+        // Un BLAS pour le décor (espace monde, construit UNE fois) et un
+        // par espèce (espace local, reconstruit à chaque pose). Le TLAS
+        // place 1 instance de décor + N instances de personnages.
         // (Indices identité : le chemin non indexé de wgpu expérimental
         // passe un nombre de primitives faux au pilote — appris à la dure.)
         let make_blas = |label: &str, count: usize, fast_build: bool| {
@@ -708,8 +769,25 @@ impl RayTracer {
         };
         let (static_blas_vertex_buffer, static_blas_index_buffer, static_blas_size, static_blas) =
             make_blas("BLAS décor", static_count, false);
-        let (alien_blas_vertex_buffer, alien_blas_index_buffer, alien_blas_size, alien_blas) =
-            make_blas("BLAS alien", alien_count.max(1), true);
+        // Un BLAS par espèce de la horde.
+        let slots: Vec<CharacterSlot> = models
+            .into_iter()
+            .map(|model| {
+                let tri_count = model.triangle_count();
+                let (blas_vertex_buffer, blas_index_buffer, blas_size, blas) =
+                    make_blas("BLAS personnage", tri_count.max(1), true);
+                CharacterSlot {
+                    model,
+                    local: Vec::new(),
+                    local_prev: Vec::new(),
+                    tri_count,
+                    blas_vertex_buffer,
+                    blas_index_buffer,
+                    blas_size,
+                    blas,
+                }
+            })
+            .collect();
 
         // Le décor ne bouge jamais : sommets envoyés et BLAS construit
         // une fois pour toutes, ici.
@@ -751,8 +829,8 @@ impl RayTracer {
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
         // Instance 0 : le décor, identité, custom_data = 0.
-        // Instances 1..N : les aliens, custom_data = 1 (le shader saura
-        // que les attributs se lisent à l'offset `static_tri_count`).
+        // Instances 1..N : la horde, custom_data = espèce + 1 (le shader
+        // saura à quel offset lire les attributs).
         let to_rows_4x3 = |m: &glam::Mat4| -> [f32; 12] {
             let t = m.transpose().to_cols_array();
             t[..12].try_into().unwrap()
@@ -763,35 +841,41 @@ impl RayTracer {
             0,
             0xFF,
         ));
-        for (i, m) in instances.iter().enumerate() {
-            tlas[1 + i] = Some(wgpu::TlasInstance::new(&alien_blas, to_rows_4x3(m), 1, 0xFF));
+        for (i, (slot, m)) in instances.iter().enumerate() {
+            tlas[1 + i] = Some(wgpu::TlasInstance::new(
+                &slots[*slot as usize].blas,
+                to_rows_4x3(m),
+                slot + 1,
+                0xFF,
+            ));
         }
-        // Construction initiale du BLAS alien (pose vide, buffer à zéro)
-        // puis du TLAS : le shader LIE toujours le TLAS, même en voie
-        // logicielle — wgpu exige qu'il ait été construit au moins une fois.
+        // Construction initiale des BLAS de la horde (poses vides, buffers
+        // à zéro) puis du TLAS : le shader LIE toujours le TLAS, même en
+        // voie logicielle — wgpu exige qu'il ait été construit une fois.
         {
             let mut encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("construction initiale alien + TLAS"),
+                    label: Some("construction initiale horde"),
                 });
-            encoder.build_acceleration_structures(
-                std::iter::once(&wgpu::BlasBuildEntry {
-                    blas: &alien_blas,
+            let entries: Vec<wgpu::BlasBuildEntry> = slots
+                .iter()
+                .map(|s| wgpu::BlasBuildEntry {
+                    blas: &s.blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
                         wgpu::BlasTriangleGeometry {
-                            size: &alien_blas_size,
-                            vertex_buffer: &alien_blas_vertex_buffer,
+                            size: &s.blas_size,
+                            vertex_buffer: &s.blas_vertex_buffer,
                             first_vertex: 0,
                             vertex_stride: 12,
-                            index_buffer: Some(&alien_blas_index_buffer),
+                            index_buffer: Some(&s.blas_index_buffer),
                             first_index: Some(0),
                             transform_buffer: None,
                             transform_buffer_offset: None,
                         },
                     ]),
-                }),
-                std::iter::empty(),
-            );
+                })
+                .collect();
+            encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
             queue.submit([encoder.finish()]);
             let mut tlas_encoder =
                 device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1023,6 +1107,17 @@ impl RayTracer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // 19 : la texture de la deuxième espèce.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1140,6 +1235,7 @@ impl RayTracer {
             &bvh_buffer,
             &tlas,
             &base_color_view,
+            &base_color2_view,
             &base_sampler,
             &sampler,
             width,
@@ -1162,16 +1258,10 @@ impl RayTracer {
             sphere_count: spheres.len() as u32,
             triangle_count: grouped_count as u32,
             _static_blas: static_blas,
-            alien_blas_vertex_buffer,
-            alien_blas_index_buffer,
-            alien_blas_size,
-            alien_blas,
             tlas,
             static_triangles,
-            characters,
+            slots,
             instances,
-            alien_local: Vec::new(),
-            alien_local_prev: Vec::new(),
             current_triangles: Vec::with_capacity(triangle_count),
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
@@ -1186,6 +1276,7 @@ impl RayTracer {
             prev_camera: None,
             sampler,
             base_color_view,
+            base_color2_view,
             base_sampler,
             compute_layout,
             blit_layout,
@@ -1215,6 +1306,7 @@ impl RayTracer {
         bvh_buffer: &wgpu::Buffer,
         tlas: &wgpu::Tlas,
         base_color_view: &wgpu::TextureView,
+        base_color2_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -1360,6 +1452,10 @@ impl RayTracer {
                     binding: 18,
                     resource: wgpu::BindingResource::AccelerationStructure(tlas),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(base_color2_view),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1403,6 +1499,7 @@ impl RayTracer {
             &self.bvh_buffer,
             &self.tlas,
             &self.base_color_view,
+            &self.base_color2_view,
             &self.base_sampler,
             &self.sampler,
             self.width,
@@ -1619,66 +1716,65 @@ impl RayTracer {
             self.last_scene_time = Some(time_secs);
             self.last_scene_traversal = Some(self.traversal);
             if time_changed {
-                // La pose de la frame devient la précédente (motion vectors).
-                std::mem::swap(&mut self.alien_local_prev, &mut self.alien_local);
-                self.alien_local.clear();
-                for character in &mut self.characters {
-                    character.append_triangles(time_secs, &mut self.alien_local);
-                }
-                // Toute première frame : le présent tient lieu de passé.
-                if self.alien_local_prev.is_empty() {
-                    self.alien_local_prev = self.alien_local.clone();
+                // Les poses de la frame deviennent les précédentes.
+                for slot in &mut self.slots {
+                    std::mem::swap(&mut slot.local_prev, &mut slot.local);
+                    slot.local.clear();
+                    slot.model.append_triangles(time_secs, &mut slot.local);
+                    // Toute première frame : le présent tient lieu de passé.
+                    if slot.local_prev.is_empty() {
+                        slot.local_prev = slot.local.clone();
+                    }
                 }
             }
 
             if self.traversal == Traversal::Hardware {
-                // Voie matérielle : géométrie GROUPÉE [statique | alien
-                // local], le TLAS place les instances — la horde est
-                // gratuite, l'alien n'existe qu'une fois.
+                // Voie matérielle : géométrie GROUPÉE [statique | espèces
+                // locales], le TLAS place les instances — la horde est
+                // gratuite, chaque espèce n'existe qu'une fois.
                 self.current_triangles.clear();
                 self.current_triangles.extend_from_slice(&self.static_triangles);
-                self.current_triangles.extend_from_slice(&self.alien_local);
                 self.prev_triangles.clear();
                 self.prev_triangles.extend_from_slice(&self.static_triangles);
-                self.prev_triangles.extend_from_slice(&self.alien_local_prev);
+                for slot in &self.slots {
+                    self.current_triangles.extend_from_slice(&slot.local);
+                    self.prev_triangles.extend_from_slice(&slot.local_prev);
+                }
 
-                // La pose vers le pilote, puis reconstruction BLAS alien
-                // et TLAS — chacun dans sa PROPRE soumission (appris à la
-                // dure : sans frontière de soumission, la construction
-                // court avec la passe de calcul — géométrie fantôme).
-                let flat: Vec<[f32; 3]> = self
-                    .alien_local
-                    .iter()
-                    .flat_map(|t| [t.v0, t.v1, t.v2])
-                    .collect();
-                queue.write_buffer(
-                    &self.alien_blas_vertex_buffer,
-                    0,
-                    bytemuck::cast_slice(&flat),
-                );
+                // Les poses vers le pilote, puis reconstruction des BLAS
+                // de la horde et du TLAS — dans des soumissions SÉPARÉES
+                // (appris à la dure : sans frontière de soumission, la
+                // construction court avec la passe de calcul).
+                for slot in &self.slots {
+                    let flat: Vec<[f32; 3]> =
+                        slot.local.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                    queue.write_buffer(&slot.blas_vertex_buffer, 0, bytemuck::cast_slice(&flat));
+                }
                 let mut blas_encoder =
                     gpu.device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                            label: Some("construction BLAS alien"),
+                            label: Some("construction BLAS horde"),
                         });
-                blas_encoder.build_acceleration_structures(
-                    std::iter::once(&wgpu::BlasBuildEntry {
-                        blas: &self.alien_blas,
+                let entries: Vec<wgpu::BlasBuildEntry> = self
+                    .slots
+                    .iter()
+                    .map(|s| wgpu::BlasBuildEntry {
+                        blas: &s.blas,
                         geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
                             wgpu::BlasTriangleGeometry {
-                                size: &self.alien_blas_size,
-                                vertex_buffer: &self.alien_blas_vertex_buffer,
+                                size: &s.blas_size,
+                                vertex_buffer: &s.blas_vertex_buffer,
                                 first_vertex: 0,
                                 vertex_stride: 12,
-                                index_buffer: Some(&self.alien_blas_index_buffer),
+                                index_buffer: Some(&s.blas_index_buffer),
                                 first_index: Some(0),
                                 transform_buffer: None,
                                 transform_buffer_offset: None,
                             },
                         ]),
-                    }),
-                    std::iter::empty(),
-                );
+                    })
+                    .collect();
+                blas_encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
                 queue.submit([blas_encoder.finish()]);
                 let mut tlas_encoder =
                     gpu.device
@@ -1693,15 +1789,18 @@ impl RayTracer {
                 // chaque instance dupliquée en espace monde. Lourd, mais
                 // c'est le prix de la vérité : c'est exactement ce que le
                 // test « cuit vs instancié » compare au matériel.
-                let bake = |local: &[Triangle],
+                let bake = |use_prev: bool,
                             statics: &[Triangle],
-                            instances: &[glam::Mat4],
+                            slots: &[CharacterSlot],
+                            instances: &[(u32, glam::Mat4)],
                             out: &mut Vec<Triangle>| {
                     out.clear();
                     out.extend_from_slice(statics);
-                    for m in instances {
+                    for (slot_index, m) in instances {
+                        let slot = &slots[*slot_index as usize];
+                        let local = if use_prev { &slot.local_prev } else { &slot.local };
                         let rot = glam::Mat3::from_mat4(*m);
-                        for t in local {
+                        for t in local.iter() {
                             let mut w = *t;
                             w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
                             w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
@@ -1715,13 +1814,8 @@ impl RayTracer {
                 };
                 let mut current = std::mem::take(&mut self.current_triangles);
                 let mut prev = std::mem::take(&mut self.prev_triangles);
-                bake(&self.alien_local, &self.static_triangles, &self.instances, &mut current);
-                bake(
-                    &self.alien_local_prev,
-                    &self.static_triangles,
-                    &self.instances,
-                    &mut prev,
-                );
+                bake(false, &self.static_triangles, &self.slots, &self.instances, &mut current);
+                bake(true, &self.static_triangles, &self.slots, &self.instances, &mut prev);
                 self.current_triangles = current;
                 self.prev_triangles = prev;
 
@@ -1804,7 +1898,8 @@ impl RayTracer {
             light_count: self.light_count,
             sun_enabled: self.sun_enabled as u32,
             static_tri_count: self.static_triangles.len() as u32,
-            _pad: [0; 3],
+            char0_tri_count: self.slots.first().map_or(0, |s| s.tri_count) as u32,
+            _pad: [0; 2],
             prev_eye: prev_cam.0.to_array(),
             prev_half_w: prev_cam.4,
             prev_right: prev_cam.1.to_array(),

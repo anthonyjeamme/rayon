@@ -67,6 +67,9 @@ pub struct SkinnedModel {
     /// La texture « base color » du modèle, décodée (largeur, hauteur,
     /// pixels RGBA8) — None si le modèle n'en a pas.
     pub base_color: Option<(u32, u32, Vec<u8>)>,
+    /// L'emplacement de texture que les triangles annoncent au shader
+    /// (1.0 = première texture, 2.0 = deuxième…). Posé par la scène.
+    pub texture_slot: f32,
     // Tampons réutilisés à chaque frame (zéro allocation en régime établi).
     locals: Vec<Mat4>,
     globals: Vec<Mat4>,
@@ -259,6 +262,7 @@ impl SkinnedModel {
             placement: Mat4::IDENTITY,
             albedo,
             base_color,
+            texture_slot: 1.0,
             locals: vec![Mat4::IDENTITY; node_count],
             globals: vec![Mat4::IDENTITY; node_count],
             joint_matrices: vec![Mat4::IDENTITY; joint_count],
@@ -397,6 +401,7 @@ impl SkinnedModel {
                     self.vertices[tri[1] as usize].uv,
                     self.vertices[tri[2] as usize].uv,
                 );
+                t.textured = self.texture_slot;
             }
             out.push(t);
         }

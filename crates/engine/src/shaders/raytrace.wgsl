@@ -49,10 +49,10 @@ struct RtUniforms {
     // 0 = pas de soleil (scène intérieure : le plafond le bloque de toute
     // façon, autant économiser un rayon d'ombre par rebond).
     sun_enabled: u32,
-    // Voie matérielle : offset des attributs de l'alien dans le buffer
-    // groupé [décor | alien local].
+    // Voie matérielle : offsets dans le buffer groupé
+    // [décor | espèce 0 locale | espèce 1 locale].
     static_tri_count: u32,
-    _pad3: u32,
+    char0_tri_count: u32,
     _pad4: u32,
     _pad5: u32,
     // La caméra de la frame PRÉCÉDENTE : les motion vectors projettent
@@ -152,9 +152,11 @@ struct TrianglePos {
 };
 @group(0) @binding(15) var<storage, read> tri_pos: array<TrianglePos>;
 
-// La texture « base color » (celle du personnage) et son échantillonneur.
+// Les textures « base color » des personnages (une par espèce) et leur
+// échantillonneur commun. `textured` choisit : 1 → base_tex, 2 → base_tex2.
 @group(0) @binding(16) var base_tex: texture_2d<f32>;
 @group(0) @binding(17) var base_sampler: sampler;
+@group(0) @binding(19) var base_tex2: texture_2d<f32>;
 
 // La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
 // les cœurs RT de la carte. Même question, même réponse que notre BVH
@@ -388,11 +390,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         if hit.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
             // Résolution COMPLÈTE ici : l'instance touchée porte sa
             // transformation (object_to_world), indispensable pour
-            // ramener normales et positions du repère LOCAL de l'alien
+            // ramener normales et positions du repère LOCAL du personnage
             // au repère MONDE. custom_data : 0 = décor (déjà en monde),
-            // 1 = alien (attributs à l'offset static_tri_count).
+            // n ≥ 1 = espèce n−1 (attributs à son offset dans le groupé).
             let custom = hit.instance_custom_data;
-            let base = select(0u, u.static_tri_count, custom == 1u);
+            var base = 0u;
+            if custom == 1u {
+                base = u.static_tri_count;
+            } else if custom == 2u {
+                base = u.static_tri_count + u.char0_tri_count;
+            }
             let index = base + hit.primitive_index;
             let tri = triangles[index];
             let prev = prev_triangles[index];
@@ -402,7 +409,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 
             var n = normalize(tri.n0 * w0 + tri.n1 * bu + tri.n2 * bv);
             var prev_pos = prev.v0 * w0 + prev.v1 * bu + prev.v2 * bv;
-            if custom == 1u {
+            if custom != 0u {
                 // Du local au monde : la rotation de l'instance pour la
                 // normale, la transformation complète pour la position.
                 // (Piège classique des deux étages — voir le pense-bête
@@ -415,7 +422,10 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
 
             var albedo = tri.albedo;
-            if tri.textured > 0.5 {
+            if tri.textured > 1.5 {
+                let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
+                albedo *= textureSampleLevel(base_tex2, base_sampler, uv, 0.0).rgb;
+            } else if tri.textured > 0.5 {
                 let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
                 albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
             }
@@ -517,7 +527,10 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let w0 = 1.0 - best.bu - best.bv;
         best.normal = normalize(tri.n0 * w0 + tri.n1 * best.bu + tri.n2 * best.bv);
         var albedo = tri.albedo;
-        if tri.textured > 0.5 {
+        if tri.textured > 1.5 {
+            let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
+            albedo *= textureSampleLevel(base_tex2, base_sampler, uv, 0.0).rgb;
+        } else if tri.textured > 0.5 {
             let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
             albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
         }
