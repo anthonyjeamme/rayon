@@ -19,7 +19,8 @@ struct RtUniforms {
     right: vec3f,    half_w: f32,   // demi-largeur du plan image (tan du fov)
     up: vec3f,       half_h: f32,
     forward: vec3f,  sphere_count: u32,
-    size: vec2u,     _pad: vec2u,
+    size: vec2u,     triangle_count: u32,
+    _pad: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -33,6 +34,15 @@ struct Sphere {
 
 // L'image de sortie : on écrit les pixels nous-mêmes, un par un.
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+struct Triangle {
+    v0: vec3f,
+    v1: vec3f,
+    v2: vec3f,
+    albedo: vec3f,
+    reflectivity: f32,
+};
+@group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -77,6 +87,34 @@ fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
     return t;
 }
 
+// Rayon contre triangle : l'algorithme de Möller–Trumbore, LE classique
+// du domaine (c'est aussi ce que les cœurs RT des cartes NVIDIA câblent
+// en silicium). Idée : exprimer le point d'impact en coordonnées
+// barycentriques (u, v) — « à quel point suis-je proche de chaque
+// sommet » — et vérifier qu'il tombe bien DANS le triangle :
+// u ≥ 0, v ≥ 0, u + v ≤ 1.
+fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> f32 {
+    let e1 = tri.v1 - tri.v0;
+    let e2 = tri.v2 - tri.v0;
+    let pvec = cross(rd, e2);
+    let det = dot(e1, pvec);
+    if abs(det) < 1e-8 {
+        return -1.0; // rayon dans le plan du triangle
+    }
+    let inv_det = 1.0 / det;
+    let tvec = ro - tri.v0;
+    let u = dot(tvec, pvec) * inv_det;
+    if u < 0.0 || u > 1.0 {
+        return -1.0;
+    }
+    let qvec = cross(tvec, e1);
+    let v = dot(rd, qvec) * inv_det;
+    if v < 0.0 || u + v > 1.0 {
+        return -1.0;
+    }
+    return dot(e2, qvec) * inv_det;
+}
+
 // Rayon contre le sol (plan horizontal y = GROUND_Y).
 fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
     if abs(rd.y) < 1e-5 {
@@ -103,6 +141,27 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = normalize(p - center);
             best.albedo = spheres[i].albedo;
             best.reflectivity = spheres[i].reflectivity;
+        }
+    }
+
+    // Les triangles, testés un par un — c'est ici que le temps part.
+    // Un rayon × 1600 triangles × ~920 000 pixels × plusieurs rebonds :
+    // voilà pourquoi le BVH est le prochain chantier.
+    for (var i = 0u; i < u.triangle_count; i++) {
+        let tri = triangles[i];
+        let t = hit_triangle(ro, rd, tri);
+        if t > 1e-3 && t < best.t {
+            var n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+            // Triangles « double face » : la normale regarde toujours
+            // vers le rayon (sinon la face arrière serait noire).
+            if dot(n, rd) > 0.0 {
+                n = -n;
+            }
+            best.ok = true;
+            best.t = t;
+            best.normal = n;
+            best.albedo = tri.albedo;
+            best.reflectivity = tri.reflectivity;
         }
     }
 

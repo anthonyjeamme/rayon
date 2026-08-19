@@ -646,8 +646,10 @@ dependencies = [
  "ash",
  "bytemuck",
  "glam",
+ "image",
  "log",
  "ngx",
+ "pollster",
  "wgpu",
 ]
 

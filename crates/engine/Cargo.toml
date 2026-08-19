@@ -11,3 +11,8 @@ glam = { workspace = true }
 bytemuck = { workspace = true }
 ash = { workspace = true }
 ngx = { path = "../ngx" }
+
+[dev-dependencies]
+# Uniquement pour les tests de référence (golden tests).
+image = { workspace = true }
+pollster = { workspace = true }

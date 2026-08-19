@@ -11,6 +11,7 @@
 //! plein écran vers la cible ([`shaders/blit.wgsl`]).
 
 use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
 
 use crate::camera::Camera;
 
@@ -24,6 +25,82 @@ pub struct Sphere {
     pub albedo: [f32; 3],
     /// 0 = mat, 1 = miroir parfait.
     pub reflectivity: f32,
+}
+
+/// Un triangle de la scène, tel que le shader le lit.
+/// Miroir exact du `struct Triangle` de raytrace.wgsl (un vec3 occupe
+/// 16 octets : chaque sommet traîne un f32 de rembourrage).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Triangle {
+    pub v0: [f32; 3],
+    _pad0: f32,
+    pub v1: [f32; 3],
+    _pad1: f32,
+    pub v2: [f32; 3],
+    _pad2: f32,
+    pub albedo: [f32; 3],
+    pub reflectivity: f32,
+}
+
+impl Triangle {
+    pub fn new(v0: Vec3, v1: Vec3, v2: Vec3, albedo: [f32; 3], reflectivity: f32) -> Self {
+        Self {
+            v0: v0.to_array(),
+            _pad0: 0.0,
+            v1: v1.to_array(),
+            _pad1: 0.0,
+            v2: v2.to_array(),
+            _pad2: 0.0,
+            albedo,
+            reflectivity,
+        }
+    }
+}
+
+/// Les triangles de la démo : le cube de l'étape 2 (réutilisé tel quel)
+/// et un tore généré ici. ~1600 triangles, testés un par un par chaque
+/// rayon : c'est exprès, la douleur justifiera le BVH.
+pub fn demo_triangles() -> Vec<Triangle> {
+    let mut triangles = Vec::new();
+
+    // Le cube, posé sur le damier à gauche, pivoté pour le mettre en valeur.
+    let (vertices, indices) = crate::mesh::cube();
+    let rotation = glam::Mat3::from_rotation_y(0.55);
+    let scale = 0.62;
+    let position = Vec3::new(-3.3, -1.0 + scale, -0.9);
+    let place = |i: u16| position + rotation * (Vec3::from(vertices[i as usize].position) * scale);
+    for tri in indices.chunks(3) {
+        triangles.push(Triangle::new(
+            place(tri[0]),
+            place(tri[1]),
+            place(tri[2]),
+            vertices[tri[0] as usize].color,
+            0.06,
+        ));
+    }
+
+    // Un tore : deux angles, le tour du grand cercle (theta) et le tour
+    // du tube (phi) ; on maille en quads, chaque quad donne 2 triangles.
+    let center = Vec3::new(3.4, -0.76, -0.8);
+    let (big_r, small_r) = (0.62f32, 0.24f32);
+    let (rings, sides) = (40u32, 20u32);
+    let point = |i: u32, j: u32| {
+        let theta = i as f32 / rings as f32 * std::f32::consts::TAU;
+        let phi = j as f32 / sides as f32 * std::f32::consts::TAU;
+        let ring_dir = Vec3::new(theta.cos(), 0.0, theta.sin());
+        center + ring_dir * (big_r + small_r * phi.cos()) + Vec3::Y * (small_r * phi.sin())
+    };
+    let albedo = [0.20, 0.65, 0.60];
+    for i in 0..rings {
+        for j in 0..sides {
+            let (a, b, c, d) = (point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1));
+            triangles.push(Triangle::new(a, b, c, albedo, 0.15));
+            triangles.push(Triangle::new(a, c, d, albedo, 0.15));
+        }
+    }
+
+    triangles
 }
 
 /// La scène de démonstration : quelques sphères sur le damier.
@@ -78,7 +155,8 @@ struct RtUniforms {
     forward: [f32; 3],
     sphere_count: u32,
     size: [u32; 2],
-    _pad: [u32; 2],
+    triangle_count: u32,
+    _pad: u32,
 }
 
 pub struct RayTracer {
@@ -86,7 +164,9 @@ pub struct RayTracer {
     blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
+    triangle_buffer: wgpu::Buffer,
     sphere_count: u32,
+    triangle_count: u32,
     sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -120,6 +200,15 @@ impl RayTracer {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("sphères"),
                 contents: bytemuck::cast_slice(&spheres),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let triangles = demo_triangles();
+        let triangle_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("triangles"),
+                contents: bytemuck::cast_slice(&triangles),
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
@@ -161,6 +250,16 @@ impl RayTracer {
                         access: wgpu::StorageTextureAccess::WriteOnly,
                         format: wgpu::TextureFormat::Rgba8Unorm,
                         view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
                     },
                     count: None,
                 },
@@ -245,6 +344,7 @@ impl RayTracer {
             &blit_layout,
             &uniform_buffer,
             &sphere_buffer,
+            &triangle_buffer,
             &sampler,
             width,
             height,
@@ -255,7 +355,9 @@ impl RayTracer {
             blit_pipeline,
             uniform_buffer,
             sphere_buffer,
+            triangle_buffer,
             sphere_count: spheres.len() as u32,
+            triangle_count: triangles.len() as u32,
             sampler,
             compute_layout,
             blit_layout,
@@ -275,6 +377,7 @@ impl RayTracer {
         blit_layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
         sphere_buffer: &wgpu::Buffer,
+        triangle_buffer: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
@@ -314,6 +417,10 @@ impl RayTracer {
                     binding: 2,
                     resource: wgpu::BindingResource::TextureView(&view),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: triangle_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -342,6 +449,7 @@ impl RayTracer {
             &self.blit_layout,
             &self.uniform_buffer,
             &self.sphere_buffer,
+            &self.triangle_buffer,
             &self.sampler,
             width,
             height,
@@ -376,7 +484,8 @@ impl RayTracer {
             forward: forward.to_array(),
             sphere_count: self.sphere_count,
             size: [self.width, self.height],
-            _pad: [0; 2],
+            triangle_count: self.triangle_count,
+            _pad: 0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

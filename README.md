@@ -14,12 +14,17 @@ raytracing ensuite — sans boîte noire.
 ## Lancer
 
 ```sh
-# La fenêtre interactive — R : raster <-> raytracing, Échap : quitter
+# La fenêtre interactive (raytracing, ms/image dans le titre, Échap : quitter)
 cargo run -p viewer
 
 # Rendre une image hors écran et l'enregistrer (aucune fenêtre)
-# Sans chemin : captures/capture.png. `--rt` : version raytracée.
-cargo run -p viewer -- --screenshot [chemin.png] [--rt]
+# Sans chemin : captures/capture.png. `--raster` : l'ancien rendu rastérisé.
+cargo run -p viewer -- --screenshot [chemin.png] [--raster]
+
+# Les tests, dont les images de référence (voir crates/engine/tests/golden.rs)
+cargo test
+# Régénérer les références après un changement d'image VOULU :
+cargo test -p engine --test golden -- --ignored bless_references
 
 # Voir les logs (GPU choisi, backend…)
 $env:RUST_LOG="info"; cargo run -p viewer
@@ -36,9 +41,10 @@ d'intégration.
 1. ✅ Fenêtre + GPU + premier triangle (rastérisation, shader WGSL)
 2. ✅ La 3D : caméra, matrices, profondeur, un cube qui tourne
 3. ✅ Raytracer v0 en compute shader : sphères, ombres portées, reflets,
-   brute force — la référence que les optimisations devront battre
-4. ⬜ Des triangles dans le raytracer, puis une vraie scène (glTF)
-5. ⬜ BVH maison, puis comparaison avec les cœurs RT (ray queries wgpu)
+   brute force — l'oracle permanent contre lequel tout s'optimisera
+4. ✅ Triangles dans le raytracer (Möller–Trumbore) + tests de référence
+   (golden tests) + mesure ms/image dans le titre du viewer
+5. ⬜ Une vraie scène (glTF), puis BVH maison, puis cœurs RT (ray queries)
 6. ⬜ Path tracing (lumière globale), accumulation temporelle
 7. ⬜ Débruitage : DLSS Ray Reconstruction sur nos rayons
 
