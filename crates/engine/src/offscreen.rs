@@ -16,6 +16,9 @@ use crate::renderer::Renderer;
 pub enum OffscreenMode {
     Raster,
     RayTraced,
+    /// Le raytracer SANS le BVH : l'oracle. Même image attendue,
+    /// beaucoup plus lentement — sert aux tests et aux comparaisons.
+    RayTracedBruteForce,
 }
 
 /// Rend une image complète et rapatrie ses pixels vers le CPU.
@@ -61,6 +64,11 @@ pub fn render_to_rgba(
         OffscreenMode::RayTraced => {
             RayTracer::new(&gpu.device, format, width, height)
                 .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
+        }
+        OffscreenMode::RayTracedBruteForce => {
+            let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
+            raytracer.use_bvh = false;
+            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
     }
 

@@ -20,7 +20,9 @@ struct RtUniforms {
     up: vec3f,       half_h: f32,
     forward: vec3f,  sphere_count: u32,
     size: vec2u,     triangle_count: u32,
-    _pad: u32,
+    // 1 = parcours BVH, 0 = brute force (l'oracle, gardé pour toujours :
+    // les deux DOIVENT produire la même image).
+    use_bvh: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -43,6 +45,17 @@ struct Triangle {
     reflectivity: f32,
 };
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
+
+// L'arbre d'accélération, à plat (voir crates/engine/src/bvh.rs).
+// count == 0 : nœud interne — enfant gauche = index + 1, droit = left_or_first.
+// count > 0 : feuille — triangles [left_or_first, left_or_first + count).
+struct BvhNode {
+    aabb_min: vec3f,
+    left_or_first: u32,
+    aabb_max: vec3f,
+    count: u32,
+};
+@group(0) @binding(4) var<storage, read> bvh: array<BvhNode>;
 
 // ---------------------------------------------------------------- scène --
 
@@ -115,6 +128,24 @@ fn hit_triangle(ro: vec3f, rd: vec3f, tri: Triangle) -> f32 {
     return dot(e2, qvec) * inv_det;
 }
 
+// Rayon contre boîte (AABB) : la méthode des « slabs ». Pour chaque axe,
+// l'intervalle de t pendant lequel le rayon est entre les deux faces ;
+// si les trois intervalles se recouvrent, le rayon traverse la boîte.
+// Retourne -1.0 si raté ou plus loin que t_max (inutile de descendre :
+// on a déjà trouvé plus proche).
+fn hit_aabb(ro: vec3f, inv_rd: vec3f, aabb_min: vec3f, aabb_max: vec3f, t_max: f32) -> f32 {
+    let t0 = (aabb_min - ro) * inv_rd;
+    let t1 = (aabb_max - ro) * inv_rd;
+    let t_near = min(t0, t1);
+    let t_far = max(t0, t1);
+    let t_enter = max(max(t_near.x, t_near.y), max(t_near.z, 0.0));
+    let t_exit = min(min(t_far.x, t_far.y), t_far.z);
+    if t_exit < t_enter || t_enter > t_max {
+        return -1.0;
+    }
+    return t_enter;
+}
+
 // Rayon contre le sol (plan horizontal y = GROUND_Y).
 fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
     if abs(rd.y) < 1e-5 {
@@ -123,9 +154,29 @@ fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
     return (GROUND_Y - ro.y) / rd.y;
 }
 
-// Teste TOUT (chaque sphère + le sol) et garde le plus proche.
-// C'est la partie « lente » : aucun tri, aucune structure d'accélération —
-// exactement ce qu'un BVH accélérera plus tard.
+// Teste le triangle `index` et met à jour `best` s'il est plus proche.
+// Partagé par le parcours BVH et l'oracle brute force : le même code
+// exactement, seule la SÉLECTION des triangles à tester change.
+fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
+    let tri = triangles[index];
+    let t = hit_triangle(ro, rd, tri);
+    if t > 1e-3 && t < (*best).t {
+        var n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+        // Triangles « double face » : la normale regarde toujours
+        // vers le rayon (sinon la face arrière serait noire).
+        if dot(n, rd) > 0.0 {
+            n = -n;
+        }
+        (*best).ok = true;
+        (*best).t = t;
+        (*best).normal = n;
+        (*best).albedo = tri.albedo;
+        (*best).reflectivity = tri.reflectivity;
+    }
+}
+
+// Teste la scène entière (sphères + triangles + sol) et garde l'impact
+// le plus proche. Les triangles passent par le BVH — ou par l'oracle.
 fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     var best: Hit;
     best.ok = false;
@@ -144,24 +195,49 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
     }
 
-    // Les triangles, testés un par un — c'est ici que le temps part.
-    // Un rayon × 1600 triangles × ~920 000 pixels × plusieurs rebonds :
-    // voilà pourquoi le BVH est le prochain chantier.
-    for (var i = 0u; i < u.triangle_count; i++) {
-        let tri = triangles[i];
-        let t = hit_triangle(ro, rd, tri);
-        if t > 1e-3 && t < best.t {
-            var n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
-            // Triangles « double face » : la normale regarde toujours
-            // vers le rayon (sinon la face arrière serait noire).
-            if dot(n, rd) > 0.0 {
-                n = -n;
+    if u.use_bvh == 1u {
+        // Parcours du BVH, sans récursion (interdite sur GPU) : une pile
+        // d'indices de nœuds à visiter. On ne descend dans un nœud que si
+        // le rayon touche sa boîte PLUS PRÈS que le meilleur impact connu.
+        // Division sécurisée : un rayon pile parallèle à un axe donnerait 0.
+        let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
+        let inv_rd = 1.0 / safe_rd;
+
+        var stack: array<u32, 32>;
+        var sp = 0u;       // hauteur de pile
+        var node_idx = 0u; // on part de la racine
+
+        loop {
+            let node = bvh[node_idx];
+            var descend = false;
+            if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, best.t) >= 0.0 {
+                if node.count > 0u {
+                    // Feuille : les quelques triangles, testés pour de vrai.
+                    for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
+                        test_triangle(ro, rd, j, &best);
+                    }
+                } else {
+                    // Nœud interne : l'enfant droit attendra sur la pile,
+                    // on descend d'abord à gauche.
+                    stack[sp] = node.left_or_first;
+                    sp += 1u;
+                    node_idx += 1u;
+                    descend = true;
+                }
             }
-            best.ok = true;
-            best.t = t;
-            best.normal = n;
-            best.albedo = tri.albedo;
-            best.reflectivity = tri.reflectivity;
+            if !descend {
+                if sp == 0u {
+                    break; // plus rien à visiter
+                }
+                sp -= 1u;
+                node_idx = stack[sp];
+            }
+        }
+    } else {
+        // L'oracle : chaque triangle, un par un. Lent exprès — c'est la
+        // version dont la justesse est évidente, celle qui juge les autres.
+        for (var i = 0u; i < u.triangle_count; i++) {
+            test_triangle(ro, rd, i, &best);
         }
     }
 

@@ -12,6 +12,7 @@
 //! Cette séparation permet aussi de rendre « hors écran », par exemple pour
 //! les captures automatiques et les futurs tests de rendu.
 
+pub mod bvh;
 pub mod camera;
 pub mod gpu;
 pub mod mesh;

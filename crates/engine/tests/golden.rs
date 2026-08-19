@@ -37,6 +37,25 @@ fn raytraced_reference() {
     check_against_reference("raytrace", OffscreenMode::RayTraced);
 }
 
+/// Le test de non-régression du BVH : l'accélération ne doit RIEN changer
+/// au résultat. Même scène rendue avec et sans, comparaison stricte
+/// (zéro tolérance : les maths d'intersection sont identiques, seul
+/// l'ordre des tests diffère).
+#[test]
+fn bvh_matches_brute_force() {
+    let with_bvh = render(OffscreenMode::RayTraced);
+    let oracle = render(OffscreenMode::RayTracedBruteForce);
+    let differing = with_bvh
+        .pixels()
+        .zip(oracle.pixels())
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        differing, 0,
+        "le BVH change l'image : {differing} pixels diffèrent de l'oracle brute force"
+    );
+}
+
 /// Régénère les images de référence. Ignoré par défaut : à lancer
 /// explicitement quand un changement d'image est voulu.
 #[test]

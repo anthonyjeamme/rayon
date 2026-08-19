@@ -50,6 +50,8 @@ fn main() -> Result<()> {
             .unwrap_or_else(|| "captures/capture.png".to_string());
         let mode = if args.iter().any(|a| a == "--raster") {
             OffscreenMode::Raster
+        } else if args.iter().any(|a| a == "--brute") {
+            OffscreenMode::RayTracedBruteForce
         } else {
             OffscreenMode::RayTraced
         };

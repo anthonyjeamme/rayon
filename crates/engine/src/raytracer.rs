@@ -156,7 +156,7 @@ struct RtUniforms {
     sphere_count: u32,
     size: [u32; 2],
     triangle_count: u32,
-    _pad: u32,
+    use_bvh: u32,
 }
 
 pub struct RayTracer {
@@ -165,8 +165,12 @@ pub struct RayTracer {
     uniform_buffer: wgpu::Buffer,
     sphere_buffer: wgpu::Buffer,
     triangle_buffer: wgpu::Buffer,
+    bvh_buffer: wgpu::Buffer,
     sphere_count: u32,
     triangle_count: u32,
+    /// Le BVH est la voie normale ; `false` = brute force, l'oracle.
+    /// Les deux doivent produire la même image — c'est testé.
+    pub use_bvh: bool,
     sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -203,12 +207,31 @@ impl RayTracer {
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
-        let triangles = demo_triangles();
+        // La construction du BVH réordonne les triangles (chaque feuille
+        // pointe vers une plage contiguë) : elle doit précéder l'envoi.
+        let mut triangles = demo_triangles();
+        let build_start = std::time::Instant::now();
+        let bvh_nodes = crate::bvh::build(&mut triangles);
+        log::info!(
+            "BVH : {} triangles → {} nœuds, {:.1} Ko, construit en {:.1} ms",
+            triangles.len(),
+            bvh_nodes.len(),
+            (bvh_nodes.len() * std::mem::size_of::<crate::bvh::BvhNode>()) as f32 / 1024.0,
+            build_start.elapsed().as_secs_f32() * 1000.0,
+        );
         let triangle_buffer = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("triangles"),
                 contents: bytemuck::cast_slice(&triangles),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let bvh_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("nœuds BVH"),
+                contents: bytemuck::cast_slice(&bvh_nodes),
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
@@ -255,6 +278,16 @@ impl RayTracer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -345,6 +378,7 @@ impl RayTracer {
             &uniform_buffer,
             &sphere_buffer,
             &triangle_buffer,
+            &bvh_buffer,
             &sampler,
             width,
             height,
@@ -356,8 +390,10 @@ impl RayTracer {
             uniform_buffer,
             sphere_buffer,
             triangle_buffer,
+            bvh_buffer,
             sphere_count: spheres.len() as u32,
             triangle_count: triangles.len() as u32,
+            use_bvh: true,
             sampler,
             compute_layout,
             blit_layout,
@@ -378,6 +414,7 @@ impl RayTracer {
         uniform_buffer: &wgpu::Buffer,
         sphere_buffer: &wgpu::Buffer,
         triangle_buffer: &wgpu::Buffer,
+        bvh_buffer: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
@@ -421,6 +458,10 @@ impl RayTracer {
                     binding: 3,
                     resource: triangle_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: bvh_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -450,6 +491,7 @@ impl RayTracer {
             &self.uniform_buffer,
             &self.sphere_buffer,
             &self.triangle_buffer,
+            &self.bvh_buffer,
             &self.sampler,
             width,
             height,
@@ -485,7 +527,7 @@ impl RayTracer {
             sphere_count: self.sphere_count,
             size: [self.width, self.height],
             triangle_count: self.triangle_count,
-            _pad: 0,
+            use_bvh: self.use_bvh as u32,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

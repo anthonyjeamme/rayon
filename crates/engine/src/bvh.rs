@@ -1,0 +1,113 @@
+//! Le BVH (Bounding Volume Hierarchy) — l'accélérateur du raytracer.
+//!
+//! L'idée : ranger les triangles dans un arbre de boîtes emboîtées
+//! (des AABB : boîtes alignées sur les axes, donc très rapides à tester).
+//! Un rayon teste la boîte racine ; s'il la rate, TOUT son contenu est
+//! éliminé d'un coup. S'il la touche, il descend dans les deux boîtes
+//! filles, et ainsi de suite jusqu'aux feuilles, qui contiennent une
+//! poignée de triangles chacune. Coût par rayon : O(log n) au lieu de O(n).
+//!
+//! Construction (ici, la version simple et robuste) :
+//! - boîte du nœud = union des triangles qu'il couvre ;
+//! - découpe : on trie les triangles selon l'axe le plus étalé et on
+//!   coupe à la médiane — moitié à gauche, moitié à droite ;
+//! - ≤ 4 triangles → feuille.
+//! (La découpe « SAH », plus maligne, viendra si les mesures le réclament.)
+//!
+//! L'arbre est stocké À PLAT dans un tableau, prêt pour le GPU :
+//! l'enfant gauche d'un nœud est TOUJOURS le nœud suivant (ordre de
+//! parcours en profondeur), seul l'enfant droit a besoin d'un index.
+//! Les triangles sont réordonnés pendant la construction pour que chaque
+//! feuille pointe vers une plage contiguë.
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+
+use crate::raytracer::Triangle;
+
+/// Au-delà, on découpe ; en dessous, on fait une feuille.
+const LEAF_MAX_TRIANGLES: usize = 4;
+
+/// Un nœud, tel que le shader le lit (32 octets).
+/// Miroir exact du `struct BvhNode` de raytrace.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct BvhNode {
+    pub aabb_min: [f32; 3],
+    /// Feuille : index du premier triangle de sa plage.
+    /// Nœud interne : index de l'enfant DROIT (le gauche est ce nœud + 1).
+    pub left_or_first: u32,
+    pub aabb_max: [f32; 3],
+    /// 0 = nœud interne ; sinon, nombre de triangles de la feuille.
+    pub count: u32,
+}
+
+/// Construit l'arbre. Réordonne `triangles` (les feuilles pointent vers
+/// des plages contiguës du tableau final).
+pub fn build(triangles: &mut [Triangle]) -> Vec<BvhNode> {
+    assert!(!triangles.is_empty(), "BVH d'une scène vide");
+    let mut nodes = Vec::with_capacity(triangles.len() * 2);
+    build_recursive(triangles, 0, &mut nodes);
+    nodes
+}
+
+fn centroid(t: &Triangle) -> Vec3 {
+    (Vec3::from(t.v0) + Vec3::from(t.v1) + Vec3::from(t.v2)) / 3.0
+}
+
+fn build_recursive(tris: &mut [Triangle], first: u32, nodes: &mut Vec<BvhNode>) {
+    // La boîte du nœud : l'union de tous ses triangles.
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for t in tris.iter() {
+        for v in [t.v0, t.v1, t.v2] {
+            bmin = bmin.min(Vec3::from(v));
+            bmax = bmax.max(Vec3::from(v));
+        }
+    }
+
+    let index = nodes.len();
+    nodes.push(BvhNode {
+        aabb_min: bmin.to_array(),
+        left_or_first: 0, // rempli plus bas
+        aabb_max: bmax.to_array(),
+        count: 0,
+    });
+
+    if tris.len() <= LEAF_MAX_TRIANGLES {
+        nodes[index].left_or_first = first;
+        nodes[index].count = tris.len() as u32;
+        return;
+    }
+
+    // L'axe le plus étalé (mesuré sur les centres des triangles) : couper
+    // là où la scène s'étend le plus sépare le mieux.
+    let mut cmin = Vec3::splat(f32::INFINITY);
+    let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+    for t in tris.iter() {
+        let c = centroid(t);
+        cmin = cmin.min(c);
+        cmax = cmax.max(c);
+    }
+    let extent = cmax - cmin;
+    let axis = if extent.x >= extent.y && extent.x >= extent.z {
+        0
+    } else if extent.y >= extent.z {
+        1
+    } else {
+        2
+    };
+
+    // Coupe à la médiane : `select_nth_unstable` partitionne sans trier
+    // entièrement (O(n) au lieu de O(n log n)).
+    let mid = tris.len() / 2;
+    tris.select_nth_unstable_by(mid, |a, b| centroid(a)[axis].total_cmp(&centroid(b)[axis]));
+    let (left, right) = tris.split_at_mut(mid);
+
+    // Enfant gauche : émis juste après ce nœud (index + 1, implicite).
+    build_recursive(left, first, nodes);
+    // Enfant droit : son index n'est connu qu'après tout le sous-arbre gauche.
+    let right_index = nodes.len() as u32;
+    build_recursive(right, first + mid as u32, nodes);
+    nodes[index].left_or_first = right_index;
+}
