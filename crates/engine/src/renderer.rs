@@ -47,7 +47,6 @@ pub struct Renderer {
     depth_view: wgpu::TextureView,
     width: u32,
     height: u32,
-    pub camera: Camera,
 }
 
 impl Renderer {
@@ -162,7 +161,6 @@ impl Renderer {
             depth_view: Self::create_depth(device, width, height),
             width,
             height,
-            camera: Camera::default_orbit(),
         }
     }
 
@@ -198,6 +196,7 @@ impl Renderer {
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
+        camera: &Camera,
         time_secs: f32,
     ) {
         // La matrice « modèle » : la transformation propre à l'objet.
@@ -205,7 +204,7 @@ impl Renderer {
         let model = Mat4::from_rotation_y(time_secs * 0.8);
         let aspect = self.width as f32 / self.height.max(1) as f32;
         let uniforms = Uniforms {
-            mvp: self.camera.view_projection(aspect) * model,
+            mvp: camera.view_projection(aspect) * model,
         };
         // Envoi CPU → GPU des uniforms de cette image.
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));

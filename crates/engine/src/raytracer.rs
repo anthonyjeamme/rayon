@@ -1,0 +1,416 @@
+//! Le raytracer v0 — brute force, en compute shader.
+//!
+//! Là où le [`Renderer`](crate::renderer::Renderer) donne des triangles au
+//! GPU et le laisse les projeter, le raytracer fait l'inverse : pour chaque
+//! pixel, un programme ([`shaders/raytrace.wgsl`]) lance un rayon dans la
+//! scène et calcule ce qu'il voit. Aucune structure d'accélération encore :
+//! chaque rayon teste TOUS les objets. Lent, mais correct — c'est notre
+//! référence, celle que le BVH puis les cœurs RT devront battre.
+//!
+//! Le trajet d'une image : compute shader → texture de travail → recopie
+//! plein écran vers la cible ([`shaders/blit.wgsl`]).
+
+use bytemuck::{Pod, Zeroable};
+
+use crate::camera::Camera;
+
+/// Une sphère de la scène, telle que le shader la lit.
+/// Miroir exact du `struct Sphere` de raytrace.wgsl.
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+pub struct Sphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub albedo: [f32; 3],
+    /// 0 = mat, 1 = miroir parfait.
+    pub reflectivity: f32,
+}
+
+/// La scène de démonstration : quelques sphères sur le damier.
+pub fn demo_scene() -> Vec<Sphere> {
+    vec![
+        // La grosse boule miroir au centre.
+        Sphere {
+            center: [0.0, 0.1, 0.0],
+            radius: 1.1,
+            albedo: [0.95, 0.95, 0.95],
+            reflectivity: 0.85,
+        },
+        Sphere {
+            center: [-2.1, -0.35, 0.9],
+            radius: 0.65,
+            albedo: [0.85, 0.25, 0.20],
+            reflectivity: 0.05,
+        },
+        Sphere {
+            center: [1.9, -0.4, 1.2],
+            radius: 0.6,
+            albedo: [0.20, 0.45, 0.85],
+            reflectivity: 0.25,
+        },
+        Sphere {
+            center: [0.9, -0.6, -1.8],
+            radius: 0.4,
+            albedo: [0.95, 0.75, 0.20],
+            reflectivity: 0.05,
+        },
+        Sphere {
+            center: [-1.2, -0.55, -1.1],
+            radius: 0.45,
+            albedo: [0.30, 0.80, 0.40],
+            reflectivity: 0.5,
+        },
+    ]
+}
+
+/// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
+/// alignements : un vec3 occupe 16 octets, le champ f32 suivant se loge
+/// dans le trou).
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct RtUniforms {
+    eye: [f32; 3],
+    time: f32,
+    right: [f32; 3],
+    half_w: f32,
+    up: [f32; 3],
+    half_h: f32,
+    forward: [f32; 3],
+    sphere_count: u32,
+    size: [u32; 2],
+    _pad: [u32; 2],
+}
+
+pub struct RayTracer {
+    compute_pipeline: wgpu::ComputePipeline,
+    blit_pipeline: wgpu::RenderPipeline,
+    uniform_buffer: wgpu::Buffer,
+    sphere_buffer: wgpu::Buffer,
+    sphere_count: u32,
+    sampler: wgpu::Sampler,
+    compute_layout: wgpu::BindGroupLayout,
+    blit_layout: wgpu::BindGroupLayout,
+    // Dépendent de la taille de l'image : recréés au resize.
+    compute_bind_group: wgpu::BindGroup,
+    blit_bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+}
+
+impl RayTracer {
+    pub fn new(
+        device: &wgpu::Device,
+        target_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+    ) -> Self {
+        let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("raytrace.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/raytrace.wgsl").into()),
+        });
+        let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("blit.wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/blit.wgsl").into()),
+        });
+
+        // --- Les données de la scène ------------------------------------
+        let spheres = demo_scene();
+        let sphere_buffer = wgpu::util::DeviceExt::create_buffer_init(
+            device,
+            &wgpu::util::BufferInitDescriptor {
+                label: Some("sphères"),
+                contents: bytemuck::cast_slice(&spheres),
+                usage: wgpu::BufferUsages::STORAGE,
+            },
+        );
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("uniforms raytracer"),
+            size: std::mem::size_of::<RtUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        // --- Le pipeline de calcul --------------------------------------
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("layout raytracer"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("layout pipeline raytracer"),
+                bind_group_layouts: &[&compute_layout],
+                push_constant_ranges: &[],
+            });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pipeline raytracer"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        // --- Le pipeline de recopie plein écran -------------------------
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sampler blit"),
+            ..Default::default()
+        });
+        let blit_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("layout blit"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let blit_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("layout pipeline blit"),
+                bind_group_layouts: &[&blit_layout],
+                push_constant_ranges: &[],
+            });
+        let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("pipeline blit"),
+            layout: Some(&blit_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &blit_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &blit_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let (compute_bind_group, blit_bind_group) = Self::create_size_dependent(
+            device,
+            &compute_layout,
+            &blit_layout,
+            &uniform_buffer,
+            &sphere_buffer,
+            &sampler,
+            width,
+            height,
+        );
+
+        Self {
+            compute_pipeline,
+            blit_pipeline,
+            uniform_buffer,
+            sphere_buffer,
+            sphere_count: spheres.len() as u32,
+            sampler,
+            compute_layout,
+            blit_layout,
+            compute_bind_group,
+            blit_bind_group,
+            width,
+            height,
+        }
+    }
+
+    /// La texture de travail a la taille de l'image : (re)créée ici, avec
+    /// les bind groups qui la référencent.
+    #[allow(clippy::too_many_arguments)]
+    fn create_size_dependent(
+        device: &wgpu::Device,
+        compute_layout: &wgpu::BindGroupLayout,
+        blit_layout: &wgpu::BindGroupLayout,
+        uniform_buffer: &wgpu::Buffer,
+        sphere_buffer: &wgpu::Buffer,
+        sampler: &wgpu::Sampler,
+        width: u32,
+        height: u32,
+    ) -> (wgpu::BindGroup, wgpu::BindGroup) {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image raytracée"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            // Pas de sRGB ici : les formats sRGB n'acceptent pas l'écriture
+            // directe par compute. On stocke du linéaire, la recopie vers la
+            // cible sRGB fera la conversion.
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&Default::default());
+
+        let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bind group raytracer"),
+            layout: compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: sphere_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+            ],
+        });
+        let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bind group blit"),
+            layout: blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        (compute_bind_group, blit_bind_group)
+    }
+
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        self.width = width;
+        self.height = height;
+        let (compute_bg, blit_bg) = Self::create_size_dependent(
+            device,
+            &self.compute_layout,
+            &self.blit_layout,
+            &self.uniform_buffer,
+            &self.sphere_buffer,
+            &self.sampler,
+            width,
+            height,
+        );
+        self.compute_bind_group = compute_bg;
+        self.blit_bind_group = blit_bg;
+    }
+
+    pub fn render(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        camera: &Camera,
+        time_secs: f32,
+    ) {
+        // La caméra décomposée en repère orthonormé pour fabriquer les
+        // rayons : avant, droite, haut, et l'ouverture (tan du fov).
+        let forward = (camera.target - camera.eye).normalize();
+        let right = forward.cross(camera.up).normalize();
+        let up = right.cross(forward);
+        let half_h = (camera.fov_y_deg.to_radians() * 0.5).tan();
+        let half_w = half_h * self.width as f32 / self.height.max(1) as f32;
+
+        let uniforms = RtUniforms {
+            eye: camera.eye.to_array(),
+            time: time_secs,
+            right: right.to_array(),
+            half_w,
+            up: up.to_array(),
+            half_h,
+            forward: forward.to_array(),
+            sphere_count: self.sphere_count,
+            size: [self.width, self.height],
+            _pad: [0; 2],
+        };
+        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        // Passe 1 : le calcul. Un groupe de 8×8 pixels par workgroup.
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("passe raytracing"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.compute_pipeline);
+            pass.set_bind_group(0, &self.compute_bind_group, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
+
+        // Passe 2 : la recopie plein écran vers la cible.
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("passe blit"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.blit_pipeline);
+            pass.set_bind_group(0, &self.blit_bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}

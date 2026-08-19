@@ -14,12 +14,12 @@ raytracing ensuite — sans boîte noire.
 ## Lancer
 
 ```sh
-# La fenêtre interactive (Échap pour quitter)
+# La fenêtre interactive — R : raster <-> raytracing, Échap : quitter
 cargo run -p viewer
 
 # Rendre une image hors écran et l'enregistrer (aucune fenêtre)
-# Sans chemin : captures/capture.png. Le dossier captures/ n'est pas versionné.
-cargo run -p viewer -- --screenshot
+# Sans chemin : captures/capture.png. `--rt` : version raytracée.
+cargo run -p viewer -- --screenshot [chemin.png] [--rt]
 
 # Voir les logs (GPU choisi, backend…)
 $env:RUST_LOG="info"; cargo run -p viewer
@@ -35,9 +35,12 @@ d'intégration.
 
 1. ✅ Fenêtre + GPU + premier triangle (rastérisation, shader WGSL)
 2. ✅ La 3D : caméra, matrices, profondeur, un cube qui tourne
-3. ⬜ Vrais objets : chargement glTF, plusieurs instances
-4. ⬜ Première lumière (Blinn-Phong)
-5. ⬜ Raytracing en compute shader, puis accélération matérielle (RTX)
+3. ✅ Raytracer v0 en compute shader : sphères, ombres portées, reflets,
+   brute force — la référence que les optimisations devront battre
+4. ⬜ Des triangles dans le raytracer, puis une vraie scène (glTF)
+5. ⬜ BVH maison, puis comparaison avec les cœurs RT (ray queries wgpu)
+6. ⬜ Path tracing (lumière globale), accumulation temporelle
+7. ⬜ Débruitage : DLSS Ray Reconstruction sur nos rayons
 
 Côté DLSS : le SDK est vendorisé et `cargo run -p ngx --bin ngx-check`
 vérifie que la machine répond (voir `docs/dlss.md`).

@@ -1,10 +1,10 @@
 //! Le viewer : ouvre une fenêtre et y affiche le rendu du moteur.
 //!
-//! Deux modes :
-//! - `cargo run -p viewer` : la fenêtre interactive (Échap pour quitter) ;
-//! - `cargo run -p viewer -- --screenshot capture.png` : rend une image
-//!   hors écran, l'enregistre en PNG et s'arrête. Aucune fenêtre — pratique
-//!   pour vérifier le rendu automatiquement.
+//! - `cargo run -p viewer` : la fenêtre interactive. Touche R pour basculer
+//!   rastérisation ↔ raytracing, Échap pour quitter.
+//! - `cargo run -p viewer -- --screenshot capture.png [--rt]` : rend une
+//!   image hors écran (raytracée avec `--rt`), l'enregistre en PNG et
+//!   s'arrête. Aucune fenêtre — pratique pour vérifier automatiquement.
 
 mod screenshot;
 
@@ -17,8 +17,26 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
+use engine::camera::Camera;
 use engine::gpu::{DlssConfig, GpuContext};
+use engine::raytracer::RayTracer;
 use engine::renderer::Renderer;
+
+/// Les deux façons de fabriquer une image, au choix (touche R).
+#[derive(Clone, Copy, PartialEq)]
+pub enum RenderMode {
+    Raster,
+    RayTraced,
+}
+
+impl RenderMode {
+    fn title(self) -> &'static str {
+        match self {
+            RenderMode::Raster => "rayon — rastérisation (R pour basculer)",
+            RenderMode::RayTraced => "rayon — raytracing v0, brute force (R pour basculer)",
+        }
+    }
+}
 
 /// Chemins DLSS de ce poste de travail (SDK vendorisé dans le dépôt).
 fn dlss_config() -> DlssConfig {
@@ -42,9 +60,15 @@ fn main() -> Result<()> {
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let path = args
             .get(pos + 1)
+            .filter(|a| !a.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "captures/capture.png".to_string());
-        return screenshot::capture(&path, 1280, 720);
+        let mode = if args.iter().any(|a| a == "--rt") {
+            RenderMode::RayTraced
+        } else {
+            RenderMode::Raster
+        };
+        return screenshot::capture(&path, 1280, 720, mode);
     }
 
     let event_loop = EventLoop::new()?;
@@ -66,6 +90,9 @@ struct State {
     config: wgpu::SurfaceConfiguration,
     gpu: GpuContext,
     renderer: Renderer,
+    raytracer: RayTracer,
+    camera: Camera,
+    mode: RenderMode,
     /// Point de départ du chronomètre : pilote l'animation.
     start: std::time::Instant,
 }
@@ -95,10 +122,18 @@ impl ApplicationHandler for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
-            WindowEvent::KeyboardInput { event, .. }
-                if event.logical_key == Key::Named(NamedKey::Escape) =>
-            {
-                event_loop.exit();
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => event_loop.exit(),
+                    Key::Character(c) if c.eq_ignore_ascii_case("r") => {
+                        state.mode = match state.mode {
+                            RenderMode::Raster => RenderMode::RayTraced,
+                            RenderMode::RayTraced => RenderMode::Raster,
+                        };
+                        state.window.set_title(state.mode.title());
+                    }
+                    _ => {}
+                }
             }
             WindowEvent::Resized(size) => state.resize(size.width, size.height),
             WindowEvent::RedrawRequested => {
@@ -114,9 +149,10 @@ impl ApplicationHandler for App {
 
 impl State {
     fn new(event_loop: &ActiveEventLoop) -> Result<Self> {
+        let mode = RenderMode::Raster;
         let window = Arc::new(event_loop.create_window(
             Window::default_attributes()
-                .with_title("rayon — étape 2 : la 3D")
+                .with_title(mode.title())
                 .with_inner_size(winit::dpi::PhysicalSize::new(1280, 720)),
         )?);
 
@@ -152,6 +188,7 @@ impl State {
         surface.configure(&gpu.device, &config);
 
         let renderer = Renderer::new(&gpu.device, format, config.width, config.height);
+        let raytracer = RayTracer::new(&gpu.device, format, config.width, config.height);
 
         window.request_redraw();
         Ok(Self {
@@ -160,6 +197,9 @@ impl State {
             config,
             gpu,
             renderer,
+            raytracer,
+            camera: Camera::default_orbit(),
+            mode,
             start: std::time::Instant::now(),
         })
     }
@@ -174,6 +214,7 @@ impl State {
         self.config.height = height;
         self.surface.configure(&self.gpu.device, &self.config);
         self.renderer.resize(&self.gpu.device, width, height);
+        self.raytracer.resize(&self.gpu.device, width, height);
     }
 
     fn render(&mut self) {
@@ -203,7 +244,16 @@ impl State {
                 label: Some("encodeur de frame"),
             });
         let time = self.start.elapsed().as_secs_f32();
-        self.renderer.render(&self.gpu.queue, &mut encoder, &view, time);
+        match self.mode {
+            RenderMode::Raster => {
+                self.renderer
+                    .render(&self.gpu.queue, &mut encoder, &view, &self.camera, time);
+            }
+            RenderMode::RayTraced => {
+                self.raytracer
+                    .render(&self.gpu.queue, &mut encoder, &view, &self.camera, time);
+            }
+        }
         self.gpu.queue.submit([encoder.finish()]);
 
         self.window.pre_present_notify();

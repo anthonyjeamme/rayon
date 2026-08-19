@@ -7,10 +7,14 @@
 
 use anyhow::{Context, Result};
 
+use engine::camera::Camera;
 use engine::gpu::GpuContext;
+use engine::raytracer::RayTracer;
 use engine::renderer::Renderer;
 
-pub fn capture(path: &str, width: u32, height: u32) -> Result<()> {
+use crate::RenderMode;
+
+pub fn capture(path: &str, width: u32, height: u32, mode: RenderMode) -> Result<()> {
     let gpu = pollster::block_on(GpuContext::new(Some(&crate::dlss_config())))?;
 
     // Rgba8UnormSrgb : 8 bits par canal, encodage sRGB — exactement ce
@@ -32,16 +36,25 @@ pub fn capture(path: &str, width: u32, height: u32) -> Result<()> {
         view_formats: &[],
     });
 
-    let renderer = Renderer::new(&gpu.device, format, width, height);
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    let camera = Camera::default_orbit();
 
     let mut encoder = gpu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("encodeur capture"),
         });
-    // Temps figé, choisi pour montrer le cube de trois quarts.
-    renderer.render(&gpu.queue, &mut encoder, &view, 0.8);
+    // Temps figé, choisi pour donner un bel angle aux deux modes.
+    match mode {
+        RenderMode::Raster => {
+            let renderer = Renderer::new(&gpu.device, format, width, height);
+            renderer.render(&gpu.queue, &mut encoder, &view, &camera, 0.8);
+        }
+        RenderMode::RayTraced => {
+            let raytracer = RayTracer::new(&gpu.device, format, width, height);
+            raytracer.render(&gpu.queue, &mut encoder, &view, &camera, 0.8);
+        }
+    }
 
     // Le GPU impose que chaque ligne copiée soit alignée sur 256 octets ;
     // on copie donc avec des lignes éventuellement rembourrées, qu'on
