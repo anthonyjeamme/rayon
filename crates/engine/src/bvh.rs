@@ -51,6 +51,45 @@ pub fn build(triangles: &mut [Triangle]) -> Vec<BvhNode> {
     nodes
 }
 
+/// Le « refit » : la géométrie a bougé, mais l'arbre garde sa STRUCTURE —
+/// on regonfle seulement les boîtes autour des nouvelles positions.
+/// O(n), très rapide : c'est ce qui rend les maillages animés possibles.
+/// (Si la déformation devient trop forte, les boîtes se recouvrent de plus
+/// en plus et la traversée se dégrade — le remède est un rebuild complet,
+/// périodique. Pas nécessaire pour une ondulation bornée.)
+///
+/// L'astuce de l'ordre : l'arbre est stocké en profondeur d'abord, donc
+/// les enfants ont TOUJOURS un index plus grand que leur parent. Parcourir
+/// le tableau À L'ENVERS garantit que les boîtes des enfants sont à jour
+/// quand on traite le parent.
+pub fn refit(nodes: &mut [BvhNode], triangles: &[Triangle]) {
+    for i in (0..nodes.len()).rev() {
+        if nodes[i].count > 0 {
+            // Feuille : l'union de ses triangles.
+            let first = nodes[i].left_or_first as usize;
+            let count = nodes[i].count as usize;
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for t in &triangles[first..first + count] {
+                for v in [t.v0, t.v1, t.v2] {
+                    bmin = bmin.min(Vec3::from(v));
+                    bmax = bmax.max(Vec3::from(v));
+                }
+            }
+            nodes[i].aabb_min = bmin.to_array();
+            nodes[i].aabb_max = bmax.to_array();
+        } else {
+            // Nœud interne : l'union de ses deux enfants (déjà à jour).
+            let left = &nodes[i + 1];
+            let right = &nodes[nodes[i].left_or_first as usize];
+            let bmin = Vec3::from(left.aabb_min).min(Vec3::from(right.aabb_min));
+            let bmax = Vec3::from(left.aabb_max).max(Vec3::from(right.aabb_max));
+            nodes[i].aabb_min = bmin.to_array();
+            nodes[i].aabb_max = bmax.to_array();
+        }
+    }
+}
+
 fn centroid(t: &Triangle) -> Vec3 {
     (Vec3::from(t.v0) + Vec3::from(t.v1) + Vec3::from(t.v2)) / 3.0
 }

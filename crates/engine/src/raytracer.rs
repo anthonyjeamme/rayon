@@ -34,7 +34,9 @@ pub struct Sphere {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Triangle {
     pub v0: [f32; 3],
-    _pad0: f32,
+    /// Rembourrage GPU recyclé en méta-donnée CPU : 1.0 = ce triangle
+    /// se déforme (l'ondulation du tore). Le shader ne le lit jamais.
+    pub deformable: f32,
     pub v1: [f32; 3],
     _pad1: f32,
     pub v2: [f32; 3],
@@ -44,10 +46,17 @@ pub struct Triangle {
 }
 
 impl Triangle {
-    pub fn new(v0: Vec3, v1: Vec3, v2: Vec3, albedo: [f32; 3], reflectivity: f32) -> Self {
+    pub fn new(
+        v0: Vec3,
+        v1: Vec3,
+        v2: Vec3,
+        albedo: [f32; 3],
+        reflectivity: f32,
+        deformable: bool,
+    ) -> Self {
         Self {
             v0: v0.to_array(),
-            _pad0: 0.0,
+            deformable: deformable as u32 as f32,
             v1: v1.to_array(),
             _pad1: 0.0,
             v2: v2.to_array(),
@@ -56,6 +65,22 @@ impl Triangle {
             reflectivity,
         }
     }
+}
+
+/// La déformation : une vague qui court sur les triangles marqués
+/// `deformable`. Fonction PURE de la position au repos et du temps —
+/// l'ordre des triangles n'a aucune importance, et le rendu reste
+/// parfaitement déterministe (même temps → même image, testable).
+fn deform(rest: &Triangle, time: f32) -> Triangle {
+    if rest.deformable == 0.0 {
+        return *rest;
+    }
+    let mut t = *rest;
+    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+        let phase = 3.0 * (v[0] + v[2]) + 4.0 * time;
+        v[1] += 0.10 * phase.sin();
+    }
+    t
 }
 
 /// Les triangles de la démo : le cube de l'étape 2 (réutilisé tel quel)
@@ -77,12 +102,14 @@ pub fn demo_triangles() -> Vec<Triangle> {
             place(tri[2]),
             vertices[tri[0] as usize].color,
             0.06,
+            false, // le cube reste rigide
         ));
     }
 
     // Un tore : deux angles, le tour du grand cercle (theta) et le tour
     // du tube (phi) ; on maille en quads, chaque quad donne 2 triangles.
-    let center = Vec3::new(3.4, -0.76, -0.8);
+    // Surélevé pour que l'ondulation (±0.10) ne passe pas sous le sol.
+    let center = Vec3::new(3.4, -0.65, -0.8);
     let (big_r, small_r) = (0.62f32, 0.24f32);
     let (rings, sides) = (40u32, 20u32);
     let point = |i: u32, j: u32| {
@@ -95,8 +122,8 @@ pub fn demo_triangles() -> Vec<Triangle> {
     for i in 0..rings {
         for j in 0..sides {
             let (a, b, c, d) = (point(i, j), point(i + 1, j), point(i + 1, j + 1), point(i, j + 1));
-            triangles.push(Triangle::new(a, b, c, albedo, 0.15));
-            triangles.push(Triangle::new(a, c, d, albedo, 0.15));
+            triangles.push(Triangle::new(a, b, c, albedo, 0.15, true));
+            triangles.push(Triangle::new(a, c, d, albedo, 0.15, true));
         }
     }
 
@@ -166,6 +193,12 @@ pub struct RayTracer {
     sphere_buffer: wgpu::Buffer,
     triangle_buffer: wgpu::Buffer,
     bvh_buffer: wgpu::Buffer,
+    /// La géométrie au repos (ordre du BVH), source de la déformation.
+    rest_triangles: Vec<Triangle>,
+    /// La géométrie de la frame courante, renvoyée au GPU à chaque image.
+    current_triangles: Vec<Triangle>,
+    /// L'arbre, refit à chaque image sur la géométrie courante.
+    nodes: Vec<crate::bvh::BvhNode>,
     sphere_count: u32,
     triangle_count: u32,
     /// Le BVH est la voie normale ; `false` = brute force, l'oracle.
@@ -219,12 +252,14 @@ impl RayTracer {
             (bvh_nodes.len() * std::mem::size_of::<crate::bvh::BvhNode>()) as f32 / 1024.0,
             build_start.elapsed().as_secs_f32() * 1000.0,
         );
+        // COPY_DST : la géométrie et l'arbre sont réécrits à chaque image
+        // (déformation + refit).
         let triangle_buffer = wgpu::util::DeviceExt::create_buffer_init(
             device,
             &wgpu::util::BufferInitDescriptor {
                 label: Some("triangles"),
                 contents: bytemuck::cast_slice(&triangles),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             },
         );
         let bvh_buffer = wgpu::util::DeviceExt::create_buffer_init(
@@ -232,7 +267,7 @@ impl RayTracer {
             &wgpu::util::BufferInitDescriptor {
                 label: Some("nœuds BVH"),
                 contents: bytemuck::cast_slice(&bvh_nodes),
-                usage: wgpu::BufferUsages::STORAGE,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             },
         );
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -393,6 +428,9 @@ impl RayTracer {
             bvh_buffer,
             sphere_count: spheres.len() as u32,
             triangle_count: triangles.len() as u32,
+            current_triangles: triangles.clone(),
+            rest_triangles: triangles,
+            nodes: bvh_nodes,
             use_bvh: true,
             sampler,
             compute_layout,
@@ -501,13 +539,29 @@ impl RayTracer {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         camera: &Camera,
         time_secs: f32,
     ) {
+        // --- L'animation du maillage, chaque image ----------------------
+        // 1. Déformer (fonction pure du repos et du temps) ;
+        // 2. Refit du BVH sur la géométrie déformée ;
+        // 3. Renvoyer les deux au GPU. Pour ~1600 triangles, tout ça se
+        //    mesure en microsecondes — un rebuild complet serait déjà 5 ms.
+        for (current, rest) in self.current_triangles.iter_mut().zip(&self.rest_triangles) {
+            *current = deform(rest, time_secs);
+        }
+        crate::bvh::refit(&mut self.nodes, &self.current_triangles);
+        queue.write_buffer(
+            &self.triangle_buffer,
+            0,
+            bytemuck::cast_slice(&self.current_triangles),
+        );
+        queue.write_buffer(&self.bvh_buffer, 0, bytemuck::cast_slice(&self.nodes));
+
         // La caméra décomposée en repère orthonormé pour fabriquer les
         // rayons : avant, droite, haut, et l'ouverture (tan du fov).
         let forward = (camera.target - camera.eye).normalize();

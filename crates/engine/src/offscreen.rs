@@ -62,8 +62,8 @@ pub fn render_to_rgba(
                 .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
         OffscreenMode::RayTraced => {
-            RayTracer::new(&gpu.device, format, width, height)
-                .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
+            let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
+            raytracer.render(&gpu.queue, &mut encoder, &view, camera, time_secs);
         }
         OffscreenMode::RayTracedBruteForce => {
             let mut raytracer = RayTracer::new(&gpu.device, format, width, height);
