@@ -195,6 +195,57 @@ fn hardware_matches_software() {
     );
 }
 
+/// Diagnostic : l'albédo moyen (linéaire) des textures des personnages —
+/// pour distinguer « le personnage est sombre parce que sa texture l'est »
+/// d'un vrai bug d'éclairage.
+#[test]
+#[ignore]
+fn dump_albedo_stats() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+    let srgb_to_linear = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    for file in ["Alien.glb", "Goat.glb"] {
+        let bytes = match std::fs::read(format!("{root}{file}")) {
+            Ok(b) => b,
+            Err(_) => {
+                eprintln!("{file} absent");
+                continue;
+            }
+        };
+        let model = engine::skinned::SkinnedModel::from_glb(
+            &bytes,
+            1.0,
+            [1.0; 3],
+            glam::Vec3::ZERO,
+            0.0,
+        )
+        .expect("modèle illisible");
+        let Some((w, h, data)) = model.base_color else {
+            eprintln!("{file} : pas de texture");
+            continue;
+        };
+        let mut sum = [0.0f64; 3];
+        for px in data.chunks_exact(4) {
+            for c in 0..3 {
+                sum[c] += srgb_to_linear(px[c]);
+            }
+        }
+        let n = (w * h) as f64;
+        eprintln!(
+            "{file} : texture {w}x{h}, albédo linéaire moyen = [{:.3}, {:.3}, {:.3}]",
+            sum[0] / n,
+            sum[1] / n,
+            sum[2] / n
+        );
+    }
+}
+
 /// Diagnostic temporaire : dumpe les rendus matériel/logiciel côte à
 /// côte (plus grands que le test) pour voir OÙ ils divergent.
 #[test]
