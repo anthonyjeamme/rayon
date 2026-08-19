@@ -60,7 +60,7 @@ pub struct SkinnedModel {
     vertices: Vec<SkinVertex>,
     indices: Vec<u32>,
     /// Où poser le modèle dans notre scène (calculé pour qu'il tienne
-    /// debout sur le damier, au centre).
+    /// debout sur le sol, à l'endroit demandé).
     placement: Mat4,
     albedo: [f32; 3],
     // Tampons réutilisés à chaque frame (zéro allocation en régime établi).
@@ -72,8 +72,31 @@ pub struct SkinnedModel {
 
 impl SkinnedModel {
     /// Charge un .glb : premier maillage « skinné », première animation.
-    pub fn from_glb(bytes: &[u8], target_height: f32, albedo: [f32; 3]) -> Result<Self> {
-        let (doc, buffers, _images) = gltf::import_slice(bytes).context("lecture du .glb")?;
+    ///
+    /// `ground` : où poser les pieds du modèle dans la scène.
+    /// `facing_rad` : rotation autour de la verticale (les conventions
+    /// d'orientation varient d'un export à l'autre — π retourne le modèle).
+    /// Les textures ne sont PAS décodées (pas encore de matériaux) : un
+    /// export Mixamo de 125 Mo se charge donc sans douleur.
+    pub fn from_glb(
+        bytes: &[u8],
+        target_height: f32,
+        albedo: [f32; 3],
+        ground: Vec3,
+        facing_rad: f32,
+    ) -> Result<Self> {
+        let gltf_data = gltf::Gltf::from_slice(bytes).context("lecture du .glb")?;
+        let doc = gltf_data.document;
+        let blob = gltf_data.blob.context("glb sans chunk binaire")?;
+        // L'accès aux données brutes : dans un .glb, tout vit dans le
+        // chunk binaire unique. (Les .gltf à fichiers séparés viendront
+        // si le besoin arrive.)
+        let get_buffer = |b: gltf::Buffer| -> Option<&[u8]> {
+            match b.source() {
+                gltf::buffer::Source::Bin => Some(blob.as_slice()),
+                gltf::buffer::Source::Uri(_) => None,
+            }
+        };
 
         // --- Le squelette : tous les nœuds, avec leur parent -------------
         let mut nodes: Vec<Node> = doc
@@ -99,7 +122,7 @@ impl SkinnedModel {
         let mut channels = Vec::new();
         let mut duration = 0.0f32;
         for channel in animation.channels() {
-            let reader = channel.reader(|b| Some(&buffers[b.index()]));
+            let reader = channel.reader(get_buffer);
             let times: Vec<f32> = reader.read_inputs().context("clés de temps")?.collect();
             duration = duration.max(times.last().copied().unwrap_or(0.0));
             let values = match reader.read_outputs().context("valeurs d'animation")? {
@@ -122,27 +145,35 @@ impl SkinnedModel {
             });
         }
 
-        // --- Le skin : os + inverse bind matrices ------------------------
-        let skin = doc.skins().next().context("aucun squelette (skin)")?;
-        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
-        let reader = skin.reader(|b| Some(&buffers[b.index()]));
-        let inverse_bind: Vec<Mat4> = reader
-            .read_inverse_bind_matrices()
-            .context("inverse bind matrices")?
-            .map(|m| Mat4::from_cols_array_2d(&m))
-            .collect();
-
         // --- Le maillage : le premier nœud qui porte mesh + skin ---------
+        let skinned_nodes = doc
+            .nodes()
+            .filter(|n| n.mesh().is_some() && n.skin().is_some())
+            .count();
+        if skinned_nodes > 1 {
+            log::warn!("{skinned_nodes} maillages skinnés dans le fichier, seul le premier est chargé");
+        }
         let mesh_node = doc
             .nodes()
             .find(|n| n.mesh().is_some() && n.skin().is_some())
             .context("aucun maillage skinné")?;
         let mesh = mesh_node.mesh().unwrap();
 
+        // --- Le skin DE CE MAILLAGE : os + inverse bind matrices ---------
+        // (pas « le premier skin du fichier » : rien ne dit que c'est le bon)
+        let skin = mesh_node.skin().unwrap();
+        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
+        let reader = skin.reader(get_buffer);
+        let inverse_bind: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .context("inverse bind matrices")?
+            .map(|m| Mat4::from_cols_array_2d(&m))
+            .collect();
+
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
         for primitive in mesh.primitives() {
-            let reader = primitive.reader(|b| Some(&buffers[b.index()]));
+            let reader = primitive.reader(get_buffer);
             let base = vertices.len() as u32;
             let positions = reader.read_positions().context("positions")?;
             let normals: Vec<[f32; 3]> = reader.read_normals().context("normales")?.collect();
@@ -192,7 +223,7 @@ impl SkinnedModel {
         };
 
         // --- Le placement : mesurer la pose t=0 et poser le modèle debout
-        //     sur le sol (y = -1), centré, à la hauteur demandée. ---------
+        //     sur le sol, à la hauteur demandée. --------------------------
         let mut scratch = Vec::new();
         model.append_triangles(0.0, &mut scratch);
         let mut bmin = Vec3::splat(f32::INFINITY);
@@ -206,11 +237,12 @@ impl SkinnedModel {
         let height = (bmax.y - bmin.y).max(1e-3);
         let scale = target_height / height;
         let center = (bmin + bmax) * 0.5;
-        // centrer → tourner face caméra (+Z) → poser sur le sol.
-        model.placement = Mat4::from_translation(Vec3::new(0.0, -1.0 - bmin.y * scale, 0.0))
-            * Mat4::from_rotation_y(std::f32::consts::PI)
-            * Mat4::from_translation(Vec3::new(-center.x * scale, 0.0, -center.z * scale))
-            * Mat4::from_scale(Vec3::splat(scale));
+        // centrer → orienter → poser au sol, à sa place.
+        model.placement =
+            Mat4::from_translation(Vec3::new(ground.x, ground.y - bmin.y * scale, ground.z))
+                * Mat4::from_rotation_y(facing_rad)
+                * Mat4::from_translation(Vec3::new(-center.x * scale, 0.0, -center.z * scale))
+                * Mat4::from_scale(Vec3::splat(scale));
 
         log::info!(
             "modèle skinné : {} sommets, {} triangles, {} os, animation de {:.2}s",
@@ -224,6 +256,22 @@ impl SkinnedModel {
 
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
+    }
+
+    /// Matrice globale du nœud `i` : celle du parent (calculée d'abord,
+    /// récursivement) × la locale.
+    fn compute_global(&mut self, i: usize, computed: &mut [bool]) {
+        if computed[i] {
+            return;
+        }
+        computed[i] = true; // avant la récursion : coupe les cycles
+        self.globals[i] = match self.nodes[i].parent {
+            Some(p) => {
+                self.compute_global(p, computed);
+                self.globals[p] * self.locals[i]
+            }
+            None => self.locals[i],
+        };
     }
 
     /// La pose au temps `time` (l'animation boucle), en triangles prêts
@@ -259,13 +307,12 @@ impl SkinnedModel {
         }
 
         // 2. Du local au global : chaque os hérite de son parent.
-        //    (les nœuds glTF sont ordonnés parents avant enfants — on
-        //    sécurise quand même en remontant la chaîne au besoin)
+        //    ATTENTION : rien ne garantit que les parents précèdent les
+        //    enfants dans le tableau (les exports Mixamo ne le font pas !).
+        //    On remonte donc la chaîne à la demande, avec mémoïsation.
+        let mut computed = vec![false; self.nodes.len()];
         for i in 0..self.nodes.len() {
-            self.globals[i] = match self.nodes[i].parent {
-                Some(p) => self.globals[p] * self.locals[i],
-                None => self.locals[i],
-            };
+            self.compute_global(i, &mut computed);
         }
 
         // 3. La matrice finale de chaque os : « annule la pose au repos,

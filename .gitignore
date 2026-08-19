@@ -2,3 +2,6 @@
 /captures/
 # SDK NVIDIA vendorisés, trop lourds pour git : voir scripts/setup-dlss.ps1
 /third_party/
+# Modèles utilisateur trop lourds pour git (125 Mo de textures) —
+# la scène les charge s'ils sont là, et le dit s'ils manquent.
+/assets/Alien.glb

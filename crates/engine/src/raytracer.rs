@@ -161,8 +161,8 @@ pub struct RayTracer {
     bvh_buffer: wgpu::Buffer,
     /// La partie fixe de la scène (le cube).
     static_triangles: Vec<Triangle>,
-    /// Le personnage animé par squelette.
-    character: crate::skinned::SkinnedModel,
+    /// Les personnages animés par squelette.
+    characters: Vec<crate::skinned::SkinnedModel>,
     /// La géométrie de la frame courante, renvoyée au GPU à chaque image.
     current_triangles: Vec<Triangle>,
     /// L'arbre, RECONSTRUIT à chaque image : un personnage qui marche
@@ -220,10 +220,32 @@ impl RayTracer {
             },
         );
         let static_triangles = demo_triangles();
-        let character =
-            crate::skinned::SkinnedModel::from_glb(CHARACTER_GLB, 1.9, [0.80, 0.55, 0.40])
-                .expect("modèle embarqué invalide");
-        let triangle_count = static_triangles.len() + character.triangle_count();
+        let mut characters = vec![crate::skinned::SkinnedModel::from_glb(
+            CHARACTER_GLB,
+            1.9,
+            [0.80, 0.55, 0.40],
+            glam::Vec3::new(-1.2, -1.0, 0.2),
+            std::f32::consts::PI, // CesiumMan regarde -Z : demi-tour
+        )
+        .expect("modèle embarqué invalide")];
+        // Les modèles de l'utilisateur, trop lourds pour git : chargés
+        // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
+        let alien_path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/Alien.glb");
+        match std::fs::read(alien_path) {
+            Ok(bytes) => match crate::skinned::SkinnedModel::from_glb(
+                &bytes,
+                2.4,
+                [0.55, 0.80, 0.50],
+                glam::Vec3::new(1.4, -1.0, -0.4),
+                0.0, // les exports Mixamo regardent déjà +Z
+            ) {
+                Ok(model) => characters.push(model),
+                Err(err) => log::warn!("Alien.glb illisible : {err:#}"),
+            },
+            Err(_) => log::warn!("assets/Alien.glb absent — scène sans l'alien"),
+        }
+        let triangle_count = static_triangles.len()
+            + characters.iter().map(|c| c.triangle_count()).sum::<usize>();
 
         // Géométrie et arbre changent à chaque image (pose du squelette +
         // rebuild) : buffers de taille fixe, remplis dans render().
@@ -400,7 +422,7 @@ impl RayTracer {
             sphere_count: spheres.len() as u32,
             triangle_count: triangle_count as u32,
             static_triangles,
-            character,
+            characters,
             current_triangles: Vec::with_capacity(triangle_count),
             nodes: Vec::new(),
             use_bvh: true,
@@ -524,8 +546,9 @@ impl RayTracer {
         // 3. Renvoyer les deux au GPU.
         self.current_triangles.clear();
         self.current_triangles.extend_from_slice(&self.static_triangles);
-        self.character
-            .append_triangles(time_secs, &mut self.current_triangles);
+        for character in &mut self.characters {
+            character.append_triangles(time_secs, &mut self.current_triangles);
+        }
         self.nodes = crate::bvh::build(&mut self.current_triangles);
         queue.write_buffer(
             &self.triangle_buffer,
