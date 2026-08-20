@@ -349,10 +349,11 @@ const WALL_VERTICES_PER_METER: f32 = 40.0;
 /// plutôt −40 %.
 ///
 /// Le vrai apport est ailleurs : l'uniforme à finesse équivalente
-/// (64 sommets/m, soit 1,6 cm) demanderait 206 592 triangles et NE PASSE
-/// PAS — le buffer dépasse la limite de 128 Mo de wgpu, parce qu'il est
-/// dimensionné sur la scène CUITE des oracles logiciels. L'adaptatif
-/// atteint cette finesse avec 42 % de triangles en moins.
+/// (64 sommets/m, soit 1,6 cm) demanderait 206 592 triangles et NE
+/// PASSAIT PAS tant que les buffers étaient dimensionnés sur la scène
+/// CUITE des oracles logiciels (limite wgpu de 128 Mo). Depuis le
+/// découplage (ensure_scene_capacity), ce plafond ne contraint plus que
+/// les oracles ; l'adaptatif reste 42 % plus économe à finesse égale.
 const WALL_MAX_ERROR: f32 = 0.020;
 /// Profondeur du creux des joints, en mètres.
 const WALL_RELIEF: f32 = 0.06;
@@ -729,6 +730,12 @@ struct DlssState {
     reset_history: bool,
 }
 
+/// Capacité de départ des buffers d'oracle (positions chaudes, BVH,
+/// ordre) : un bouchon. La validation wgpu exige qu'un binding couvre au
+/// moins un élément de son tableau — au-delà, ces buffers ne coûtent
+/// rien tant qu'aucune voie logicielle n'a tourné.
+const ORACLE_MIN_CAPACITY: usize = 64;
+
 pub struct RayTracer {
     compute_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
@@ -751,6 +758,14 @@ pub struct RayTracer {
     /// La table d'indices du BVH (l'ordre de parcours, par frame).
     order_buffer: wgpu::Buffer,
     bvh_buffer: wgpu::Buffer,
+    /// Capacité (en triangles) des buffers d'ATTRIBUTS (triangle_buffer,
+    /// prev_triangle_buffer) — dimensionnée sur la scène rendue, grandit
+    /// si un oracle cuit plus gros.
+    attr_capacity: usize,
+    /// Capacité (en triangles) des buffers d'ORACLE (positions, BVH,
+    /// ordre) — de simples bouchons tant qu'aucune voie logicielle n'a
+    /// tourné.
+    oracle_capacity: usize,
     /// La partie fixe de la scène (pièce, cube, lampes), en espace MONDE.
     static_triangles: Vec<Triangle>,
     /// Les espèces de la horde : un modèle skinné + son BLAS chacun.
@@ -1005,13 +1020,17 @@ impl RayTracer {
         let static_triangles = demo_triangles(brick, &brick_height);
         let static_count = static_triangles.len();
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
-        // Deux tailles de scène selon la voie : groupée [statique |
-        // espèces locales] pour le matériel, CUITE (instances dupliquées)
-        // pour les oracles logiciels. Buffers dimensionnés au pire.
+        // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
+        // [statique | espèces locales], où la horde ne coûte qu'une fois
+        // chaque espèce (le TLAS place les instances). La scène CUITE des
+        // oracles logiciels — chaque instance dupliquée en espace monde —
+        // peut être des dizaines de fois plus grosse : ses buffers ne
+        // grandissent QUE si une voie logicielle est demandée (voir
+        // ensure_scene_capacity). Le plafond de 128 Mo de wgpu ne
+        // contraint donc plus que les oracles, jamais la scène rendue —
+        // c'est la porte d'entrée de l'openworld.
         let grouped_count = static_count + models_count;
-        let max_model_count = models.iter().map(|c| c.triangle_count()).max().unwrap_or(0);
-        let baked_count = static_count + max_model_count * instances.len().max(1);
-        let triangle_count = baked_count.max(grouped_count);
+        let triangle_count = grouped_count;
 
         // Le tableau de textures : une couche par image, toutes à la même
         // taille. Sans modèle : une couche blanche 1×1 (le layout exige
@@ -1189,9 +1208,13 @@ impl RayTracer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Les buffers RÉSERVÉS aux oracles logiciels (positions chaudes,
+        // BVH, ordre) : de simples bouchons tant qu'aucune voie logicielle
+        // n'a tourné — la validation wgpu exige qu'un binding existe, pas
+        // qu'il soit rempli. Ils grandiront à la demande.
         let tri_pos_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("positions des triangles"),
-            size: (triangle_count * std::mem::size_of::<TrianglePos>()) as u64,
+            size: (ORACLE_MIN_CAPACITY * std::mem::size_of::<TrianglePos>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1367,13 +1390,13 @@ impl RayTracer {
         });
         let order_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ordre BVH"),
-            size: (triangle_count * std::mem::size_of::<u32>()) as u64,
+            size: (ORACLE_MIN_CAPACITY * std::mem::size_of::<u32>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let bvh_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nœuds BVH"),
-            size: (2 * triangle_count * std::mem::size_of::<crate::bvh::BvhNode>()) as u64,
+            size: (2 * ORACLE_MIN_CAPACITY * std::mem::size_of::<crate::bvh::BvhNode>()) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1753,6 +1776,8 @@ impl RayTracer {
             prev_triangle_buffer,
             order_buffer,
             bvh_buffer,
+            attr_capacity: triangle_count,
+            oracle_capacity: ORACLE_MIN_CAPACITY,
             triangle_count: grouped_count as u32,
             _static_blas: static_blas,
             tlas,
@@ -1997,6 +2022,66 @@ impl RayTracer {
             specular_view,
             spec_mv_view,
         }
+    }
+
+    /// Garantit la place pour `needed` triangles. Côté ATTRIBUTS (les
+    /// deux buffers que toutes les voies lisent), et — si une voie
+    /// logicielle le demande — côté ORACLE (positions chaudes, BVH,
+    /// ordre). Un buffer wgpu ne grandit pas : on le recrée, puis on
+    /// rattache les bind groups qui le référencent. C'est le découplage
+    /// qui ouvre l'openworld : la scène rendue est dimensionnée à la
+    /// création (groupée, compacte), la scène CUITE des oracles ne paie
+    /// son vrai prix qu'au premier rendu logiciel.
+    fn ensure_scene_capacity(&mut self, device: &wgpu::Device, needed: usize, software: bool) {
+        let grow_attr = needed > self.attr_capacity;
+        let grow_oracle = software && needed > self.oracle_capacity;
+        if !grow_attr && !grow_oracle {
+            return;
+        }
+        if grow_attr {
+            self.triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("triangles"),
+                size: (needed * std::mem::size_of::<Triangle>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.prev_triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("triangles précédents"),
+                size: (needed * std::mem::size_of::<Triangle>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.attr_capacity = needed;
+        }
+        if grow_oracle {
+            self.tri_pos_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("positions des triangles"),
+                size: (needed * std::mem::size_of::<TrianglePos>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.order_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("ordre BVH"),
+                size: (needed * std::mem::size_of::<u32>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.bvh_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("nœuds BVH"),
+                size: (2 * needed * std::mem::size_of::<crate::bvh::BvhNode>()) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.oracle_capacity = needed;
+        }
+        // Recrée aussi l'accumulateur — donc repart l'échantillonnage.
+        // Correct : si la capacité a bougé, la scène envoyée au GPU a
+        // changé de forme, l'accumulation précédente était caduque.
+        // DLSS lâché comme dans resize() : il tient des vues sur les
+        // textures qu'on va recréer (l'appelant le réactive s'il y tient
+        // — en pratique, on ne grandit qu'en mode oracle, sans DLSS).
+        self.dlss = None;
+        self.rebuild_size_dependent(device);
     }
 
     fn rebuild_size_dependent(&mut self, device: &wgpu::Device) {
@@ -2256,6 +2341,10 @@ impl RayTracer {
                     self.current_triangles.extend_from_slice(&slot.local);
                     self.prev_triangles.extend_from_slice(&slot.local_prev);
                 }
+                // Aujourd'hui la groupée tient toujours (dimensionnée à la
+                // création) ; le jour où des espèces arrivent en streaming,
+                // c'est ici qu'elles trouveront de la place.
+                self.ensure_scene_capacity(&gpu.device, self.current_triangles.len(), false);
 
                 // Les poses vers le pilote, puis reconstruction des BLAS
                 // de la horde et du TLAS — dans des soumissions SÉPARÉES
@@ -2334,6 +2423,11 @@ impl RayTracer {
                 bake(true, &self.static_triangles, &self.slots, &self.instances, &mut prev);
                 self.current_triangles = current;
                 self.prev_triangles = prev;
+
+                // La scène cuite paie son prix ICI, pas à la création :
+                // premier rendu logiciel (ou scène qui a grossi) → les
+                // buffers d'oracle prennent leur vraie taille.
+                self.ensure_scene_capacity(&gpu.device, self.current_triangles.len(), true);
 
                 let (nodes, order) = crate::bvh::build(&self.current_triangles);
                 self.nodes = nodes;
