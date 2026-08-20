@@ -184,6 +184,15 @@ const SUN_ANGULAR_RADIUS: f32 = 0.06;
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
 const EMISSIVE_BOOST: f32 = 1.5;
 
+// La couche de texture d'un triangle, depuis son numéro STOCKÉ EN FLOTTANT
+// (couche + 1, 0 = aucune). `round` avant la soustraction, jamais
+// `u32(x - 0.5)` : cette écriture-là décale d'une couche entière — un
+// alien qui se réveille avec l'armure dorée de la chèvre. Le flottant
+// vaut exactement 1.0, 2.0… mais on ne parie pas là-dessus.
+fn tex_layer(slot: f32) -> u32 {
+    return u32(max(round(slot), 1.0)) - 1u;
+}
+
 fn light_dir() -> vec3f {
     return normalize(vec3f(-0.45, -1.0, -0.25));
 }
@@ -435,13 +444,11 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             var glow = vec3f(0.0);
             let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
             if tri.textured > 0.5 {
-                let layer = u32(tri.textured - 0.5);
-                albedo *= textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+                albedo *= textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).rgb;
             }
             if tri.emissive_tex > 0.5 {
-                let layer = u32(tri.emissive_tex - 0.5);
                 glow = EMISSIVE_BOOST
-                    * textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+                    * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
             }
 
             best.ok = true;
@@ -546,13 +553,11 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.glow = vec3f(0.0);
         let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
         if tri.textured > 0.5 {
-            let layer = u32(tri.textured - 0.5);
-            albedo *= textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+            albedo *= textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).rgb;
         }
         if tri.emissive_tex > 0.5 {
-            let layer = u32(tri.emissive_tex - 0.5);
             best.glow = EMISSIVE_BOOST
-                * textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+                * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
