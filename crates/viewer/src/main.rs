@@ -23,7 +23,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::{DlssMode, RayTracer, Traversal};
+use engine::raytracer::{DebugView, DlssMode, RayTracer, Traversal};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -56,7 +56,30 @@ fn main() -> Result<()> {
         } else {
             OffscreenMode::RayTraced
         };
-        return screenshot::capture(&path, 1280, 720, mode);
+        // `--view <nom>` : capture une vue de diagnostic plutôt que le
+        // rendu — pour inspecter le maillage sans ouvrir la fenêtre.
+        let view = args
+            .iter()
+            .position(|a| a == "--view")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|name| {
+                DebugView::ALL
+                    .iter()
+                    .copied()
+                    .find(|v| v.label() == name.as_str())
+                    .or_else(|| {
+                        eprintln!(
+                            "vue « {name} » inconnue — au choix : {}",
+                            DebugView::ALL
+                                .iter()
+                                .map(|v| v.label())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        );
+                        None
+                    })
+            });
+        return screenshot::capture(&path, 1280, 720, mode, view);
     }
 
     let event_loop = EventLoop::new()?;
@@ -168,6 +191,12 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     // Espace : pause. La scène se fige, l'image converge.
                     Key::Named(NamedKey::Space) => state.paused = !state.paused,
+                    // Tab : cycle les vues de diagnostic (maillage,
+                    // densité de triangles, groupes, normales, UV…).
+                    Key::Named(NamedKey::Tab) => {
+                        state.raytracer.debug_view = state.raytracer.debug_view.next();
+                        log::info!("vue : {}", state.raytracer.debug_view.label());
+                    }
                     // F2 : bascule cœurs RT ↔ BVH logiciel (comparaison).
                     Key::Named(NamedKey::F2) => {
                         state.raytracer.traversal = match state.raytracer.traversal {
@@ -383,7 +412,11 @@ impl State {
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (ZQSD + clic droit : caméra, Espace : pause, F1 : DLSS, F2 : matériel/logiciel)"
+                " (ZQSD + clic droit : caméra, Espace : pause, Tab : vue, F1 : DLSS, F2 : matériel/logiciel)"
+            };
+            let view = match self.raytracer.debug_view {
+                DebugView::Off => String::new(),
+                v => format!(" — VUE {}", v.label()),
             };
             let dlss = match self.raytracer.dlss_mode() {
                 DlssMode::Off => String::new(),
@@ -400,7 +433,7 @@ impl State {
                 }
             };
             self.window.set_title(&format!(
-                "rayon — path tracing{rt} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
+                "rayon — path tracing{rt}{view} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
                 1000.0 / ms
             ));
             self.frames = 0;

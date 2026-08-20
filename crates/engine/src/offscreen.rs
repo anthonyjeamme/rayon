@@ -42,6 +42,10 @@ pub struct OffscreenConfig {
     /// Horde réduite à n instances (l'oracle brute force ne peut pas
     /// avaler la horde entière dans le délai GPU de Windows).
     pub instance_limit: Option<usize>,
+    /// Vue de diagnostic (maillage, densité…) au lieu du rendu. Ces vues
+    /// sont déterministes : une capture en fait une référence utilisable
+    /// dans un test.
+    pub debug_view: Option<crate::raytracer::DebugView>,
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -147,6 +151,9 @@ pub fn render_to_rgba_configured(
             }
             if let Some(n) = config.instance_limit {
                 raytracer.limit_instances_for_tests(n);
+            }
+            if let Some(view) = config.debug_view {
+                raytracer.debug_view = view;
             }
             raytracer.render(gpu, &mut encoder, &view, camera, time_secs, false);
         }

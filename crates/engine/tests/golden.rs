@@ -109,6 +109,7 @@ fn bvh_matches_brute_force() {
                 // 2 instances : une de CHAQUE espèce (la grille alterne) —
                 // le cuisson multi-espèces est couverte par l'oracle.
                 instance_limit: Some(2),
+                debug_view: None,
             },
         )
         .expect("rendu hors écran");

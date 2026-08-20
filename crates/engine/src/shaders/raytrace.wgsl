@@ -53,7 +53,8 @@ struct RtUniforms {
     // [décor | espèce 0 locale | espèce 1 locale].
     static_tri_count: u32,
     char0_tri_count: u32,
-    _pad4: u32,
+    // 0 = l'image normale ; sinon une vue de diagnostic (voir debug_color).
+    debug_view: u32,
     _pad5: u32,
     // La caméra de la frame PRÉCÉDENTE : les motion vectors projettent
     // « où c'était hier » avec l'œil d'hier — indispensable dès que la
@@ -331,6 +332,11 @@ struct Hit {
     // matérielle, qui résout dans sa branche — elle a besoin de la
     // transformation de l'instance touchée).
     tri: i32,
+    // L'index RÉEL du triangle dans le buffer, quelle que soit la voie
+    // (-1 si l'impact n'est pas un triangle). `tri` ne peut pas servir :
+    // il vaut -2 en voie matérielle. Les vues de diagnostic en ont besoin
+    // pour retrouver la géométrie touchée.
+    prim_id: i32,
     bu: f32,
     bv: f32,
     // Où ce point de surface était à la frame PRÉCÉDENTE (espace monde).
@@ -423,6 +429,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.ok = false;
     best.t = 1e30;
     best.tri = -1;
+    best.prim_id = -1;
     best.emission = vec3f(0.0);
     best.glow = vec3f(0.0);
     best.prev_valid = false;
@@ -511,6 +518,9 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.ok = true;
             best.t = hit.t;
             best.tri = -2; // déjà résolu
+            best.prim_id = i32(index);
+            best.bu = bu;
+            best.bv = bv;
             best.normal = n;
             best.albedo = albedo;
             best.reflectivity = tri.reflectivity;
@@ -603,6 +613,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     // matérielle a déjà tout résolu dans sa branche) : lecture unique des
     // attributs complets. Ici tout est en espace monde (scène cuite).
     if best.tri >= 0 {
+        best.prim_id = best.tri;
         let tri = triangles[u32(best.tri)];
         let w0 = 1.0 - best.bu - best.bv;
         best.normal = normalize(tri.n0 * w0 + tri.n1 * best.bu + tri.n2 * best.bv);
@@ -916,6 +927,110 @@ fn tonemap(x: vec3f) -> vec3f {
     return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3f(0.0), vec3f(1.0));
 }
 
+// --------------------------------------------- vues de diagnostic ------
+
+// Une couleur tranchée par entier, pour distinguer des voisins d'un coup
+// d'œil. Deux indices consécutifs doivent donner des teintes ÉLOIGNÉES,
+// sinon un maillage régulier se lit comme un dégradé.
+fn hash_color(id: u32) -> vec3f {
+    var h = id * 2654435761u;
+    h ^= h >> 15u;
+    h *= 2246822519u;
+    h ^= h >> 13u;
+    let r = f32((h >> 0u) & 255u) / 255.0;
+    let g = f32((h >> 8u) & 255u) / 255.0;
+    let b = f32((h >> 16u) & 255u) / 255.0;
+    // On évite les couleurs trop sombres, illisibles sur fond noir.
+    return 0.25 + 0.75 * vec3f(r, g, b);
+}
+
+// Bleu → vert → rouge, pour lire une grandeur scalaire.
+fn heat(x: f32) -> vec3f {
+    let t = clamp(x, 0.0, 1.0);
+    return clamp(
+        vec3f(3.0 * t - 1.4, 1.0 - abs(2.0 * t - 1.0) * 1.6, 1.4 - 3.0 * t),
+        vec3f(0.0),
+        vec3f(1.0),
+    );
+}
+
+// La couleur d'un pixel dans une vue de diagnostic. Toutes court-circuitent
+// l'éclairage : c'est la GÉOMÉTRIE et les matériaux qu'on inspecte, pas le
+// transport de lumière.
+fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
+    if !hit.ok {
+        return vec3f(0.02);
+    }
+    // Éclairage d'appoint, pour que le relief reste lisible.
+    var n = hit.normal;
+    if dot(n, rd) > 0.0 {
+        n = -n;
+    }
+    let shade = 0.35 + 0.65 * max(dot(n, normalize(vec3f(0.4, 0.8, 0.45))), 0.0);
+
+    switch u.debug_view {
+        // 1 — le maillage. En ray tracing l'arête est gratuite : les
+        // barycentriques disent déjà à quelle distance du bord on est.
+        // L'épaisseur du trait est ramenée à la taille d'un PIXEL à cette
+        // distance, sinon les triangles lointains virent au noir plein.
+        case 1u: {
+            if hit.prim_id < 0 {
+                return vec3f(shade * 0.35);
+            }
+            let d = min(min(hit.bu, hit.bv), 1.0 - hit.bu - hit.bv);
+            let tri = triangles[u32(hit.prim_id)];
+            let area = 0.5 * length(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+            let pixel = 2.0 * u.half_w * hit.t / f32(u.size.x);
+            let width = clamp(pixel / max(sqrt(area), 1e-6), 0.002, 0.5);
+            // Sous le pixel, un fil de fer n'a plus de sens : tout devient
+            // arête et l'image vire à l'aplat. On efface donc le trait à
+            // mesure qu'il déborde — la surface réapparaît, et la
+            // saturation elle-même devient l'information (« ici, c'est
+            // plus fin que l'écran »). La vue densité prend le relais.
+            let fade = clamp(1.0 - width / 0.35, 0.0, 1.0);
+            let fond = vec3f(shade * 0.35);
+            return select(fond, mix(fond, vec3f(1.0, 0.85, 0.2), fade), d < width);
+        }
+        // 2 — la DENSITÉ : la taille du triangle touché, en échelle
+        // logarithmique. Bleu = grand (peu de triangles), rouge = fin.
+        // C'est la vue qui montre où la subdivision adaptative a dépensé
+        // son budget.
+        case 2u: {
+            if hit.prim_id < 0 {
+                return vec3f(0.1);
+            }
+            let tri = triangles[u32(hit.prim_id)];
+            let area = 0.5 * length(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+            // De 1 mm² (rouge) à 1 m² (bleu).
+            let x = (log2(max(area, 1e-9)) + 20.0) / 20.0;
+            return heat(1.0 - x) * shade;
+        }
+        // 3 — les GROUPES de triangles. Aujourd'hui un triangle = un
+        // groupe ; le jour où l'on regroupera les triangles en amas pour
+        // un LOD à la Nanite, il suffira de hacher l'identifiant d'amas
+        // au lieu de celui du triangle pour voir les amas eux-mêmes.
+        case 3u: {
+            if hit.prim_id < 0 {
+                return vec3f(0.1);
+            }
+            return hash_color(u32(hit.prim_id)) * shade;
+        }
+        case 4u: { return n * 0.5 + 0.5; }
+        case 5u: {
+            if hit.prim_id < 0 {
+                return vec3f(0.1);
+            }
+            let tri = triangles[u32(hit.prim_id)];
+            let w0 = 1.0 - hit.bu - hit.bv;
+            let uv = tri.uv0 * w0 + tri.uv1 * hit.bu + tri.uv2 * hit.bv;
+            return vec3f(fract(uv), 0.0);
+        }
+        case 6u: { return hit.albedo; }
+        case 7u: { return heat(hit.roughness); }
+        default: { return vec3f(0.0); }
+    }
+}
+
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid: vec3u) {
     if gid.x >= u.size.x || gid.y >= u.size.y {
@@ -1010,6 +1125,18 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));
         textureStore(out_specular, px, vec4f(specular, 1.0));
+
+        // Une vue de diagnostic remplace l'image : elle est DÉTERMINISTE
+        // (aucun échantillonnage), donc ni accumulation ni tone mapping.
+        // On alimente quand même l'accumulateur, pour que le retour au
+        // mode normal reparte d'une base propre.
+        if u.debug_view != 0u {
+            let c = debug_color(prim, rd0);
+            accum[pixel_index] = vec4f(c, 1.0);
+            textureStore(out_hdr, px, vec4f(c, 1.0));
+            textureStore(out_tex, px, vec4f(c, 1.0));
+            return;
+        }
     }
 
     // Accumulation : rgb = somme, a = nombre d'échantillons.

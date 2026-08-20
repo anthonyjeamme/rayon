@@ -5,13 +5,35 @@ use anyhow::{Context, Result};
 
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
-use engine::offscreen::{render_to_rgba, OffscreenMode};
+use engine::offscreen::{render_to_rgba_configured, OffscreenConfig, OffscreenMode};
+use engine::raytracer::DebugView;
 
-pub fn capture(path: &str, width: u32, height: u32, mode: OffscreenMode) -> Result<()> {
+pub fn capture(
+    path: &str,
+    width: u32,
+    height: u32,
+    mode: OffscreenMode,
+    view: Option<DebugView>,
+) -> Result<()> {
     let gpu = pollster::block_on(GpuContext::new(true))?;
     let camera = Camera::default_orbit();
+    // Une vue de diagnostic est déterministe : un seul échantillon suffit,
+    // et il donne exactement la même image que mille.
+    let spp = if view.is_some() { 1 } else { 16 };
     // Temps figé : la capture est déterministe, donc comparable.
-    let pixels = render_to_rgba(&gpu, mode, width, height, &camera, 0.8)?;
+    let pixels = render_to_rgba_configured(
+        &gpu,
+        mode,
+        width,
+        height,
+        &camera,
+        0.8,
+        spp,
+        OffscreenConfig {
+            debug_view: view,
+            ..Default::default()
+        },
+    )?;
 
     if let Some(parent) = std::path::Path::new(path).parent() {
         if !parent.as_os_str().is_empty() {

@@ -475,7 +475,8 @@ struct RtUniforms {
     /// cet offset, ceux de la seconde à static + char0.
     static_tri_count: u32,
     char0_tri_count: u32,
-    _pad: [u32; 2],
+    debug_view: u32,
+    _pad: u32,
     // La caméra de la frame précédente (motion vectors).
     prev_eye: [f32; 3],
     prev_half_w: f32,
@@ -509,6 +510,63 @@ pub enum Traversal {
     SoftwareBvh,
     /// Les cœurs RT de la carte (ray queries) : le même test, en silicium.
     Hardware,
+}
+
+/// Ce que l'image montre. Les vues autres que `Off` court-circuitent
+/// l'éclairage pour montrer la géométrie ou les matériaux tels quels.
+///
+/// Elles ne servent pas qu'à regarder : elles sont DÉTERMINISTES (aucun
+/// échantillonnage), donc capturables hors écran et comparables dans un
+/// test — une image de référence du maillage attrape un changement de
+/// tessellation qu'une image ordinaire, bruitée, ne montrerait pas.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum DebugView {
+    Off = 0,
+    /// Le maillage, arêtes tracées à épaisseur constante à l'écran.
+    Wireframe = 1,
+    /// La taille des triangles : bleu = grands, rouge = fins. Montre où
+    /// la subdivision adaptative a dépensé son budget.
+    Density = 2,
+    /// Une couleur par triangle. Deviendra une couleur par AMAS le jour
+    /// où les triangles seront regroupés pour un LOD à la Nanite.
+    Clusters = 3,
+    Normals = 4,
+    Uvs = 5,
+    Albedo = 6,
+    Roughness = 7,
+}
+
+impl DebugView {
+    pub const ALL: [DebugView; 8] = [
+        DebugView::Off,
+        DebugView::Wireframe,
+        DebugView::Density,
+        DebugView::Clusters,
+        DebugView::Normals,
+        DebugView::Uvs,
+        DebugView::Albedo,
+        DebugView::Roughness,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DebugView::Off => "rendu",
+            DebugView::Wireframe => "maillage",
+            DebugView::Density => "densité",
+            DebugView::Clusters => "groupes",
+            DebugView::Normals => "normales",
+            DebugView::Uvs => "UV",
+            DebugView::Albedo => "albédo",
+            DebugView::Roughness => "rugosité",
+        }
+    }
+
+    /// La vue suivante, en boucle.
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|v| *v == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
 }
 
 /// Le mode DLSS demandé/actif.
@@ -601,6 +659,8 @@ pub struct RayTracer {
     /// Le test du four blanc : scène toute blanche, ciel blanc, pas de
     /// soleil — l'image doit être un blanc uniforme exact.
     pub furnace: bool,
+    /// Ce que l'image montre : le rendu, ou une vue de diagnostic.
+    pub debug_view: DebugView,
     /// Le soleil. Éteint par défaut : la scène est une pièce dont le
     /// plafond le bloque — chaque rayon d'ombre vers lui serait payé
     /// pour rien.
@@ -1485,6 +1545,7 @@ impl RayTracer {
             traversal: Traversal::Hardware,
             samples_per_frame: 1,
             furnace: false,
+            debug_view: DebugView::Off,
             sun_enabled: false,
             frame_index: 0,
             last_scene_time: None,
@@ -2115,7 +2176,8 @@ impl RayTracer {
             sun_enabled: self.sun_enabled as u32,
             static_tri_count: self.static_triangles.len() as u32,
             char0_tri_count: self.slots.first().map_or(0, |s| s.tri_count) as u32,
-            _pad: [0; 2],
+            debug_view: self.debug_view as u32,
+            _pad: 0,
             prev_eye: prev_cam.0.to_array(),
             prev_half_w: prev_cam.4,
             prev_right: prev_cam.1.to_array(),
