@@ -576,6 +576,14 @@ pub enum Furnace {
     /// rugosité de chaque matériau. Teste le lobe GGX, que le four
     /// diffus ne touche jamais puisqu'il annule le Fresnel.
     Specular = 2,
+    /// Le NOIR total : toutes les sources éteintes (ciel, lampes, glow),
+    /// matériaux et transport RÉELS. L'image doit être un zéro exact —
+    /// par linéarité, même un estimateur à la pdf fausse rend zéro sans
+    /// source. Ce que ce four attrape, c'est tout le reste : une lecture
+    /// hors bornes qui ramasse une émission, un buffer mal remis à zéro,
+    /// un NaN avalé par le tone mapping. Le pendant du four blanc :
+    /// lui traque l'énergie perdue, celui-ci l'énergie inventée.
+    Black = 3,
 }
 
 /// Ce que l'image montre. Les vues autres que `Off` court-circuitent

@@ -27,6 +27,8 @@ pub enum OffscreenMode {
     /// Le même, mais pour la couche SPÉCULAIRE (GGX) — que le précédent
     /// ne regarde jamais, puisqu'il met le Fresnel à zéro.
     SpecularFurnace,
+    /// Toutes les sources éteintes : l'image doit être un noir EXACT.
+    Blackout,
 }
 
 /// Échantillons par pixel des rendus hors écran : assez pour une image
@@ -63,7 +65,9 @@ pub fn render_to_rgba(
         OffscreenMode::RayTraced
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
-        OffscreenMode::WhiteFurnace | OffscreenMode::SpecularFurnace => 64,
+        OffscreenMode::WhiteFurnace
+        | OffscreenMode::SpecularFurnace
+        | OffscreenMode::Blackout => 64,
     };
     render_to_rgba_with_spp(gpu, mode, width, height, camera, time_secs, spp)
 }
@@ -97,6 +101,10 @@ pub fn render_to_rgba_with_spp(
         },
         OffscreenMode::SpecularFurnace => OffscreenConfig {
             furnace: crate::raytracer::Furnace::Specular,
+            ..Default::default()
+        },
+        OffscreenMode::Blackout => OffscreenConfig {
+            furnace: crate::raytracer::Furnace::Black,
             ..Default::default()
         },
     };
@@ -143,7 +151,8 @@ pub fn render_to_rgba_configured(
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce
         | OffscreenMode::WhiteFurnace
-        | OffscreenMode::SpecularFurnace => {
+        | OffscreenMode::SpecularFurnace
+        | OffscreenMode::Blackout => {
             let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
             raytracer.samples_per_frame = spp;
             raytracer.furnace = config.furnace;

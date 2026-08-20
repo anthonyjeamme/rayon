@@ -19,5 +19,3 @@ Ce que je retiens, dans l'ordre où je le ferais :
 Sur l'openworld : pas maintenant, et j'ai une raison concrète et fraîche. On vient de buter sur la limite de 128 Mo du buffer de triangles — non pas à cause de la voie matérielle, mais parce que le buffer est dimensionné sur la scène cuite que les oracles logiciels exigent, chaque instance dupliquée. Notre architecture de scène plafonne donc déjà sur une pièce avec douze personnages. Découpler la géométrie de test de la géométrie de rendu est le prérequis, et c'est du travail utile qui ne se voit pas à l'écran.
 
 Et tes trois tests, je les prendrais avant tout ça — ils sont rapides et ils gardent nos arrières. « Tout noir » surtout : une scène sans aucune source doit rendre un noir exact, et c'est le pendant du four blanc (l'un attrape l'énergie perdue, l'autre l'énergie inventée). Vu le nombre de fois où je me suis fait avoir aujourd'hui par une vérification qui ne vérifiait pas ce que je croyais, ça vaut le détour.
-
-![](attachments/1787231437307-image.png) 

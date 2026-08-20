@@ -136,6 +136,28 @@ fn specular_furnace() {
     );
 }
 
+/// Le four NOIR : toutes les sources éteintes, matériaux et transport
+/// réels — l'image doit être un zéro EXACT, sans aucune tolérance. Par
+/// linéarité, même une pdf fausse rend zéro sans source : ce que ce test
+/// attrape, c'est l'énergie née de nulle part — une lecture hors bornes
+/// qui ramasse une émission (l'index de couche décalé nous l'a déjà
+/// fait), un buffer mal remis à zéro, un NaN avalé par le tone mapping.
+#[test]
+fn blackout() {
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let pixels = render_to_rgba(&gpu, OffscreenMode::Blackout, WIDTH, HEIGHT, &camera, TIME)
+        .expect("rendu four noir");
+    let lit = pixels
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count();
+    assert_eq!(
+        lit, 0,
+        "four noir : {lit} pixels non noirs — de l'énergie sort de nulle part"
+    );
+}
+
 // Très petite image, 1 échantillon : le brute force teste TOUS les
 // triangles (~430k avec la horde cuite) pour CHAQUE rayon — au-delà,
 // Windows tue le GPU (TDR, ~2 s par commande).

@@ -251,6 +251,9 @@ fn light_dir() -> vec3f {
 }
 
 fn sky_radiance(rd: vec3f) -> vec3f {
+    if u.furnace == 3u {
+        return vec3f(0.0); // le four NOIR : aucune source, nulle part
+    }
     if u.furnace != 0u {
         return vec3f(1.0); // le four : un blanc uniforme, partout
     }
