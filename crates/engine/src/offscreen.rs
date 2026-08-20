@@ -26,6 +26,9 @@ pub enum OffscreenMode {
     /// uniforme, sans soleil ni tone mapping. Résultat attendu : du blanc
     /// uniforme exact — l'assertion chiffrée de la conservation d'énergie.
     WhiteFurnace,
+    /// Le même, mais pour la couche SPÉCULAIRE (GGX) — que le précédent
+    /// ne regarde jamais, puisqu'il met le Fresnel à zéro.
+    SpecularFurnace,
 }
 
 /// Échantillons par pixel des rendus hors écran : assez pour une image
@@ -37,8 +40,8 @@ const OFFSCREEN_SPP: u32 = 16;
 pub struct OffscreenConfig {
     /// Voie de traversée forcée (None = celle par défaut, matérielle).
     pub traversal: Option<crate::raytracer::Traversal>,
-    /// Mode four blanc.
-    pub furnace: bool,
+    /// Mode four blanc (diffus ou spéculaire).
+    pub furnace: crate::raytracer::Furnace,
     /// Horde réduite à n instances (l'oracle brute force ne peut pas
     /// avaler la horde entière dans le délai GPU de Windows).
     pub instance_limit: Option<usize>,
@@ -63,7 +66,7 @@ pub fn render_to_rgba(
         OffscreenMode::RayTraced
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
-        OffscreenMode::WhiteFurnace => 64,
+        OffscreenMode::WhiteFurnace | OffscreenMode::SpecularFurnace => 64,
     };
     render_to_rgba_with_spp(gpu, mode, width, height, camera, time_secs, spp)
 }
@@ -92,7 +95,11 @@ pub fn render_to_rgba_with_spp(
             ..Default::default()
         },
         OffscreenMode::WhiteFurnace => OffscreenConfig {
-            furnace: true,
+            furnace: crate::raytracer::Furnace::Diffuse,
+            ..Default::default()
+        },
+        OffscreenMode::SpecularFurnace => OffscreenConfig {
+            furnace: crate::raytracer::Furnace::Specular,
             ..Default::default()
         },
     };
@@ -142,7 +149,8 @@ pub fn render_to_rgba_configured(
         OffscreenMode::RayTraced
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce
-        | OffscreenMode::WhiteFurnace => {
+        | OffscreenMode::WhiteFurnace
+        | OffscreenMode::SpecularFurnace => {
             let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
             raytracer.samples_per_frame = spp;
             raytracer.furnace = config.furnace;

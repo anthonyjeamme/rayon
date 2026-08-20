@@ -512,6 +512,25 @@ pub enum Traversal {
     Hardware,
 }
 
+/// Le test du four : une scène plongée dans un ciel blanc uniforme, sans
+/// autre source. Une surface qui ne perd ni n'invente d'énergie doit y
+/// devenir INVISIBLE — l'image entière est un blanc parfait. C'est la
+/// seule assertion chiffrée qu'on ait sur la justesse du transport de
+/// lumière, et le genre de bug qu'elle attrape produit des images belles
+/// et fausses.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[repr(u32)]
+pub enum Furnace {
+    #[default]
+    Off = 0,
+    /// Tout blanc, Fresnel forcé à zéro : ne teste QUE la couche diffuse.
+    Diffuse = 1,
+    /// L'inverse : aucune couche diffuse, miroir parfait (F0 = 1) à la
+    /// rugosité de chaque matériau. Teste le lobe GGX, que le four
+    /// diffus ne touche jamais puisqu'il annule le Fresnel.
+    Specular = 2,
+}
+
 /// Ce que l'image montre. Les vues autres que `Off` court-circuitent
 /// l'éclairage pour montrer la géométrie ou les matériaux tels quels.
 ///
@@ -656,9 +675,8 @@ pub struct RayTracer {
     /// Échantillons par pixel et par image. 1 en temps réel ; plus pour
     /// les captures et les tests (image plus propre, plus lente).
     pub samples_per_frame: u32,
-    /// Le test du four blanc : scène toute blanche, ciel blanc, pas de
-    /// soleil — l'image doit être un blanc uniforme exact.
-    pub furnace: bool,
+    /// Le test du four blanc — voir [`Furnace`].
+    pub furnace: Furnace,
     /// Ce que l'image montre : le rendu, ou une vue de diagnostic.
     pub debug_view: DebugView,
     /// Le soleil. Éteint par défaut : la scène est une pièce dont le
@@ -1544,7 +1562,7 @@ impl RayTracer {
             order: Vec::new(),
             traversal: Traversal::Hardware,
             samples_per_frame: 1,
-            furnace: false,
+            furnace: Furnace::Off,
             debug_view: DebugView::Off,
             sun_enabled: false,
             frame_index: 0,

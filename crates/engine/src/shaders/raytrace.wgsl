@@ -246,7 +246,7 @@ fn light_dir() -> vec3f {
 }
 
 fn sky_radiance(rd: vec3f) -> vec3f {
-    if u.furnace == 1u {
+    if u.furnace != 0u {
         return vec3f(1.0); // le four : un blanc uniforme, partout
     }
     let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
@@ -301,6 +301,60 @@ fn random_unit(state: ptr<function, u32>) -> vec3f {
     let r = sqrt(max(0.0, 1.0 - z * z));
     let phi = 6.2831853 * rand(state);
     return vec3f(r * cos(phi), r * sin(phi), z);
+}
+
+// ------------------------------------------------------- GGX -----------
+//
+// Le modèle standard de l'industrie pour les surfaces brillantes. L'idée :
+// une surface rugueuse est un champ de micro-miroirs. Trois termes en
+// découlent — la DISTRIBUTION de leurs orientations (D), leur MASQUAGE
+// mutuel (G, les creux se cachent entre eux) et le FRESNEL (F, la part
+// réfléchie selon l'angle).
+//
+// Ce qu'on ne fait PAS ici : tirer une direction au hasard puis évaluer
+// D·G·F. On tire directement dans le lobe, avec la probabilité exacte qui
+// va avec (échantillonnage par importance des normales VISIBLES, Heitz
+// 2018). Deux bénéfices : l'estimateur se réduit à `G2/G1`, et surtout
+// chaque échantillon compte — c'est là que se gagne le bruit.
+
+// Le Fresnel de Schlick : la part réfléchie MONTE en incidence rasante
+// (une table vernie devient miroir quand on la regarde de loin).
+fn fresnel_schlick(f0: f32, cos_theta: f32) -> f32 {
+    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+// Le terme Lambda de Smith : « combien cette direction est-elle masquée
+// par le relief de la micro-surface ». En espace tangent (z = normale).
+fn smith_lambda(v: vec3f, alpha: f32) -> f32 {
+    let cos2 = v.z * v.z;
+    let sin2 = max(1.0 - cos2, 0.0);
+    let tan2 = sin2 / max(cos2, 1e-8);
+    return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
+}
+
+// Tire une micro-normale VISIBLE depuis la direction `ve` (Heitz 2018).
+// Échantillonner les normales visibles plutôt que toutes évite de tirer
+// des micro-facettes tournées à l'opposé, qui seraient rejetées.
+fn sample_ggx_vndf(ve: vec3f, alpha: f32, u1: f32, u2: f32) -> vec3f {
+    // 1. La surface étirée devient une sphère : le problème se simplifie.
+    let vh = normalize(vec3f(alpha * ve.x, alpha * ve.y, ve.z));
+    // 2. Un repère autour de cette direction.
+    let lensq = vh.x * vh.x + vh.y * vh.y;
+    var t1 = vec3f(1.0, 0.0, 0.0);
+    if lensq > 1e-12 {
+        t1 = vec3f(-vh.y, vh.x, 0.0) * inverseSqrt(lensq);
+    }
+    let t2 = cross(vh, t1);
+    // 3. Un point du disque, resserré vers le haut selon l'inclinaison.
+    let r = sqrt(u1);
+    let phi = 6.2831853 * u2;
+    let p1 = r * cos(phi);
+    var p2 = r * sin(phi);
+    let s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * sqrt(max(0.0, 1.0 - p1 * p1)) + s * p2;
+    // 4. Relevé sur l'hémisphère, puis retour à la surface d'origine.
+    let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
+    return normalize(vec3f(alpha * nh.x, alpha * nh.y, max(1e-6, nh.z)));
 }
 
 // Une direction tirée dans le disque solaire (ombres douces).
@@ -743,7 +797,18 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     // Le plafond de rebonds n'est presque jamais atteint : la roulette
     // russe (en bas de boucle) termine les chemins AVANT, sans biais —
     // fini le « 3 rebonds et on coupe » qui assombrissait les intérieurs.
-    let max_bounces = select(8u, 64u, u.furnace == 1u);
+    // Le four SPÉCULAIRE mesure UN rebond, pas un chemin entier : la
+    // question posée à un BRDF est « d'une surface éclairée de partout,
+    // repart-il autant qu'il arrive ? ». Enchaîner les rebonds dans une
+    // pièce fermée composerait la perte de chacun et n'accuserait plus
+    // le lobe mais la longueur du chemin.
+    var max_bounces = select(8u, 64u, u.furnace == 1u);
+    if u.furnace == 2u {
+        max_bounces = 1u;
+    }
+    // Le chemin s'est-il éteint sous la surface ? C'est une perte RÉELLE
+    // du lobe, à ne pas confondre avec un budget de rebonds épuisé.
+    var dead = false;
     // Les lampes sont déjà comptées par l'échantillonnage direct : un
     // rebond DIFFUS qui les touche « par hasard » ne doit pas les recompter
     // (double comptage = énergie inventée). Seuls les rayons dont le
@@ -780,6 +845,12 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         var albedo = hit.albedo;
         if u.furnace == 1u {
             albedo = vec3f(1.0);
+        } else if u.furnace == 2u {
+            // Four SPÉCULAIRE : plus de couche diffuse du tout, et un
+            // miroir parfait (F0 = 1) à la rugosité du matériau touché.
+            // Toute l'énergie doit repartir — ce que le four ordinaire
+            // ne vérifie jamais, puisqu'il met le Fresnel à zéro.
+            albedo = vec3f(0.0);
         }
 
         let p = ro + rd * hit.t;
@@ -795,9 +866,9 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // dessous, ne reçoit que le reste (1 - F).
         var fresnel = 0.0;
         if u.furnace == 0u {
-            let cos_theta = max(dot(-rd, n), 0.0);
-            fresnel = hit.reflectivity
-                + (1.0 - hit.reflectivity) * pow(1.0 - cos_theta, 5.0);
+            fresnel = fresnel_schlick(hit.reflectivity, max(dot(-rd, n), 0.0));
+        } else if u.furnace == 2u {
+            fresnel = 1.0; // four spéculaire : tout passe par le lobe GGX
         }
 
         // Lumière directe, en deux familles de sources (hors four blanc) :
@@ -845,20 +916,55 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // Le rebond : couche spéculaire ou couche diffuse, tirée au sort
         // selon le Fresnel (choisir UN lobe par rebond garde l'énergie
         // juste : en moyenne, chaque lobe reçoit exactement sa part).
-        if rand(state) < fresnel {
-            // Reflet, dépoli selon la rugosité : le miroir parfait se
-            // disperse en un cône d'autant plus large que la surface est
-            // rugueuse. (Approximation simple ; le vrai GGX viendra.)
-            var r = reflect(rd, n);
-            let spread = hit.roughness * hit.roughness;
-            r = normalize(r + spread * random_unit(state));
-            if dot(r, n) < 0.0 {
-                r = normalize(r - 2.0 * dot(r, n) * n); // repassé au-dessus
+        // La probabilité est bornée : à Fresnel très faible, le lobe
+        // spéculaire finirait par n'être jamais visité, et ses reflets
+        // manqueraient purement et simplement.
+        var p_spec = 0.0;
+        if u.furnace == 2u {
+            // Four spéculaire : TOUT passe par le lobe GGX. Sans ce cas
+            // à part, le plancher/plafond du clamp enverrait 5 % des
+            // chemins dans une couche diffuse d'albédo nul — ils
+            // mourraient, et la mesure accuserait GGX d'une perte qui
+            // vient en réalité de la sélection de lobe.
+            p_spec = 1.0;
+        } else if u.furnace == 0u {
+            p_spec = clamp(fresnel, 0.05, 0.95);
+        }
+        if rand(state) < p_spec {
+            // La couche spéculaire, en GGX. On tire une micro-normale
+            // visible, le rayon s'y réfléchit, et l'estimateur se réduit
+            // à G2/G1 — tout le reste (D, la pdf, le cosinus) s'annule
+            // exactement, c'est le cadeau de l'échantillonnage VNDF.
+            let alpha = max(hit.roughness * hit.roughness, 1e-3);
+            let tang = make_tangent(n);
+            let bitan = cross(n, tang);
+            let to_local = mat3x3f(tang, bitan, n);
+            let v = -rd;
+            let vl = vec3f(dot(v, tang), dot(v, bitan), dot(v, n));
+            let hl = sample_ggx_vndf(vl, alpha, rand(state), rand(state));
+            let ll = reflect(-vl, hl);
+            if ll.z <= 0.0 {
+                dead = true; // réfléchi SOUS la surface : le chemin meurt là
+                break;
             }
-            rd = r;
+            // Le Fresnel se prend sur la MICRO-normale, pas sur celle de
+            // la surface : c'est elle que le rayon voit réellement.
+            var f0 = hit.reflectivity;
+            if u.furnace == 2u {
+                f0 = 1.0;
+            }
+            let f_h = fresnel_schlick(f0, max(dot(vl, hl), 0.0));
+            let lam_v = smith_lambda(vl, alpha);
+            let lam_l = smith_lambda(ll, alpha);
+            let g2_over_g1 = (1.0 + lam_v) / (1.0 + lam_v + lam_l);
+            throughput *= f_h * g2_over_g1 / p_spec;
+            rd = normalize(to_local * ll);
             last_bounce_specular = true;
         } else {
-            throughput *= albedo; // mat : la surface absorbe le reste
+            // Couche diffuse. La pondération de couche (1 − F) et la
+            // probabilité de tirage (1 − p_spec) s'annulent quand la
+            // seconde n'est pas bornée — d'où le simple `albedo`.
+            throughput *= albedo * ((1.0 - fresnel) / max(1.0 - p_spec, 1e-4));
             rd = cosine_hemisphere(n, state);
             last_bounce_specular = false;
         }
@@ -867,7 +973,7 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // La roulette russe : un chemin est tué au hasard — et les
         // survivants amplifiés d'autant. L'espérance est EXACTE : on coupe
         // le calcul sans perdre d'énergie, en ajoutant un peu de variance.
-        if u.furnace == 1u {
+        if u.furnace != 0u {
             // Four blanc : survie fixe élevée après 8 rebonds.
             if bounce >= 8u {
                 if rand(state) > 0.95 {
@@ -891,6 +997,11 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             }
             throughput /= p_survive;
         }
+    }
+    if u.furnace == 2u && !dead {
+        // Après l'unique rebond mesuré, le ciel blanc uniforme. Ce qui
+        // reste dans `throughput` EST le rendement du lobe : 1 = parfait.
+        radiance += throughput;
     }
     return radiance;
 }
@@ -1153,6 +1264,6 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // bruit de la roulette russe oscille autour de 1.0, et un clamp à 1.0
     // couperait sa moitié haute — perte d'énergie fantôme dans la mesure
     // elle-même. À 0.5, rien n'écrête ; le test re-multiplie par 2.
-    let out = select(tonemap(mean), clamp(mean * 0.5, vec3f(0.0), vec3f(1.0)), u.furnace == 1u);
+    let out = select(tonemap(mean), clamp(mean * 0.5, vec3f(0.0), vec3f(1.0)), u.furnace != 0u);
     textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(out, 1.0));
 }

@@ -78,6 +78,69 @@ fn white_furnace() {
     );
 }
 
+/// Le four blanc SPÉCULAIRE : le même principe, mais sur la couche
+/// brillante — celle que le four ordinaire ne regarde jamais, puisqu'il
+/// met le Fresnel à zéro. Ici : plus de diffus du tout, miroir parfait
+/// (F0 = 1), et chaque matériau garde SA rugosité — la scène en couvre
+/// toute la plage, du cube presque poli (0,08) au mur de briques (0,85).
+///
+/// Attention à ce que ce test dit, et à ce qu'il ne dit PAS : GGX à
+/// simple diffusion perd de l'énergie quand la surface est rugueuse,
+/// parce qu'un rayon qui rebondit d'une micro-facette à l'autre n'est
+/// compté qu'une fois. C'est une limite CONNUE du modèle (la compenser
+/// demande un terme de multi-diffusion, à la Kulla-Conty). La borne
+/// basse tolère donc cette perte ; la borne haute, elle, reste serrée —
+/// inventer de l'énergie n'a aucune excuse.
+#[test]
+fn specular_furnace() {
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let pixels = render_to_rgba(
+        &gpu,
+        OffscreenMode::SpecularFurnace,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+    )
+    .expect("rendu four spéculaire");
+
+    let srgb_to_linear = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut sum = 0.0f64;
+    let mut count = 0usize;
+    for px in pixels.chunks_exact(4) {
+        sum += (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2])) / 3.0;
+        count += 1;
+    }
+    let mean = 2.0 * sum / count as f64; // le shader écrit à mi-échelle
+    eprintln!("four spéculaire : rendement moyen du lobe = {mean:.4}");
+
+    assert!(
+        mean <= 1.03,
+        "four spéculaire : luminance moyenne {mean:.4} — le lobe GGX INVENTE \
+         de l'énergie (pdf ou terme de masquage faux)"
+    );
+    // Borne basse lâche, et assumée : la scène est dominée par des
+    // surfaces très rugueuses (0,85 pour le mur, 0,55 pour les
+    // personnages), où GGX simple diffusion perd beaucoup. Vérifié en
+    // forçant la rugosité à 0,1 : la mesure remonte alors au-dessus de
+    // 0,80, ce qui prouve que le lobe lui-même est juste et que la perte
+    // vient bien du modèle, pas du code. Elle se resserrera le jour où
+    // la multi-diffusion sera compensée.
+    assert!(
+        mean >= 0.55,
+        "four spéculaire : luminance moyenne {mean:.4} — au-delà même de la \
+         perte connue de GGX simple diffusion ; le lobe perd de l'énergie"
+    );
+}
+
 // Très petite image, 1 échantillon : le brute force teste TOUS les
 // triangles (~430k avec la horde cuite) pour CHAQUE rayon — au-delà,
 // Windows tue le GPU (TDR, ~2 s par commande).
@@ -105,7 +168,7 @@ fn bvh_matches_brute_force() {
             1,
             engine::offscreen::OffscreenConfig {
                 traversal: Some(traversal),
-                furnace: false,
+                furnace: Default::default(),
                 // 2 instances : une de CHAQUE espèce (la grille alterne) —
                 // le cuisson multi-espèces est couverte par l'oracle.
                 instance_limit: Some(2),
