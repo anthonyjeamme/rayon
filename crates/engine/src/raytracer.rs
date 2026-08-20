@@ -1949,10 +1949,16 @@ impl RayTracer {
         // Recrée aussi l'accumulateur — donc repart l'échantillonnage.
         // Correct : si la capacité a bougé, la scène envoyée au GPU a
         // changé de forme, l'accumulation précédente était caduque.
-        // DLSS lâché comme dans resize() : il tient des vues sur les
-        // textures qu'on va recréer (l'appelant le réactive s'il y tient
-        // — en pratique, on ne grandit qu'en mode oracle, sans DLSS).
-        self.dlss = None;
+        // DLSS SURVIT à cette recréation : contrairement à resize(), la
+        // résolution ne bouge pas, et DLSS ne retient aucune de nos
+        // textures — elles lui sont repassées à chaque évaluation. Le
+        // lâcher ici plantait le viewer à la première frontière de chunk
+        // (dlss_this_frame déjà décidé, unwrap sur un None trois lignes
+        // plus bas) — un crash que les tests, sans DLSS, ne voyaient pas.
+        // On lui demande juste d'oublier son historique temporel.
+        if let Some(state) = &mut self.dlss {
+            state.reset_history = true;
+        }
         self.rebuild_size_dependent(device);
     }
 
