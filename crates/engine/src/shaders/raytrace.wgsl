@@ -77,8 +77,15 @@ struct Sphere {
 
 struct Triangle {
     v0: vec3f,
+    _pad0: f32,
     v1: vec3f,
+    // Couche du RELIEF (normal map) + 1 ; 0 = surface lisse. Logée dans
+    // le rembourrage du vec3 qui précède — un vec3 coûte 16 octets de
+    // toute façon, autant s'en servir.
+    normal_tex: f32,
     v2: vec3f,
+    // Couche de la carte de RUGOSITÉ + 1 ; 0 = `roughness` uniforme.
+    rough_tex: f32,
     n0: vec3f,
     n1: vec3f,
     n2: vec3f,
@@ -158,6 +165,9 @@ struct TrianglePos {
 // par couche) et son échantillonneur. Chaque triangle annonce ses couches.
 @group(0) @binding(16) var base_tex: texture_2d_array<f32>;
 @group(0) @binding(17) var base_sampler: sampler;
+// LES MÊMES octets, lus en linéaire : relief et rugosité ne sont pas des
+// couleurs, les passer par le décodeur gamma tordrait le résultat.
+@group(0) @binding(19) var data_tex: texture_2d_array<f32>;
 
 // La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
 // les cœurs RT de la carte. Même question, même réponse que notre BVH
@@ -184,6 +194,9 @@ const SUN_ANGULAR_RADIUS: f32 = 0.06;
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
 const EMISSIVE_BOOST: f32 = 1.5;
 
+// Force du relief : 1.0 = la carte telle quelle.
+const NORMAL_STRENGTH: f32 = 3.0;
+
 // La couche de texture d'un triangle, depuis son numéro STOCKÉ EN FLOTTANT
 // (couche + 1, 0 = aucune). `round` avant la soustraction, jamais
 // `u32(x - 0.5)` : cette écriture-là décale d'une couche entière — un
@@ -191,6 +204,37 @@ const EMISSIVE_BOOST: f32 = 1.5;
 // vaut exactement 1.0, 2.0… mais on ne parie pas là-dessus.
 fn tex_layer(slot: f32) -> u32 {
     return u32(max(round(slot), 1.0)) - 1u;
+}
+
+// Le RELIEF (normal mapping) : la texture stocke, en chaque point, la
+// direction de la surface — non pas dans le monde, mais dans le repère
+// de la TEXTURE (« tangent space »). Il faut donc fabriquer ce repère :
+// deux axes couchés sur le triangle, alignés sur les axes U et V de la
+// texture, plus la normale géométrique. On y transporte la normale lue,
+// et une brique plate se met à accrocher la lumière comme une vraie.
+//
+// La tangente se déduit des UV : on cherche la combinaison des arêtes du
+// triangle qui fait avancer U sans faire bouger V.
+fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f) -> vec3f {
+    let e1 = tri.v1 - tri.v0;
+    let e2 = tri.v2 - tri.v0;
+    let d1 = tri.uv1 - tri.uv0;
+    let d2 = tri.uv2 - tri.uv0;
+    let det = d1.x * d2.y - d2.x * d1.y;
+    if abs(det) < 1e-12 {
+        return n; // UV dégénérés : pas de repère, pas de relief
+    }
+    var t = (e1 * d2.y - e2 * d1.y) / det;
+    // Gram-Schmidt : la tangente doit être perpendiculaire à la normale.
+    t = normalize(t - n * dot(n, t));
+    let b = cross(n, t);
+
+    let layer = tex_layer(tri.normal_tex);
+    // La carte encode [-1,1] dans [0,1] : on déplie. Ces cartes ne
+    // s'écartent du plat que sur les JOINTS — coucher davantage les deux
+    // axes tangents creuse le relief sans toucher la géométrie.
+    let m = textureSampleLevel(data_tex, base_sampler, uv, layer, 0.0).xyz * 2.0 - 1.0;
+    return normalize(t * m.x * NORMAL_STRENGTH + b * m.y * NORMAL_STRENGTH + n * m.z);
 }
 
 fn light_dir() -> vec3f {
@@ -450,6 +494,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 glow = EMISSIVE_BOOST
                     * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
             }
+            // Le relief est calculé dans le repère du triangle : pour une
+            // instance, c'est le repère LOCAL — d'où la rotation ensuite.
+            if tri.normal_tex > 0.5 {
+                n = apply_normal_map(tri, n, uv);
+            }
+            var roughness = tri.roughness;
+            if tri.rough_tex > 0.5 {
+                roughness *= textureSampleLevel(
+                    data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
+            }
 
             best.ok = true;
             best.t = hit.t;
@@ -457,7 +511,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = n;
             best.albedo = albedo;
             best.reflectivity = tri.reflectivity;
-            best.roughness = tri.roughness;
+            best.roughness = roughness;
             best.emission = tri.emission;
             best.glow = glow;
             best.prev_pos = prev_pos;
@@ -559,9 +613,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
         }
+        if tri.normal_tex > 0.5 {
+            best.normal = apply_normal_map(tri, best.normal, uv);
+        }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
         best.roughness = tri.roughness;
+        if tri.rough_tex > 0.5 {
+            best.roughness *= textureSampleLevel(
+                data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
+        }
         best.emission = tri.emission;
         let prev = prev_triangles[u32(best.tri)];
         best.prev_pos = prev.v0 * w0 + prev.v1 * best.bu + prev.v2 * best.bv;

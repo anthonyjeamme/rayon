@@ -38,9 +38,14 @@ pub struct Triangle {
     /// se déforme (l'ondulation du tore). Le shader ne le lit jamais.
     pub deformable: f32,
     pub v1: [f32; 3],
-    _pad1: f32,
+    /// Un `vec3` occupe 16 octets sur GPU : les 4 qui suivent chaque
+    /// sommet seraient perdus. On y loge les deux cartes restantes plutôt
+    /// que d'allonger un struct que la traversée lit des millions de fois.
+    /// Couche du RELIEF (normal map) + 1 ; 0 = surface lisse.
+    pub normal_tex: f32,
     pub v2: [f32; 3],
-    _pad2: f32,
+    /// Couche de la carte de RUGOSITÉ + 1 ; 0 = `roughness` uniforme.
+    pub rough_tex: f32,
     /// Normales PAR SOMMET : le shader les interpole sur la surface du
     /// triangle (« smooth shading »). C'est ce qui fait paraître ronde
     /// une surface faite de facettes plates — sans ça, chaque facette a
@@ -88,9 +93,9 @@ impl Triangle {
             v0: v0.to_array(),
             deformable: deformable as u32 as f32,
             v1: v1.to_array(),
-            _pad1: 0.0,
+            normal_tex: 0.0,
             v2: v2.to_array(),
-            _pad2: 0.0,
+            rough_tex: 0.0,
             n0: n0.to_array(),
             _pad3: 0.0,
             n1: n1.to_array(),
@@ -230,27 +235,68 @@ pub fn demo_lights() -> Vec<QuadLight> {
 /// damier (le plan), murs colorés, plafond, OUVERTE côté caméra — plus le
 /// cube fidèle au poste et la géométrie visible des lampes.
 /// (Le personnage animé, lui, vit dans [`crate::skinned`].)
-pub fn demo_triangles() -> Vec<Triangle> {
+/// Les couches du mur de briques dans le tableau de textures (numéro + 1,
+/// 0 = carte absente). Un vrai matériau PBR : la couleur ne fait qu'un
+/// tiers du travail, le relief et la rugosité font le reste.
+#[derive(Clone, Copy, Default)]
+pub struct BrickMaps {
+    pub base: f32,
+    pub normal: f32,
+    pub roughness: f32,
+}
+
+pub fn demo_triangles(brick: BrickMaps) -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
     // Un rectangle mural, découpé en grille 8×8 : des triangles géants
     // (murs entiers) donnent des boîtes de BVH énormes que chaque rayon
     // de la pièce doit visiter — les découper resserre l'arbre.
-    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3]| {
+    // `tile` : taille en mètres d'une répétition de la texture (0 = mur
+    // uni, sans texture).
+    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3], tile: f32| {
         const N: u32 = 8;
+        // Les UV suivent les arêtes du quad, en unités MONDE : le motif
+        // garde la même taille sur tous les murs, quelle que soit la leur.
+        let (span1, span2) = (e1.length(), e2.length());
         for i in 0..N {
             for j in 0..N {
-                let o = corner
-                    + e1 * (i as f32 / N as f32)
-                    + e2 * (j as f32 / N as f32);
+                let (fi, fj) = (i as f32 / N as f32, j as f32 / N as f32);
+                let o = corner + e1 * fi + e2 * fj;
                 let (a, b, c, d) = (
                     o,
                     o + e1 / N as f32,
                     o + e1 / N as f32 + e2 / N as f32,
                     o + e2 / N as f32,
                 );
-                triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
-                triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
+                if tile <= 0.0 {
+                    triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
+                    triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
+                    continue;
+                }
+                let step = 1.0 / N as f32;
+                let uv = |du: f32, dv: f32| {
+                    [
+                        (fi + du) * span1 / tile,
+                        (fj + dv) * span2 / tile,
+                    ]
+                };
+                let (uva, uvb, uvc, uvd) = (
+                    uv(0.0, 0.0),
+                    uv(step, 0.0),
+                    uv(step, step),
+                    uv(0.0, step),
+                );
+                for (t0, t1, t2, ta, tb, tc) in
+                    [(a, b, c, uva, uvb, uvc), (a, c, d, uva, uvc, uvd)]
+                {
+                    let mut t = Triangle::flat(t0, t1, t2, albedo, 0.0)
+                        .with_uvs(ta, tb, tc)
+                        .with_roughness(0.85);
+                    t.textured = brick.base;
+                    t.normal_tex = brick.normal;
+                    t.rough_tex = brick.roughness;
+                    triangles.push(t);
+                }
             }
         }
     };
@@ -259,26 +305,31 @@ pub fn demo_triangles() -> Vec<Triangle> {
     // derrière la caméra (z = 5). C'est la lumière INDIRECTE qui peint
     // ici : le mur rouge teinte tout ce qui s'en approche, le vert aussi.
     let (x0, x1, y1, z0, z1) = (-3.0f32, 3.0f32, 3.2f32, -2.5f32, 5.0f32);
-    // Mur gauche, rouge.
+    // Mur gauche, rouge — uni, c'est lui qui teinte l'indirect.
     quad(
         Vec3::new(x0, -1.0, z0),
         Vec3::new(0.0, y1 + 1.0, 0.0),
         Vec3::new(0.0, 0.0, z1 - z0),
         [0.70, 0.10, 0.08],
+        0.0,
     );
-    // Mur droit, vert.
+    // Mur droit, vert — uni lui aussi.
     quad(
         Vec3::new(x1, -1.0, z0),
         Vec3::new(0.0, 0.0, z1 - z0),
         Vec3::new(0.0, y1 + 1.0, 0.0),
         [0.10, 0.55, 0.16],
+        0.0,
     );
-    // Mur du fond, neutre.
+    // Mur du fond : les BRIQUES. Albédo blanc — la couleur vient de la
+    // texture, le relief de la normal map, le grain de la carte de
+    // rugosité. Une répétition tous les 1,2 m (des briques de ~20 cm).
     quad(
         Vec3::new(x0, -1.0, z0),
         Vec3::new(x1 - x0, 0.0, 0.0),
         Vec3::new(0.0, y1 + 1.0, 0.0),
-        [0.72, 0.70, 0.66],
+        [1.0, 1.0, 1.0],
+        2.2,
     );
     // Plafond, neutre.
     quad(
@@ -286,6 +337,7 @@ pub fn demo_triangles() -> Vec<Triangle> {
         Vec3::new(0.0, 0.0, z1 - z0),
         Vec3::new(x1 - x0, 0.0, 0.0),
         [0.75, 0.73, 0.70],
+        0.0,
     );
 
     // Le cube, déplacé à l'intérieur de la pièce : un plastique brillant
@@ -501,6 +553,8 @@ pub struct RayTracer {
     prev_camera: Option<(Vec3, Vec3, Vec3, Vec3, f32, f32)>,
     sampler: wgpu::Sampler,
     base_color_view: wgpu::TextureView,
+    /// La même texture, lue en linéaire : relief et rugosité.
+    data_view: wgpu::TextureView,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -564,7 +618,7 @@ impl RayTracer {
                 usage: wgpu::BufferUsages::STORAGE,
             },
         );
-        let static_triangles = demo_triangles();
+        // (le décor est construit plus bas, une fois les cartes chargées)
         // Les modèles de l'utilisateur, trop lourds pour git : chargés
         // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
         // Espace LOCAL (pieds à l'origine) : ce sont les instances du
@@ -635,6 +689,41 @@ impl RayTracer {
                 .collect();
         }
 
+        // Les cartes du mur de briques : couleur, RELIEF (normal map) et
+        // rugosité. Les deux dernières ne sont PAS des couleurs mais des
+        // données — d'où la seconde vue linéaire du tableau, plus bas.
+        let mut load_map = |file: &str| -> f32 {
+            let path = format!("{root}bricks_wall/bricks_wall_07_{file}_2k.png");
+            match image::open(&path) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let (w, h) = rgba.dimensions();
+                    let resized = if (w, h) == (TEXTURE_DIM, TEXTURE_DIM) {
+                        rgba
+                    } else {
+                        image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    };
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("carte {file} du mur de briques absente — mur uni");
+                    0.0
+                }
+            }
+        };
+        // normal_gl : convention OpenGL (Y vers le haut), celle du shader.
+        let brick = BrickMaps {
+            base: load_map("baseColor"),
+            normal: load_map("normal_gl"),
+            roughness: load_map("roughness"),
+        };
+
         // La horde : une grille d'instances dans la pièce, les espèces en
         // alternance, chacune sa position et son orientation. La GÉOMÉTRIE
         // n'existe qu'une fois par espèce — le TLAS duplique, gratuitement.
@@ -655,6 +744,7 @@ impl RayTracer {
             }
         }
 
+        let static_triangles = demo_triangles(brick);
         let static_count = static_triangles.len();
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Deux tailles de scène selon la voie : groupée [statique |
@@ -683,11 +773,14 @@ impl RayTracer {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            // Les textures d'albedo sont encodées sRGB : le GPU décode en
-            // linéaire à l'échantillonnage, gratuitement.
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            // Stockage LINÉAIRE, avec une seconde vue sRGB : les mêmes
+            // octets se lisent des deux façons. Une couleur est encodée
+            // sRGB (le GPU la décode en linéaire, gratuitement) ; une
+            // normal map ou une carte de rugosité sont des DONNÉES —
+            // les passer par le décodeur gamma tordrait le relief.
+            format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
         });
         if layers.is_empty() {
             queue.write_texture(
@@ -731,8 +824,16 @@ impl RayTracer {
             );
         }
         drop(layers);
+        // Deux lectures des mêmes octets : sRGB pour les couleurs,
+        // linéaire pour les cartes de données (relief, rugosité).
         let base_color_view = texture_array.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
+            format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            ..Default::default()
+        });
+        let data_view = texture_array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
             ..Default::default()
         });
         let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1146,6 +1247,17 @@ impl RayTracer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // 19 : les MÊMES octets, lus en linéaire (relief, rugosité).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 19,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1263,6 +1375,7 @@ impl RayTracer {
             &bvh_buffer,
             &tlas,
             &base_color_view,
+            &data_view,
             &base_sampler,
             &sampler,
             width,
@@ -1303,6 +1416,7 @@ impl RayTracer {
             prev_camera: None,
             sampler,
             base_color_view,
+            data_view,
             base_sampler,
             compute_layout,
             blit_layout,
@@ -1332,6 +1446,7 @@ impl RayTracer {
         bvh_buffer: &wgpu::Buffer,
         tlas: &wgpu::Tlas,
         base_color_view: &wgpu::TextureView,
+        data_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -1477,6 +1592,10 @@ impl RayTracer {
                     binding: 18,
                     resource: wgpu::BindingResource::AccelerationStructure(tlas),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 19,
+                    resource: wgpu::BindingResource::TextureView(data_view),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1520,6 +1639,7 @@ impl RayTracer {
             &self.bvh_buffer,
             &self.tlas,
             &self.base_color_view,
+            &self.data_view,
             &self.base_sampler,
             &self.sampler,
             self.width,
