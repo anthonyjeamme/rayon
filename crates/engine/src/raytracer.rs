@@ -246,25 +246,34 @@ pub struct BrickMaps {
 }
 
 /// Finesse de la grille du mur déplacé, en sommets par mètre. C'est LE
-/// curseur du displacement : il achète de la netteté avec du temps GPU.
-/// Mesuré sur la scène complète en 2560×1417 (RTX 3060) :
+/// curseur coûteux du displacement, et il a un plancher : un joint plus
+/// FIN que la maille ne peut pas être creusé, quelle que soit
+/// l'amplitude. À 25 sommets/m (un point tous les 4 cm) la grille
+/// enjambait des joints de 2 cm — le mur paraissait plat malgré tout le
+/// relief demandé. Mesuré sur la scène complète en 2560×1417 (RTX 3060) :
 ///
-/// | sommets/m | triangles | fps  |
-/// |-----------|-----------|------|
-/// | mur plat  |     3 264 | 48,6 |
-/// | 25        |    31 500 | 44,9 |
-/// | 50        |   126 000 | 33,8 |
-///
-/// 25 est le bon point : le relief est visuellement identique à 50, pour
-/// un quart des triangles. Le coût n'est PAS nul — le mur du fond occupe
-/// une grande part de l'écran et récolte beaucoup de rayons indirects,
-/// même si son BLAS, lui, n'est construit qu'une fois au démarrage.
-const WALL_VERTICES_PER_METER: f32 = 25.0;
+/// | sommets/m | triangles | fps  | relief   |
+/// |-----------|-----------|------|----------|
+/// | mur plat  |     3 264 | 48,6 | aucun    |
+/// | 25        |    31 500 | 44,9 | invisible|
+/// | 40        |    80 640 | 37,5 | franc    |
+/// | 60        |   181 440 | 31,7 | idem 40  |
+const WALL_VERTICES_PER_METER: f32 = 40.0;
 /// Profondeur du creux des joints, en mètres.
-const WALL_RELIEF: f32 = 0.035;
+const WALL_RELIEF: f32 = 0.06;
 
-/// Taille en mètres d'une répétition du motif de briques.
-const WALL_TILE: f32 = 2.2;
+/// Taille en mètres d'une répétition du motif de briques. Plus la tuile
+/// est grande, plus les joints sont LARGES en mètres — donc plus la
+/// grille arrive à les creuser sans devenir absurdement fine.
+const WALL_TILE: f32 = 3.2;
+
+/// Plage de hauteurs étirée sur toute l'amplitude (voir `displace`).
+/// Cette carte-ci n'utilise en fait que [0,45 ; 0,85] — mesuré, pas
+/// deviné : 0 % de ses texels sont hors de cette bande. Prise telle
+/// quelle, la moitié de l'amplitude serait dépensée dans du vide. On
+/// resserre un peu plus bas que 0,85 pour que les joints (les valeurs
+/// autour de 0,5) plongent vraiment au fond.
+const WALL_HEIGHT_RANGE: (f32, f32) = (0.45, 0.80);
 
 pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> Vec<Triangle> {
     let mut triangles = Vec::new();
@@ -330,6 +339,7 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
         tile: WALL_TILE,
         amplitude: WALL_RELIEF,
         vertices_per_meter: WALL_VERTICES_PER_METER,
+        range: WALL_HEIGHT_RANGE,
         height,
     });
     log::info!(

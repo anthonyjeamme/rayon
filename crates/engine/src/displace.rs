@@ -115,6 +115,15 @@ pub struct Displacement<'a> {
     /// il achète de la netteté avec de la mémoire et du temps de
     /// construction du BVH.
     pub vertices_per_meter: f32,
+    /// Plage de hauteurs à étirer sur toute l'amplitude, sous la forme
+    /// (bas, haut). `(0.0, 1.0)` prend la carte telle quelle.
+    ///
+    /// C'est le curseur GRATUIT, et souvent le plus utile. Une carte de
+    /// briques passe l'essentiel de sa dynamique à décrire de légères
+    /// différences de niveau entre briques ; les joints, eux, n'occupent
+    /// qu'une fine bande sombre. Resserrer la plage sur cette bande
+    /// creuse franchement les joints sans un triangle de plus.
+    pub range: (f32, f32),
     pub height: &'a HeightMap,
 }
 
@@ -131,6 +140,14 @@ impl DisplacedSurface {
     pub fn triangle_count(&self) -> usize {
         self.indices.len() / 3
     }
+}
+
+/// Étire la plage (bas, haut) sur [0, 1] et coupe ce qui déborde.
+fn remap(h: f32, (lo, hi): (f32, f32)) -> f32 {
+    if (hi - lo).abs() < 1e-6 {
+        return h;
+    }
+    ((h - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
 /// Fabrique la géométrie déplacée.
@@ -156,7 +173,7 @@ pub fn displace(cmd: &Displacement) -> DisplacedSurface {
             // Les UV sont en unités MONDE divisées par la taille de
             // tuile : le motif garde sa taille réelle quel que soit le mur.
             let uv = [fu * span_u / cmd.tile, fv * span_v / cmd.tile];
-            let h = cmd.height.sample(uv[0], uv[1]);
+            let h = remap(cmd.height.sample(uv[0], uv[1]), cmd.range);
             let base = cmd.corner + cmd.edge_u * fu + cmd.edge_v * fv;
             // h = 1 : la surface d'origine. h = 0 : creusé à fond.
             positions.push(base + plane_normal * ((h - 1.0) * cmd.amplitude));
@@ -211,6 +228,7 @@ mod tests {
             tile: 1.0,
             amplitude: 0.1,
             vertices_per_meter: 4.0,
+            range: (0.0, 1.0),
             height,
         }
     }
@@ -294,6 +312,34 @@ mod tests {
             n.x
         );
         assert!(n.z > 0.0, "la normale doit rester tournée vers la pièce");
+    }
+
+    /// Resserrer la plage doit CREUSER davantage : tout ce qui est sous
+    /// le bas de la plage tombe au fond, tout ce qui est au-dessus du
+    /// haut remonte à la surface.
+    #[test]
+    fn la_plage_accentue_le_relief() {
+        // Deux niveaux : 0,4 (un « joint ») et 0,9 (une « brique »).
+        let h = HeightMap::new(2, 1, vec![0.4, 0.9]).unwrap();
+        let profondeur = |range| {
+            let s = displace(&Displacement {
+                tile: 1.0,
+                vertices_per_meter: 16.0,
+                range,
+                ..flat_cmd(&h)
+            });
+            let min = s.positions.iter().map(|p| p.z).fold(f32::MAX, f32::min);
+            let max = s.positions.iter().map(|p| p.z).fold(f32::MIN, f32::max);
+            max - min
+        };
+        let brute = profondeur((0.0, 1.0));
+        let accentuee = profondeur((0.4, 0.9));
+        assert!(
+            accentuee > brute * 1.5,
+            "la plage resserrée devrait creuser bien plus : {accentuee} contre {brute}"
+        );
+        // Et elle ne doit toujours pas déborder de l'amplitude.
+        assert!(accentuee <= 0.1 + 1e-6);
     }
 
     /// L'échantillonnage bilinéaire lit bien AU CENTRE des texels et
