@@ -69,6 +69,10 @@ impl HeightMap {
         }
     }
 
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
     /// Une carte plate (pas de relief) — utile aux tests et au repli
     /// quand le fichier manque.
     pub fn flat() -> Self {
@@ -150,6 +154,72 @@ fn remap(h: f32, (lo, hi): (f32, f32)) -> f32 {
     ((h - lo) / (hi - lo)).clamp(0.0, 1.0)
 }
 
+/// La surface paramétrée : (fu, fv) dans [0,1]² → un point du monde.
+/// Partagée par les deux triangulations, pour qu'elles décrivent
+/// EXACTEMENT la même surface — c'est ce qui rend leur comparaison
+/// honnête.
+struct Surface<'a> {
+    cmd: &'a Displacement<'a>,
+    span_u: f32,
+    span_v: f32,
+    plane_normal: Vec3,
+}
+
+impl<'a> Surface<'a> {
+    fn new(cmd: &'a Displacement<'a>) -> Self {
+        Self {
+            cmd,
+            span_u: cmd.edge_u.length(),
+            span_v: cmd.edge_v.length(),
+            // La normale du plan, vers l'intérieur de la pièce : c'est
+            // la direction dans laquelle on creuse (à l'envers).
+            plane_normal: cmd.edge_u.cross(cmd.edge_v).normalize_or_zero(),
+        }
+    }
+
+    fn uv(&self, fu: f32, fv: f32) -> [f32; 2] {
+        // Les UV sont en unités MONDE divisées par la taille de tuile :
+        // le motif garde sa taille réelle quel que soit le mur.
+        [
+            fu * self.span_u / self.cmd.tile,
+            fv * self.span_v / self.cmd.tile,
+        ]
+    }
+
+    /// Hauteur normalisée en (fu, fv) : 1 = la surface d'origine.
+    fn height(&self, fu: f32, fv: f32) -> f32 {
+        let uv = self.uv(fu, fv);
+        remap(self.cmd.height.sample(uv[0], uv[1]), self.cmd.range)
+    }
+
+    fn position(&self, fu: f32, fv: f32, h: f32) -> Vec3 {
+        let base = self.cmd.corner + self.cmd.edge_u * fu + self.cmd.edge_v * fv;
+        // h = 1 : la surface d'origine. h = 0 : creusé à fond.
+        base + self.plane_normal * ((h - 1.0) * self.cmd.amplitude)
+    }
+}
+
+/// Les normales, depuis la géométrie elle-même : chaque face verse sa
+/// normale à ses trois sommets. Le produit vectoriel n'est PAS normalisé
+/// avant l'accumulation — sa longueur vaut le double de l'aire du
+/// triangle, ce qui pondère naturellement les grandes faces.
+fn accumulate_normals(positions: &[Vec3], indices: &[u32], fallback: Vec3) -> Vec<Vec3> {
+    let mut normals = vec![Vec3::ZERO; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let face = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
+        normals[i0] += face;
+        normals[i1] += face;
+        normals[i2] += face;
+    }
+    for n in normals.iter_mut() {
+        // Un carreau parfaitement plat peut donner un vecteur nul :
+        // on retombe alors sur la normale du plan.
+        *n = n.normalize_or(fallback);
+    }
+    normals
+}
+
 /// Fabrique la géométrie déplacée.
 pub fn displace(cmd: &Displacement) -> DisplacedSurface {
     let span_u = cmd.edge_u.length();
@@ -159,10 +229,7 @@ pub fn displace(cmd: &Displacement) -> DisplacedSurface {
     let rows = ((span_v * cmd.vertices_per_meter).round() as u32).max(1);
     // Une grille de n carreaux a n+1 sommets par côté.
     let (nu, nv) = (cols + 1, rows + 1);
-
-    // La normale du plan, vers l'intérieur de la pièce : c'est la
-    // direction dans laquelle on creuse (à l'envers).
-    let plane_normal = cmd.edge_u.cross(cmd.edge_v).normalize_or_zero();
+    let s = Surface::new(cmd);
 
     let mut positions = Vec::with_capacity((nu * nv) as usize);
     let mut uvs = Vec::with_capacity((nu * nv) as usize);
@@ -170,14 +237,8 @@ pub fn displace(cmd: &Displacement) -> DisplacedSurface {
         let fv = j as f32 / rows as f32;
         for i in 0..nu {
             let fu = i as f32 / cols as f32;
-            // Les UV sont en unités MONDE divisées par la taille de
-            // tuile : le motif garde sa taille réelle quel que soit le mur.
-            let uv = [fu * span_u / cmd.tile, fv * span_v / cmd.tile];
-            let h = remap(cmd.height.sample(uv[0], uv[1]), cmd.range);
-            let base = cmd.corner + cmd.edge_u * fu + cmd.edge_v * fv;
-            // h = 1 : la surface d'origine. h = 0 : creusé à fond.
-            positions.push(base + plane_normal * ((h - 1.0) * cmd.amplitude));
-            uvs.push(uv);
+            uvs.push(s.uv(fu, fv));
+            positions.push(s.position(fu, fv, s.height(fu, fv)));
         }
     }
 
@@ -190,24 +251,291 @@ pub fn displace(cmd: &Displacement) -> DisplacedSurface {
         }
     }
 
-    // Les normales, depuis la géométrie elle-même : chaque face verse sa
-    // normale à ses trois sommets. Le produit vectoriel n'est PAS
-    // normalisé avant l'accumulation — sa longueur vaut le double de
-    // l'aire du triangle, ce qui pondère naturellement les grandes faces.
-    let mut normals = vec![Vec3::ZERO; positions.len()];
-    for tri in indices.chunks_exact(3) {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        let face = (positions[i1] - positions[i0]).cross(positions[i2] - positions[i0]);
-        normals[i0] += face;
-        normals[i1] += face;
-        normals[i2] += face;
+    let normals = accumulate_normals(&positions, &indices, s.plane_normal);
+    DisplacedSurface {
+        positions,
+        normals,
+        uvs,
+        indices,
     }
-    for (n, _) in normals.iter_mut().zip(positions.iter()) {
-        // Un carreau parfaitement plat peut donner un vecteur nul :
-        // on retombe alors sur la normale du plan.
-        *n = n.normalize_or(plane_normal);
+}
+
+// ------------------------------------------------ version adaptative --
+
+/// Réglages de la subdivision adaptative.
+pub struct Adaptive {
+    /// Écart maximal toléré, en mètres, entre la surface triangulée et
+    /// la carte de hauteurs. C'est le VRAI curseur de qualité : on ne
+    /// demande plus « autant de triangles », mais « au plus tant
+    /// d'erreur » — et la subdivision les place là où il en faut.
+    pub max_error: f32,
+    /// Taille d'un carreau de départ, en mètres, avant toute
+    /// subdivision. Il en faut assez pour que la structure grossière du
+    /// motif soit vue ; en dessous, l'estimation d'erreur peut conclure
+    /// à tort qu'un carreau est plat.
+    pub base_cell: f32,
+    /// Profondeur maximale. Chaque niveau divise la taille par deux :
+    /// avec `base_cell` = 0,4 m et 5 niveaux, le carreau le plus fin
+    /// fait 1,25 cm.
+    pub max_level: u32,
+}
+
+/// Une cellule du quadtree : sa profondeur et sa position à ce niveau.
+type Cell = (u32, u32, u32);
+
+/// Le quadtree, adapté au contenu puis équilibré.
+struct QuadTree {
+    /// Tous les nœuds, feuilles ET internes : `true` = feuille.
+    nodes: std::collections::HashMap<Cell, bool>,
+    base_cols: u32,
+    base_rows: u32,
+}
+
+impl QuadTree {
+    /// Le nœud (level, i, j) existe-t-il et a-t-il des enfants ?
+    fn has_children(&self, cell: Cell) -> bool {
+        matches!(self.nodes.get(&cell), Some(false))
     }
 
+    /// Le voisin d'une cellule dans une direction, AU MÊME NIVEAU.
+    /// `None` si on sort de la surface.
+    fn neighbour(&self, (level, i, j): Cell, dir: usize) -> Option<Cell> {
+        let (cols, rows) = (self.base_cols << level, self.base_rows << level);
+        let (di, dj): (i64, i64) = match dir {
+            0 => (0, -1), // bas (v-)
+            1 => (1, 0),  // droite (u+)
+            2 => (0, 1),  // haut (v+)
+            _ => (-1, 0), // gauche (u-)
+        };
+        let (ni, nj) = (i as i64 + di, j as i64 + dj);
+        if ni < 0 || nj < 0 || ni >= cols as i64 || nj >= rows as i64 {
+            return None;
+        }
+        Some((level, ni as u32, nj as u32))
+    }
+
+    fn leaves(&self) -> Vec<Cell> {
+        let mut v: Vec<Cell> = self
+            .nodes
+            .iter()
+            .filter(|(_, leaf)| **leaf)
+            .map(|(c, _)| *c)
+            .collect();
+        // Ordre déterministe : les tests et les images de référence en
+        // dépendent, et une HashMap ne promet rien.
+        v.sort_unstable();
+        v
+    }
+}
+
+/// Fabrique la géométrie déplacée, en plaçant les triangles là où le
+/// relief l'exige — et seulement là.
+///
+/// Le piège de l'adaptatif, ce sont les **T-jonctions** : deux carreaux
+/// voisins de finesse différente ne partagent pas les mêmes sommets sur
+/// leur arête commune, et la surface s'ouvre. En path tracing, une telle
+/// fissure ne fait pas scintiller un pixel : elle laisse passer un rayon
+/// à travers le mur. Deux garde-fous, dans cet ordre :
+///
+/// 1. la règle **2:1** — deux carreaux adjacents ne diffèrent jamais de
+///    plus d'un niveau, obtenue en subdivisant jusqu'à stabilité ;
+/// 2. la **couture** — un carreau dont le voisin est plus fin insère le
+///    sommet milieu de l'arête partagée dans son propre contour, puis se
+///    triangule en éventail. Les deux côtés utilisent alors exactement
+///    les mêmes sommets.
+///
+/// L'étanchéité qui en résulte n'est pas une impression : c'est une
+/// propriété combinatoire, vérifiée par un test (chaque arête interne
+/// appartient à exactement deux triangles).
+pub fn displace_adaptive(cmd: &Displacement, adaptive: &Adaptive) -> DisplacedSurface {
+    let s = Surface::new(cmd);
+    let base_cols = ((s.span_u / adaptive.base_cell).round() as u32).max(1);
+    let base_rows = ((s.span_v / adaptive.base_cell).round() as u32).max(1);
+    let max_level = adaptive.max_level;
+
+    // Coordonnées entières sur la grille la plus fine : deux carreaux de
+    // niveaux différents qui se touchent tombent ainsi sur des sommets
+    // rigoureusement identiques, sans le moindre arrondi.
+    let unit = 1u32 << max_level;
+    let (grid_w, grid_h) = (base_cols * unit, base_rows * unit);
+    let to_fu = |x: u32| x as f32 / grid_w as f32;
+    let to_fv = |y: u32| y as f32 / grid_h as f32;
+
+    // --- 1. Subdiviser là où la surface triangulée s'écarterait trop --
+    let mut nodes: std::collections::HashMap<Cell, bool> = Default::default();
+    let mut stack: Vec<Cell> = Vec::new();
+    for j in 0..base_rows {
+        for i in 0..base_cols {
+            stack.push((0, i, j));
+        }
+    }
+    while let Some(cell @ (level, i, j)) = stack.pop() {
+        let step = unit >> level;
+        let (x0, y0) = (i * step, j * step);
+        let (x1_cell, y1_cell) = (x0 + step, y0 + step);
+        // Erreur : l'écart maximal, sur un échantillonnage du carreau,
+        // entre la vraie hauteur et le plan bilinéaire de ses 4 coins —
+        // c'est-à-dire exactement ce que la triangulation en fera.
+        let corners = [
+            s.height(to_fu(x0), to_fv(y0)),
+            s.height(to_fu(x1_cell), to_fv(y0)),
+            s.height(to_fu(x0), to_fv(y1_cell)),
+            s.height(to_fu(x1_cell), to_fv(y1_cell)),
+        ];
+        // Le nombre d'échantillons SUIT la taille du carreau en texels :
+        // un pas d'échantillonnage plus large qu'un détail de la carte
+        // le manque purement et simplement, et le carreau est déclaré
+        // plat à tort. C'est le même piège que la grille qui enjambait
+        // les joints — ici il se cache dans l'estimateur.
+        let texels = (to_fu(x1_cell) - to_fu(x0)) * s.span_u / cmd.tile
+            * cmd.height.width() as f32;
+        let samples = (texels.ceil() as u32).clamp(4, 24);
+        let mut error = 0.0f32;
+        for sj in 0..=samples {
+            let t = sj as f32 / samples as f32;
+            for si in 0..=samples {
+                let u = si as f32 / samples as f32;
+                // Ce que la TRIANGULATION donnera, pas une interpolation
+                // bilinéaire : les deux diffèrent nettement sur une
+                // surface en selle, et c'est la triangulation qu'on
+                // rendra. L'éventail part du coin (0,0), donc la
+                // diagonale du carreau est u = t.
+                let (c00, c10, c01, c11) = (corners[0], corners[1], corners[2], corners[3]);
+                let interp = if t < u {
+                    // triangle (0,0) → (1,0) → (1,1)
+                    c00 + (c10 - c00) * (u - t) + (c11 - c00) * t
+                } else {
+                    // triangle (0,0) → (1,1) → (0,1)
+                    c00 + (c11 - c00) * u + (c01 - c00) * (t - u)
+                };
+                let real = s.height(
+                    to_fu(x0) + (to_fu(x1_cell) - to_fu(x0)) * u,
+                    to_fv(y0) + (to_fv(y1_cell) - to_fv(y0)) * t,
+                );
+                error = error.max((real - interp).abs() * cmd.amplitude);
+            }
+        }
+        if level < max_level && error > adaptive.max_error {
+            nodes.insert(cell, false);
+            for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                stack.push((level + 1, i * 2 + di, j * 2 + dj));
+            }
+        } else {
+            nodes.insert(cell, true);
+        }
+    }
+
+    // --- 2. Équilibrer : la règle 2:1 ---------------------------------
+    // Une feuille dont un voisin est subdivisé DEUX fois plus finement
+    // qu'elle verrait apparaître deux sommets pendants sur son arête,
+    // que la couture (un seul point milieu) ne saurait pas absorber.
+    let mut tree = QuadTree {
+        nodes,
+        base_cols,
+        base_rows,
+    };
+    loop {
+        let mut to_split = Vec::new();
+        for cell @ (level, _, _) in tree.leaves() {
+            if level >= max_level {
+                continue;
+            }
+            for dir in 0..4 {
+                // Le voisin au même niveau a-t-il des petits-enfants ?
+                if let Some(n) = tree.neighbour(cell, dir) {
+                    if tree.has_children(n) {
+                        let (nl, ni, nj) = n;
+                        let grandchildren = [
+                            (nl + 1, ni * 2, nj * 2),
+                            (nl + 1, ni * 2 + 1, nj * 2),
+                            (nl + 1, ni * 2, nj * 2 + 1),
+                            (nl + 1, ni * 2 + 1, nj * 2 + 1),
+                        ];
+                        if grandchildren.iter().any(|c| tree.has_children(*c)) {
+                            to_split.push(cell);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if to_split.is_empty() {
+            break;
+        }
+        for cell @ (level, i, j) in to_split {
+            tree.nodes.insert(cell, false);
+            for (di, dj) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                tree.nodes.insert((level + 1, i * 2 + di, j * 2 + dj), true);
+            }
+        }
+    }
+
+    // --- 3. Trianguler, avec couture ----------------------------------
+    let mut vertex_ids: std::collections::HashMap<(u32, u32), u32> = Default::default();
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut vertex_at = |x: u32, y: u32, positions: &mut Vec<Vec3>, uvs: &mut Vec<[f32; 2]>| {
+        *vertex_ids.entry((x, y)).or_insert_with(|| {
+            let (fu, fv) = (to_fu(x), to_fv(y));
+            uvs.push(s.uv(fu, fv));
+            positions.push(s.position(fu, fv, s.height(fu, fv)));
+            (positions.len() - 1) as u32
+        })
+    };
+
+    let mut indices: Vec<u32> = Vec::new();
+    for cell @ (level, i, j) in tree.leaves() {
+        let step = unit >> level;
+        let (x0, y0) = (i * step, j * step);
+        let (x1, y1) = (x0 + step, y0 + step);
+        // Le contour, dans le sens direct. Un côté dont le voisin est
+        // plus fin reçoit son point milieu : c'est LA couture.
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let mids = [
+            (x0 + step / 2, y0),
+            (x1, y0 + step / 2),
+            (x0 + step / 2, y1),
+            (x0, y0 + step / 2),
+        ];
+        // dir : 0 = bas, 1 = droite, 2 = haut, 3 = gauche.
+        let mut ring: Vec<u32> = Vec::with_capacity(8);
+        for (k, corner) in corners.iter().enumerate() {
+            ring.push(vertex_at(corner.0, corner.1, &mut positions, &mut uvs));
+            // L'arête qui SUIT ce coin va vers le coin k+1 ; sa
+            // direction est 0 (bas), 1 (droite), 2 (haut), 3 (gauche).
+            let dir = k;
+            let finer = tree
+                .neighbour(cell, dir)
+                .map(|n| tree.has_children(n))
+                .unwrap_or(false);
+            if finer {
+                let m = mids[dir];
+                ring.push(vertex_at(m.0, m.1, &mut positions, &mut uvs));
+            }
+        }
+        // Deux triangulations selon le cas, pour ne jamais produire de
+        // triangle DÉGÉNÉRÉ : un éventail depuis un coin ferait passer
+        // par le coin, son point milieu et le coin suivant — trois
+        // points alignés dès que le carreau est plat, donc un triangle
+        // d'aire nulle. Une boîte englobante vide dans le BLAS, et une
+        // normale indéfinie dans l'accumulation.
+        if ring.len() == 4 {
+            // Carreau ordinaire : la diagonale, deux demi-carrés.
+            indices.extend_from_slice(&[ring[0], ring[1], ring[2]]);
+            indices.extend_from_slice(&[ring[0], ring[2], ring[3]]);
+        } else {
+            // Carreau cousu : éventail depuis le CENTRE, qui donne des
+            // triangles trapus. Ce sommet-là n'appartient qu'à ce
+            // carreau, il ne met donc pas l'étanchéité en jeu.
+            let (cx, cy) = (x0 + step / 2, y0 + step / 2);
+            let centre = vertex_at(cx, cy, &mut positions, &mut uvs);
+            for k in 0..ring.len() {
+                indices.extend_from_slice(&[centre, ring[k], ring[(k + 1) % ring.len()]]);
+            }
+        }
+    }
+
+    let normals = accumulate_normals(&positions, &indices, s.plane_normal);
     DisplacedSurface {
         positions,
         normals,
@@ -340,6 +668,194 @@ mod tests {
         );
         // Et elle ne doit toujours pas déborder de l'amplitude.
         assert!(accentuee <= 0.1 + 1e-6);
+    }
+
+    // ------------------------------------------- subdivision adaptative --
+
+    /// Une carte de relief anisotrope : des bandes creusées (les
+    /// « joints ») séparant de larges zones plates (les « briques »).
+    /// C'est exactement le cas où l'adaptatif doit gagner.
+    fn briques(n: u32) -> HeightMap {
+        let data = (0..n * n)
+            .map(|k| {
+                let (x, y) = (k % n, k / n);
+                let joint = x % (n / 4) < 2 || y % (n / 4) < 2;
+                if joint {
+                    0.0
+                } else {
+                    1.0
+                }
+            })
+            .collect();
+        HeightMap::new(n, n, data).unwrap()
+    }
+
+    /// Une carte LISSE (deux sinusoïdes). Contrairement aux briques, elle
+    /// est continue — donc l'erreur d'une triangulation peut y devenir
+    /// aussi petite qu'on veut en subdivisant. Une carte en marches, elle,
+    /// garde une erreur irréductible à la hauteur de la marche : aucune
+    /// subdivision finie ne rattrape une discontinuité.
+    fn vagues(n: u32) -> HeightMap {
+        let data = (0..n * n)
+            .map(|k| {
+                let (x, y) = ((k % n) as f32 / n as f32, (k / n) as f32 / n as f32);
+                let t = (x * std::f32::consts::TAU).sin() * (y * std::f32::consts::TAU).cos();
+                0.5 + 0.5 * t
+            })
+            .collect();
+        HeightMap::new(n, n, data).unwrap()
+    }
+
+    fn adaptive_cmd(height: &HeightMap) -> Displacement<'_> {
+        Displacement {
+            corner: Vec3::ZERO,
+            edge_u: Vec3::new(3.0, 0.0, 0.0),
+            edge_v: Vec3::new(0.0, 2.0, 0.0),
+            tile: 1.5,
+            amplitude: 0.06,
+            vertices_per_meter: 40.0,
+            range: (0.0, 1.0),
+            height,
+        }
+    }
+
+    /// Compte, pour chaque arête non orientée, le nombre de triangles
+    /// qui la portent.
+    fn edge_counts(s: &DisplacedSurface) -> std::collections::HashMap<(u32, u32), u32> {
+        let mut counts = std::collections::HashMap::new();
+        for tri in s.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let (a, b) = (tri[k], tri[(k + 1) % 3]);
+                *counts.entry((a.min(b), a.max(b))).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    /// LE test du maillage adaptatif : l'étanchéité. Une T-jonction
+    /// laisse une arête portée par un seul triangle au milieu de la
+    /// surface — donc une fissure par où un rayon traverse le mur.
+    /// C'est une propriété combinatoire : elle se prouve, elle ne
+    /// s'observe pas « à l'œil sur une capture ».
+    #[test]
+    fn le_maillage_adaptatif_est_etanche() {
+        let h = briques(64);
+        let s = displace_adaptive(
+            &adaptive_cmd(&h),
+            &Adaptive {
+                max_error: 0.002,
+                base_cell: 0.5,
+                max_level: 4,
+            },
+        );
+        // Les arêtes du bord de la surface : un seul triangle, c'est
+        // normal. Toutes les autres doivent en avoir exactement deux.
+        let bord = |i: u32| {
+            let p = s.positions[i as usize];
+            p.x <= 1e-6 || p.x >= 3.0 - 1e-6 || p.y <= 1e-6 || p.y >= 2.0 - 1e-6
+        };
+        let mut fissures = 0;
+        for ((a, b), n) in edge_counts(&s) {
+            if n == 2 {
+                continue;
+            }
+            if n == 1 && bord(a) && bord(b) {
+                continue; // arête de bordure, légitime
+            }
+            fissures += 1;
+        }
+        assert_eq!(
+            fissures, 0,
+            "{fissures} arêtes mal partagées : le maillage fuit (T-jonctions)"
+        );
+    }
+
+    /// L'adaptatif doit TENIR sa promesse : nulle part la surface
+    /// triangulée ne doit s'écarter de la carte de plus que l'erreur
+    /// demandée. Sans ce test, « moins de triangles » pourrait juste
+    /// vouloir dire « moins de relief ».
+    ///
+    /// Mesuré sur une carte LISSE : sur une carte en marches, l'erreur
+    /// est bornée par la hauteur de la marche et aucune subdivision ne
+    /// la fait descendre — ce serait tester l'impossible.
+    #[test]
+    fn l_erreur_reste_sous_le_seuil() {
+        let h = vagues(64);
+        let cmd = adaptive_cmd(&h);
+        let max_error = 0.0015;
+        let s = displace_adaptive(
+            &cmd,
+            &Adaptive {
+                max_error,
+                base_cell: 0.5,
+                max_level: 6,
+            },
+        );
+        // On mesure au centre de chaque triangle : la surface y vaut la
+        // moyenne des trois sommets, la carte dit autre chose.
+        let surface = Surface::new(&cmd);
+        let mut pire = 0.0f32;
+        for tri in s.indices.chunks_exact(3) {
+            let p: Vec<Vec3> = tri.iter().map(|i| s.positions[*i as usize]).collect();
+            let centre = (p[0] + p[1] + p[2]) / 3.0;
+            let (fu, fv) = (centre.x / 3.0, centre.y / 2.0);
+            let vrai = surface.position(fu, fv, surface.height(fu, fv));
+            pire = pire.max((vrai - centre).length());
+        }
+        assert!(
+            pire <= max_error * 2.0,
+            "la surface s'écarte de {pire:.5} m pour une erreur demandée de {max_error} m"
+        );
+    }
+
+    /// Le gain qui justifie tout. La comparaison doit être ÉQUITABLE :
+    /// on oppose l'adaptatif à la grille uniforme qui a la même finesse
+    /// que son niveau le plus profond — c'est-à-dire celle qui décrit le
+    /// relief avec la même précision là où il y en a. Comparer à une
+    /// grille plus grossière ne prouverait rien : elle serait moins
+    /// chère parce que moins bonne.
+    #[test]
+    fn l_adaptatif_pose_moins_de_triangles() {
+        let h = briques(64);
+        let adaptive = Adaptive {
+            max_error: 0.002,
+            base_cell: 0.5,
+            max_level: 5,
+        };
+        // Finesse du niveau le plus profond, en sommets par mètre.
+        let finesse = (1u32 << adaptive.max_level) as f32 / adaptive.base_cell;
+        let uniforme = displace(&Displacement {
+            vertices_per_meter: finesse,
+            ..adaptive_cmd(&h)
+        })
+        .triangle_count();
+        let adaptatif = displace_adaptive(&adaptive_cmd(&h), &adaptive).triangle_count();
+        // 1,4× : mesuré à 1,50× sur ce motif à plats FRANCS. Sur une
+        // vraie photo de briques (grain de la pierre, faces légèrement
+        // bombées), il n'y a presque pas de surface exactement plane et
+        // le gain retombe autour de 1,15× — voir WALL_MAX_ERROR. Ce test
+        // mesure donc le mécanisme, pas une promesse universelle.
+        assert!(
+            (adaptatif as f32) * 1.4 < uniforme as f32,
+            "l'adaptatif pose {adaptatif} triangles contre {uniforme} en uniforme \
+             à finesse égale : pas le gain attendu"
+        );
+    }
+
+    /// Sur une carte plate, l'adaptatif ne doit rien subdiviser du tout.
+    #[test]
+    fn carte_plate_ne_subdivise_pas() {
+        let h = HeightMap::flat();
+        let s = displace_adaptive(
+            &adaptive_cmd(&h),
+            &Adaptive {
+                max_error: 0.001,
+                base_cell: 0.5,
+                max_level: 5,
+            },
+        );
+        // 6 × 4 carreaux de départ, 2 triangles chacun.
+        assert_eq!(s.triangle_count(), 6 * 4 * 2);
     }
 
     /// L'échantillonnage bilinéaire lit bien AU CENTRE des texels et

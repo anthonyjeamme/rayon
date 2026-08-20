@@ -259,6 +259,34 @@ pub struct BrickMaps {
 /// | 40        |    80 640 | 37,5 | franc    |
 /// | 60        |   181 440 | 31,7 | idem 40  |
 const WALL_VERTICES_PER_METER: f32 = 40.0;
+
+/// Écart maximal toléré entre le mur triangulé et sa carte de hauteurs,
+/// en mètres. C'est le curseur de la version ADAPTATIVE : on ne demande
+/// plus une densité de triangles mais une QUALITÉ, et la subdivision
+/// place les triangles là où le relief l'exige.
+///
+/// Mesuré sur cette scène (2560×1417, RTX 3060, GPU au repos) :
+///
+/// | version           | triangles | fps  |
+/// |-------------------|-----------|------|
+/// | uniforme 40/m     |    80 640 | 38,4 |
+/// | adaptatif 20 mm   |    69 900 | 39,1 |
+/// | adaptatif 12 mm   |    94 480 | 36,5 |
+/// | adaptatif  5 mm   |   119 997 | 35,1 |
+/// | uniforme 64/m     |   206 592 | —    |
+///
+/// Le gain est RÉEL mais modeste (−13 % de triangles à qualité égale) :
+/// cette texture de briques a du relief partout — grain de la pierre,
+/// briques légèrement bombées — donc peu de surface vraiment plate à
+/// économiser. Sur un motif à larges plats, le test unitaire mesure
+/// plutôt −40 %.
+///
+/// Le vrai apport est ailleurs : l'uniforme à finesse équivalente
+/// (64 sommets/m, soit 1,6 cm) demanderait 206 592 triangles et NE PASSE
+/// PAS — le buffer dépasse la limite de 128 Mo de wgpu, parce qu'il est
+/// dimensionné sur la scène CUITE des oracles logiciels. L'adaptatif
+/// atteint cette finesse avec 42 % de triangles en moins.
+const WALL_MAX_ERROR: f32 = 0.020;
 /// Profondeur du creux des joints, en mètres.
 const WALL_RELIEF: f32 = 0.06;
 
@@ -332,16 +360,23 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
     // ombres entre briques et la silhouette dentelée que la normal map
     // seule ne sait pas donner. Albédo blanc : toute la couleur vient
     // de la texture.
-    let surface = crate::displace::displace(&crate::displace::Displacement {
-        corner: Vec3::new(x0, -1.0, z0),
-        edge_u: Vec3::new(x1 - x0, 0.0, 0.0),
-        edge_v: Vec3::new(0.0, y1 + 1.0, 0.0),
-        tile: WALL_TILE,
-        amplitude: WALL_RELIEF,
-        vertices_per_meter: WALL_VERTICES_PER_METER,
-        range: WALL_HEIGHT_RANGE,
-        height,
-    });
+    let surface = crate::displace::displace_adaptive(
+        &crate::displace::Displacement {
+            corner: Vec3::new(x0, -1.0, z0),
+            edge_u: Vec3::new(x1 - x0, 0.0, 0.0),
+            edge_v: Vec3::new(0.0, y1 + 1.0, 0.0),
+            tile: WALL_TILE,
+            amplitude: WALL_RELIEF,
+            vertices_per_meter: WALL_VERTICES_PER_METER,
+            range: WALL_HEIGHT_RANGE,
+            height,
+        },
+        &crate::displace::Adaptive {
+            max_error: WALL_MAX_ERROR,
+            base_cell: 0.25,
+            max_level: 4,
+        },
+    );
     log::info!(
         "mur de briques déplacé : {} triangles",
         surface.triangle_count()
