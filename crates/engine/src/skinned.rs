@@ -70,6 +70,11 @@ pub struct Material {
     /// « base color factor » glTF : multiplie la texture (ou la remplace).
     pub factor: [f32; 3],
     pub roughness: f32,
+    /// DÉCOUPE alpha : le canal alpha de la texture de base perce la
+    /// surface (poils, mèches — des cartons troués). Couvre les modes
+    /// glTF Mask ET Blend : le path tracer tranche au seuil 0.5, un
+    /// vrai dégradé de transparence attendra.
+    pub alpha_cut: bool,
 }
 
 pub struct SkinnedModel {
@@ -258,16 +263,6 @@ impl SkinnedModel {
             }
             for primitive in node.mesh().unwrap().primitives() {
                 let gmat = primitive.material();
-                if gmat.alpha_mode() != gltf::material::AlphaMode::Opaque {
-                    // Le path tracer ne sait pas (encore) percer une
-                    // surface : une mèche de cheveux à découpe alpha
-                    // deviendrait un carton opaque.
-                    log::warn!(
-                        "primitive transparente ({:?}) — ignorée pour l'instant",
-                        gmat.name()
-                    );
-                    continue;
-                }
                 let mat_index = match material_slots.get(&gmat.index()) {
                     Some(&slot) => slot,
                     None => {
@@ -297,6 +292,11 @@ impl SkinnedModel {
                         } else {
                             [f[0], f[1], f[2]]
                         };
+                        // La découpe n'a de sens qu'avec une texture : sans
+                        // canal alpha à lire, le carton reste plein.
+                        let alpha_cut = gmat.alpha_mode()
+                            != gltf::material::AlphaMode::Opaque
+                            && base_image.is_some();
                         materials.push(Material {
                             base_image,
                             emissive_image,
@@ -304,6 +304,7 @@ impl SkinnedModel {
                             rough_image,
                             factor,
                             roughness: pbr.roughness_factor(),
+                            alpha_cut,
                         });
                         material_slots.insert(gmat.index(), materials.len() - 1);
                         materials.len() - 1
@@ -513,6 +514,9 @@ impl SkinnedModel {
             t.emissive_tex = emissive_layer;
             t.normal_tex = normal_layer;
             t.rough_tex = rough_layer;
+            if mat.alpha_cut && base_layer > 0.0 {
+                t.alpha_mask = 1.0;
+            }
             out.push(t);
         }
     }

@@ -88,6 +88,10 @@ struct Triangle {
     // 1 = VERRE (transmission de Snell), `albedo` = teinte du verre.
     transmission: f32,
     n2: vec3f,
+    // 1 = DÉCOUPE alpha : la texture de base perce la surface là où son
+    // canal alpha passe sous ALPHA_CUTOFF (les mèches de poils sont des
+    // cartons troués, pas des rubans de géométrie).
+    alpha_mask: f32,
     albedo: vec3f,
     // F0 : part réfléchie en miroir sous incidence normale (Fresnel).
     reflectivity: f32,
@@ -478,6 +482,10 @@ fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
 
 // ---------------------------------------------------- intersections -----
 
+// Sous ce seuil, un texel de découpe alpha est un TROU : le rayon passe.
+// 0.5 est la convention glTF (alphaCutoff par défaut).
+const ALPHA_CUTOFF: f32 = 0.5;
+
 struct Hit {
     ok: bool,
     t: f32,
@@ -507,6 +515,9 @@ struct Hit {
     // Où ce point de surface était à la frame PRÉCÉDENTE (espace monde).
     prev_pos: vec3f,
     prev_valid: bool,
+    // L'impact est tombé dans un TROU d'une découpe alpha : la surface
+    // n'existe pas ici, le rayon doit continuer derrière.
+    masked_out: bool,
 };
 
 struct TriHit {
@@ -578,6 +589,32 @@ fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     }
 }
 
+// L'index dans le buffer groupé [décor | espèce 0 | espèce 1] d'un impact
+// matériel : custom_data désigne le bloc, primitive_index la place dedans.
+fn hw_tri_index(custom: u32, primitive: u32) -> u32 {
+    var base = 0u;
+    if custom == 1u {
+        base = u.static_tri_count;
+    } else if custom == 2u {
+        base = u.static_tri_count + u.char0_tri_count;
+    }
+    return base + primitive;
+}
+
+// Ce point du triangle est-il un TROU de découpe alpha ? Lecture du canal
+// alpha de la texture de base, aux UV de l'impact. Ne coûte que sur les
+// triangles marqués — le décor et la peau répondent sans toucher la texture.
+fn masked_transparent(index: u32, bu: f32, bv: f32) -> bool {
+    let tri = triangles[index];
+    if tri.alpha_mask < 0.5 || tri.textured < 0.5 {
+        return false;
+    }
+    let w0 = 1.0 - bu - bv;
+    let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
+    let a = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).a;
+    return a < ALPHA_CUTOFF;
+}
+
 fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     var best: Hit;
     best.ok = false;
@@ -589,6 +626,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.emission = vec3f(0.0);
     best.glow = vec3f(0.0);
     best.prev_valid = false;
+    best.masked_out = false;
 
     if u.traversal == 2u {
         // La voie matérielle : les cœurs RT répondent directement.
@@ -607,13 +645,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             // au repère MONDE. custom_data : 0 = décor (déjà en monde),
             // n ≥ 1 = espèce n−1 (attributs à son offset dans le groupé).
             let custom = hit.instance_custom_data;
-            var base = 0u;
-            if custom == 1u {
-                base = u.static_tri_count;
-            } else if custom == 2u {
-                base = u.static_tri_count + u.char0_tri_count;
-            }
-            let index = base + hit.primitive_index;
+            let index = hw_tri_index(custom, hit.primitive_index);
             let tri = triangles[index];
             let prev = prev_triangles[index];
             let bu = hit.barycentrics.x;
@@ -651,8 +683,11 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 
             var albedo = tri.albedo;
             var glow = vec3f(0.0);
+            var alpha = 1.0;
             if tri.textured > 0.5 {
-                albedo *= textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).rgb;
+                let texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                albedo *= texel.rgb;
+                alpha = texel.a;
             }
             if tri.emissive_tex > 0.5 {
                 glow = EMISSIVE_BOOST
@@ -680,6 +715,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.glow = glow;
             best.prev_pos = prev_pos;
             best.prev_valid = true;
+            best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
         }
     } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
@@ -759,6 +795,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.emission = vec3f(0.0);
         best.glow = vec3f(0.0); // le sol peut battre un impact déjà résolu
         best.transmission = 0.0;
+        best.masked_out = false;
         best.tri = -1;
     }
 
@@ -773,9 +810,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         var albedo = tri.albedo;
         best.glow = vec3f(0.0);
         let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
+        var alpha = 1.0;
         if tri.textured > 0.5 {
-            albedo *= textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).rgb;
+            let texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+            albedo *= texel.rgb;
+            alpha = texel.a;
         }
+        best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
         if tri.emissive_tex > 0.5 {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
@@ -798,6 +839,27 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.prev_valid = true;
     }
     return best;
+}
+
+// La traversée VISIBLE : celle que le chemin appelle. Si l'impact le plus
+// proche tombe dans un trou de découpe alpha, on repart juste derrière et
+// on recommence — de trou en trou, jusqu'à une vraie surface (ou le ciel).
+// Borné : au-delà de 8 couches percées, la dernière fait office de mur.
+fn intersect_scene_alpha(ro: vec3f, rd: vec3f) -> Hit {
+    var o = ro;
+    var t_off = 0.0;
+    var h: Hit;
+    for (var k = 0; k < 8; k++) {
+        h = intersect_scene(o, rd);
+        if !(h.ok && h.masked_out) {
+            break;
+        }
+        let step = h.t + 1e-3;
+        o += rd * step;
+        t_off += step;
+    }
+    h.t += t_off;
+    return h;
 }
 
 // Le test d'ombre : y a-t-il QUELQUE CHOSE entre le point et la source,
@@ -827,8 +889,43 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
             ),
         );
         rayQueryProceed(&rq);
-        if rayQueryGetCommittedIntersection(&rq).kind == RAY_QUERY_INTERSECTION_TRIANGLE {
-            return true;
+        let first = rayQueryGetCommittedIntersection(&rq);
+        if first.kind == RAY_QUERY_INTERSECTION_TRIANGLE {
+            let idx = hw_tri_index(first.instance_custom_data, first.primitive_index);
+            if !masked_transparent(idx, first.barycentrics.x, first.barycentrics.y) {
+                return true;
+            }
+            // Le « premier venu » est un trou de découpe alpha. Impossible
+            // d'avancer par-dessus lui : ce premier venu n'est pas forcément
+            // le plus proche, on enjamberait peut-être un occulteur solide.
+            // On repart en mode « plus proche d'abord » et on marche de trou
+            // en trou.
+            var o = ro;
+            var remaining = t_max;
+            for (var k = 0; k < 8; k++) {
+                var rq2: ray_query;
+                rayQueryInitialize(
+                    &rq2,
+                    acc_struct,
+                    RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 1e-3, remaining, o, rd),
+                );
+                rayQueryProceed(&rq2);
+                let hit = rayQueryGetCommittedIntersection(&rq2);
+                if hit.kind != RAY_QUERY_INTERSECTION_TRIANGLE {
+                    return false;
+                }
+                let i2 = hw_tri_index(hit.instance_custom_data, hit.primitive_index);
+                if !masked_transparent(i2, hit.barycentrics.x, hit.barycentrics.y) {
+                    return true;
+                }
+                let step = hit.t + 1e-3;
+                o += rd * step;
+                remaining -= step;
+                if remaining <= 1e-3 {
+                    return false;
+                }
+            }
+            return true; // 8 couches percées : la suivante fait office de mur
         }
     } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
@@ -846,8 +943,12 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
             if hit_aabb(ro, inv_rd, node.aabb_min, node.aabb_max, t_max) >= 0.0 {
                 if node.count > 0u {
                     for (var j = node.left_or_first; j < node.left_or_first + node.count; j++) {
-                        let h = hit_triangle(ro, rd, tri_pos[tri_order[j]]);
-                        if h.t > 1e-3 && h.t < t_max {
+                        let idx = tri_order[j];
+                        let h = hit_triangle(ro, rd, tri_pos[idx]);
+                        // Un trou de découpe alpha ne bouche pas : on
+                        // l'ignore et on continue — pas besoin d'ordre,
+                        // n'importe quel impact SOLIDE suffit.
+                        if h.t > 1e-3 && h.t < t_max && !masked_transparent(idx, h.u, h.v) {
                             return true; // bouché — inutile de chercher mieux
                         }
                     }
@@ -871,7 +972,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
     } else {
         for (var i = 0u; i < u.triangle_count; i++) {
             let h = hit_triangle(ro, rd, tri_pos[i]);
-            if h.t > 1e-3 && h.t < t_max {
+            if h.t > 1e-3 && h.t < t_max && !masked_transparent(i, h.u, h.v) {
                 return true;
             }
         }
@@ -930,7 +1031,7 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     var prev_pdf = -1.0;
 
     for (var bounce = 0u; bounce < max_bounces; bounce++) {
-        let hit = intersect_scene(ro, rd);
+        let hit = intersect_scene_alpha(ro, rd);
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
             break;
@@ -1410,7 +1511,7 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         case 8u: {
             let refl = reflect(rd, n);
             let origin = ro_dbg(hit, rd) + n * SHADOW_BIAS;
-            let h2 = intersect_scene(origin, refl);
+            let h2 = intersect_scene_alpha(origin, refl);
             if !h2.ok {
                 return vec3f(0.05); // rien à refléter (le ciel)
             }
@@ -1468,7 +1569,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let cx = (f32(gid.x) + fjx) / f32(u.size.x) * 2.0 - 1.0;
         let cy = 1.0 - (f32(gid.y) + fjy) / f32(u.size.y) * 2.0;
         let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
-        let prim = intersect_scene(u.eye, rd0);
+        let prim = intersect_scene_alpha(u.eye, rd0);
         let px = vec2i(i32(gid.x), i32(gid.y));
 
         // Profondeur : linéaire (distance le long de l'axe caméra) pour
@@ -1538,7 +1639,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         if prim.ok && roughness <= 0.4 && luminance(specular) > 0.1 {
             let refl = reflect(rd0, n);
             let origin = u.eye + rd0 * prim.t + n * SHADOW_BIAS;
-            let hit2 = intersect_scene(origin, refl);
+            let hit2 = intersect_scene_alpha(origin, refl);
             if hit2.ok {
                 // Où l'objet reflété se projetait hier, où il se projette
                 // aujourd'hui : la différence est le mouvement apparent

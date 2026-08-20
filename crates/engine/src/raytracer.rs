@@ -50,7 +50,10 @@ pub struct Triangle {
     /// disparaît. Encore un rembourrage de vec3 recyclé.
     pub transmission: f32,
     pub n2: [f32; 3],
-    _pad5: f32,
+    /// 1 = DÉCOUPE alpha : le canal alpha de la texture de base perce la
+    /// surface (les mèches de poils sont des cartons troués). Dernier
+    /// rembourrage de vec3 recyclé.
+    pub alpha_mask: f32,
     pub albedo: [f32; 3],
     /// F0 : la part de lumière réfléchie en miroir sous incidence
     /// normale (Fresnel). ~0.04 pour un plastique, ~1.0 pour un métal.
@@ -95,7 +98,7 @@ impl Triangle {
             n1: n1.to_array(),
             transmission: 0.0,
             n2: n2.to_array(),
-            _pad5: 0.0,
+            alpha_mask: 0.0,
             albedo,
             reflectivity,
             emission: [0.0; 3],
