@@ -593,16 +593,12 @@ fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     }
 }
 
-// L'index dans le buffer groupé [décor | espèce 0 | espèce 1] d'un impact
-// matériel : custom_data désigne le bloc, primitive_index la place dedans.
+// L'index d'un impact matériel dans le buffer d'attributs : chaque
+// instance du TLAS PORTE la base de ses attributs dans custom_data —
+// (base << 1) | skinné. Plus d'offsets câblés : les chunks du monde
+// entrent et sortent de la résidence sans que le shader n'en sache rien.
 fn hw_tri_index(custom: u32, primitive: u32) -> u32 {
-    var base = 0u;
-    if custom == 1u {
-        base = u.static_tri_count;
-    } else if custom == 2u {
-        base = u.static_tri_count + u.char0_tri_count;
-    }
-    return base + primitive;
+    return (custom >> 1u) + primitive;
 }
 
 // Ce point du triangle est-il un TROU de découpe alpha ? Lecture du canal
@@ -649,6 +645,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             // au repère MONDE. custom_data : 0 = décor (déjà en monde),
             // n ≥ 1 = espèce n−1 (attributs à son offset dans le groupé).
             let custom = hit.instance_custom_data;
+            let skinned = (custom & 1u) == 1u;
             let index = hw_tri_index(custom, hit.primitive_index);
             let tri = triangles[index];
             let prev = prev_triangles[index];
@@ -673,9 +670,10 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             if tri.normal_tex > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
                 n = apply_normal_map(tri, n, uv);
             }
-            if custom != 0u {
+            if skinned {
                 // Du local au monde : la rotation de l'instance pour la
                 // normale, la transformation complète pour la position.
+                // (Les chunks, eux, vivent déjà en monde : identité.)
                 // (Piège classique des deux étages — voir le pense-bête
                 // dans bvh.rs : c'est exactement ce que le test « cuit vs
                 // instancié » vérifie au pixel près.)

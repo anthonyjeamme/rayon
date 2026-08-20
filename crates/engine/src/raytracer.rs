@@ -220,7 +220,7 @@ impl QuadLight {
     /// a besoin au moment où un rayon BRDF touche la lampe : reconstruire
     /// la probabilité que la sélection pondérée avait de viser ce même
     /// point exige de savoir QUELLE lampe c'est.
-    fn as_triangles(&self, index: usize) -> [Triangle; 2] {
+    pub(crate) fn as_triangles(&self, index: usize) -> [Triangle; 2] {
         let c = Vec3::from(self.corner);
         let e1 = Vec3::from(self.edge1);
         let e2 = Vec3::from(self.edge2);
@@ -236,280 +236,19 @@ impl QuadLight {
     }
 }
 
-/// Les lampes de la scène — VOLONTAIREMENT nombreuses : c'est la scène de
-/// torture de l'échantillonnage. Avec un tirage uniforme, le bruit croît
-/// linéairement avec le nombre de sources (chaque rebond n'a qu'une
-/// chance sur N de viser la lampe qui compte) ; la sélection pondérée
-/// doit ramener ce coût près de celui d'une scène à deux lampes.
-///
-/// Une grille de panneaux au plafond, teintes et puissances variées, plus
-/// deux bandeaux d'accent sur le mur du fond.
-/// Les pylônes de la scène nocturne : (x, z, hauteur, acier ?). Partagés
-/// entre la géométrie (demo_triangles) et l'éclairage (demo_lights) —
-/// une lanterne est VISSÉE sur son pylône, les deux doivent le savoir.
-const PYLONS: [(f32, f32, f32, bool); 8] = [
-    (-4.5, -3.5, 4.2, false),
-    (-1.5, -5.2, 3.4, false),
-    (2.6, -4.2, 4.8, true),
-    (5.0, -1.4, 3.6, false),
-    (4.2, 2.8, 3.0, false),
-    (0.8, 4.8, 4.4, true),
-    (-3.6, 3.5, 3.8, false),
-    (-6.0, 0.2, 5.2, false),
-];
-/// Demi-côté d'un pylône, en mètres.
-const PYLON_HALF: f32 = 0.30;
-
 /// L'intensité du ciel est un choix de SCÈNE : l'image est 8 bits [0,1],
 /// sa vraie radiance n'y est pas. La nuit : un souffle — assez pour
 /// silhouetter les pylônes contre l'horizon, pas assez pour éclairer.
 const NIGHT_SKY_INTENSITY: f32 = 0.05;
 
-pub fn demo_lights() -> Vec<QuadLight> {
-    let mut lights = Vec::new();
-    // Trois lanternes vissées aux pylônes : de petits panneaux sous
-    // potence, déportés vers le centre. Des flaques de lumière au pied
-    // des pylônes — et la nuit entre elles. Celle du pylône 1 lèche le
-    // mur en ruine en lumière RASANTE : le relief des briques au rasoir.
-    for (i, tint, power) in [
-        (1usize, [1.00, 0.62, 0.30], 26.0f32),
-        (4, [1.00, 0.62, 0.30], 22.0),
-        (6, [0.72, 0.84, 1.00], 14.0),
-    ] {
-        let (x, z, h, _) = PYLONS[i];
-        let toward = -Vec3::new(x, 0.0, z).normalize();
-        let c = Vec3::new(x, -1.0 + h * 0.62, z) + toward * (PYLON_HALF + 0.30);
-        lights.push(QuadLight::new(
-            c + Vec3::new(-0.16, 0.0, -0.16),
-            Vec3::new(0.0, 0.0, 0.32),
-            Vec3::new(0.32, 0.0, 0.0),
-            [power * tint[0], power * tint[1], power * tint[2]],
-        ));
-    }
-    // Un accent BLEU au ras du sol, DERRIÈRE le bloc de verre vu de la
-    // caméra : c'est lui qu'on regarde se plier dans la réfraction.
-    lights.push(QuadLight::new(
-        Vec3::new(2.35, -0.92, 1.05),
-        Vec3::new(0.0, 0.28, 0.0),
-        Vec3::new(-0.50, 0.0, 0.25),
-        [1.2, 2.6, 7.5],
-    ));
-    // Une braise rouge sombre au pied du cube d'or — juste assez pour
-    // que le métal ait quelque chose à refléter de ce côté.
-    lights.push(QuadLight::new(
-        Vec3::new(-2.45, -0.95, -0.15),
-        Vec3::new(0.40, 0.0, 0.20),
-        Vec3::new(0.0, 0.22, 0.0),
-        [6.5, 1.4, 0.5],
-    ));
-    lights
-}
-
-/// La partie STATIQUE de la scène : l'ESPLANADE NOCTURNE — le damier
-/// sous un ciel presque éteint, huit pylônes, trois lanternes, un mur de
-/// briques en ruine, le cube d'or et le bloc de verre fidèles au poste.
-/// C'est le banc d'essai de la pénombre : toute la lumière est CHOISIE
-/// (NEE, sélection pondérée), rien ne vient gratuitement d'un plafond.
-/// (Le personnage animé, lui, vit dans [`crate::skinned`].)
-/// Les couches du mur de briques dans le tableau de textures (numéro + 1,
-/// 0 = carte absente). Un vrai matériau PBR : la couleur ne fait qu'un
-/// tiers du travail, le relief et la rugosité font le reste.
+/// Les couches du mur de briques dans le tableau de textures
+/// (numéro + 1, 0 = carte absente). Un vrai matériau PBR : la couleur
+/// ne fait qu'un tiers du travail, relief et rugosité font le reste.
 #[derive(Clone, Copy, Default)]
 pub struct BrickMaps {
     pub base: f32,
     pub normal: f32,
     pub roughness: f32,
-}
-
-/// Finesse de la grille du mur déplacé, en sommets par mètre. C'est LE
-/// curseur coûteux du displacement, et il a un plancher : un joint plus
-/// FIN que la maille ne peut pas être creusé, quelle que soit
-/// l'amplitude. À 25 sommets/m (un point tous les 4 cm) la grille
-/// enjambait des joints de 2 cm — le mur paraissait plat malgré tout le
-/// relief demandé. Mesuré sur la scène complète en 2560×1417 (RTX 3060) :
-///
-/// | sommets/m | triangles | fps  | relief   |
-/// |-----------|-----------|------|----------|
-/// | mur plat  |     3 264 | 48,6 | aucun    |
-/// | 25        |    31 500 | 44,9 | invisible|
-/// | 40        |    80 640 | 37,5 | franc    |
-/// | 60        |   181 440 | 31,7 | idem 40  |
-const WALL_VERTICES_PER_METER: f32 = 40.0;
-
-/// Écart maximal toléré entre le mur triangulé et sa carte de hauteurs,
-/// en mètres. C'est le curseur de la version ADAPTATIVE : on ne demande
-/// plus une densité de triangles mais une QUALITÉ, et la subdivision
-/// place les triangles là où le relief l'exige.
-///
-/// Mesuré sur cette scène (2560×1417, RTX 3060, GPU au repos) :
-///
-/// | version           | triangles | fps  |
-/// |-------------------|-----------|------|
-/// | uniforme 40/m     |    80 640 | 38,4 |
-/// | adaptatif 20 mm   |    69 900 | 39,1 |
-/// | adaptatif 12 mm   |    94 480 | 36,5 |
-/// | adaptatif  5 mm   |   119 997 | 35,1 |
-/// | uniforme 64/m     |   206 592 | —    |
-///
-/// Le gain est RÉEL mais modeste (−13 % de triangles à qualité égale) :
-/// cette texture de briques a du relief partout — grain de la pierre,
-/// briques légèrement bombées — donc peu de surface vraiment plate à
-/// économiser. Sur un motif à larges plats, le test unitaire mesure
-/// plutôt −40 %.
-///
-/// Le vrai apport est ailleurs : l'uniforme à finesse équivalente
-/// (64 sommets/m, soit 1,6 cm) demanderait 206 592 triangles et NE
-/// PASSAIT PAS tant que les buffers étaient dimensionnés sur la scène
-/// CUITE des oracles logiciels (limite wgpu de 128 Mo). Depuis le
-/// découplage (ensure_scene_capacity), ce plafond ne contraint plus que
-/// les oracles ; l'adaptatif reste 42 % plus économe à finesse égale.
-const WALL_MAX_ERROR: f32 = 0.020;
-/// Profondeur du creux des joints, en mètres.
-const WALL_RELIEF: f32 = 0.06;
-
-/// Taille en mètres d'une répétition du motif de briques. Plus la tuile
-/// est grande, plus les joints sont LARGES en mètres — donc plus la
-/// grille arrive à les creuser sans devenir absurdement fine.
-const WALL_TILE: f32 = 3.2;
-
-/// Plage de hauteurs étirée sur toute l'amplitude (voir `displace`).
-/// Cette carte-ci n'utilise en fait que [0,45 ; 0,85] — mesuré, pas
-/// deviné : 0 % de ses texels sont hors de cette bande. Prise telle
-/// quelle, la moitié de l'amplitude serait dépensée dans du vide. On
-/// resserre un peu plus bas que 0,85 pour que les joints (les valeurs
-/// autour de 0,5) plongent vraiment au fond.
-const WALL_HEIGHT_RANGE: (f32, f32) = (0.45, 0.80);
-
-pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> Vec<Triangle> {
-    let mut triangles = Vec::new();
-
-    // Les pylônes : des colonnes carrées plantées en anneau, pierre
-    // sombre mate — sauf deux en ACIER, qui n'existent la nuit que par
-    // leurs reflets de lanternes. Chacune tourne d'un angle propre :
-    // huit silhouettes, pas une palissade.
-    let (vertices, indices) = crate::mesh::cube();
-    for (pi, &(x, z, h, steel)) in PYLONS.iter().enumerate() {
-        let scale = Vec3::new(PYLON_HALF, h * 0.5, PYLON_HALF);
-        let pos = Vec3::new(x, -1.0 + h * 0.5, z);
-        let rot = glam::Mat3::from_rotation_y(pi as f32 * 0.7);
-        let place =
-            |i: u16| pos + rot * (Vec3::from(vertices[i as usize].position) * scale);
-        for tri in indices.chunks(3) {
-            let t = Triangle::flat(
-                place(tri[0]),
-                place(tri[1]),
-                place(tri[2]),
-                if steel { [0.60, 0.61, 0.65] } else { [0.30, 0.29, 0.28] },
-                0.04,
-            );
-            triangles.push(if steel {
-                t.metal(0.22)
-            } else {
-                t.with_roughness(0.75)
-            });
-        }
-    }
-
-    // Le mur en RUINE : les BRIQUES en vraie géométrie, un pan isolé
-    // derrière les pylônes. La lanterne la plus proche le prend en
-    // lumière rasante — le pire angle pour une normal map, le meilleur
-    // pour du VRAI relief : chaque brique jette son ombre sur le joint.
-    let surface = crate::displace::displace_adaptive(
-        &crate::displace::Displacement {
-            corner: Vec3::new(-3.2, -1.0, -7.5),
-            edge_u: Vec3::new(6.4, 0.0, 0.0),
-            edge_v: Vec3::new(0.0, 3.4, 0.0),
-            tile: WALL_TILE,
-            amplitude: WALL_RELIEF,
-            vertices_per_meter: WALL_VERTICES_PER_METER,
-            range: WALL_HEIGHT_RANGE,
-            height,
-        },
-        &crate::displace::Adaptive {
-            max_error: WALL_MAX_ERROR,
-            base_cell: 0.25,
-            max_level: 4,
-        },
-    );
-    log::info!(
-        "mur de briques déplacé : {} triangles",
-        surface.triangle_count()
-    );
-    for tri in surface.indices.chunks_exact(3) {
-        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-        let mut t = Triangle::smooth(
-            surface.positions[i0],
-            surface.positions[i1],
-            surface.positions[i2],
-            surface.normals[i0],
-            surface.normals[i1],
-            surface.normals[i2],
-            [1.0, 1.0, 1.0],
-            0.0,
-        )
-        .with_uvs(surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
-        .with_roughness(0.85);
-        t.textured = brick.base;
-        // La géométrie porte déjà les briques : la normal map ne garde
-        // que le grain plus fin que la maille (voir NORMAL_STRENGTH,
-        // baissé en conséquence — sinon le relief compte double).
-        t.normal_tex = brick.normal;
-        t.rough_tex = brick.roughness;
-        triangles.push(t);
-    }
-
-    // Le cube : un bloc d'OR. Un métal n'a pas de couche diffuse — sa
-    // couleur EST celle de son reflet, ce que seul un Fresnel coloré sait
-    // rendre. C'est aussi la seule matière où le lobe GGX porte 100 % de
-    // l'énergie : le cube est donc la vitrine du BRDF, et le premier
-    // objet de la scène dont l'aspect dépend entièrement de sa justesse.
-    // Rugosité 0,35 : de l'or BROSSÉ — le matériau que la compensation
-    // de multi-diffusion vient de débloquer. Sans elle, un métal rugueux
-    // perd une part franche de son énergie à chaque rebond interne et
-    // sort visiblement trop sombre.
-    const OR: [f32; 3] = [1.00, 0.77, 0.34];
-    let (vertices, indices) = crate::mesh::cube();
-    let rotation = glam::Mat3::from_rotation_y(0.55);
-    let scale = 0.62;
-    let position = Vec3::new(-2.0, -1.0 + scale, -0.8);
-    let place = |i: u16| position + rotation * (Vec3::from(vertices[i as usize].position) * scale);
-    for tri in indices.chunks(3) {
-        // `flat` : arêtes vives, c'est un cube.
-        triangles.push(
-            Triangle::flat(place(tri[0]), place(tri[1]), place(tri[2]), OR, 0.0).metal(0.35),
-        );
-    }
-
-    // Un BLOC DE VERRE : la vitrine de la réfraction. Ce qu'on voit à
-    // travers est déformé par Snell, les bords concentrent la lumière
-    // (caustiques), et le Fresnel fait vivre ses faces — reflet rasant,
-    // transparence de face.
-    let (vertices, indices) = crate::mesh::cube();
-    let g_rot = glam::Mat3::from_rotation_y(-0.35);
-    let g_scale = Vec3::new(0.45, 0.95, 0.45);
-    let g_pos = Vec3::new(2.05, -1.0 + 0.95, 1.7);
-    let g_place =
-        |i: u16| g_pos + g_rot * (Vec3::from(vertices[i as usize].position) * g_scale);
-    for tri in indices.chunks(3) {
-        triangles.push(
-            Triangle::flat(
-                g_place(tri[0]),
-                g_place(tri[1]),
-                g_place(tri[2]),
-                [0.92, 0.98, 0.96], // très légère teinte verte de verre épais
-                0.0,
-            )
-            .glass(),
-        );
-    }
-
-    // La géométrie visible des lampes (l'éclairage, lui, passe par
-    // l'échantillonnage direct — voir raytrace.wgsl).
-    for (i, light) in demo_lights().iter().enumerate() {
-        triangles.extend_from_slice(&light.as_triangles(i));
-    }
-
-    triangles
 }
 
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
@@ -705,6 +444,84 @@ struct CharacterSlot {
     blas: wgpu::Blas,
 }
 
+/// Capacité du buffer de lampes : fixe, pour ne jamais rattacher les
+/// bind groups au passage d'une frontière de chunk. 25 chunks résidents
+/// × ~3 lampes laissent une marge confortable.
+const LIGHT_CAPACITY: usize = 256;
+
+/// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
+const MAX_TLAS_INSTANCES: u32 = 64;
+
+/// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
+fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
+    let t = m.transpose().to_cols_array();
+    t[..12].try_into().unwrap()
+}
+
+/// La fabrique de BLAS : buffers de sommets/indices identité + la
+/// structure du pilote, prête à construire. Partagée entre la horde
+/// (à la création) et les chunks (à chaque changement de résidence).
+fn make_blas_raw(
+    device: &wgpu::Device,
+    label: &str,
+    count: usize,
+    fast_build: bool,
+) -> (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::BlasTriangleGeometrySizeDescriptor,
+    wgpu::Blas,
+) {
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (count * 3 * 12) as u64, // 3 sommets × vec3<f32>
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let identity_indices: Vec<u32> = (0..(count * 3) as u32).collect();
+    let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&identity_indices),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        },
+    );
+    let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: (count * 3) as u32,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some((count * 3) as u32),
+        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    let blas = device.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some(label),
+            flags: if fast_build {
+                wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+            } else {
+                wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+            },
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size.clone()],
+        },
+    );
+    (vertex_buffer, index_buffer, size, blas)
+}
+
+/// Le GPU d'un chunk résident : sa géométrie porte son propre BLAS,
+/// référencé par le TLAS tant que le chunk est dans la résidence.
+struct ChunkGpu {
+    chunk: std::sync::Arc<crate::world::Chunk>,
+    vertex_buffer: wgpu::Buffer,
+    index_buffer: wgpu::Buffer,
+    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: wgpu::Blas,
+    tri_count: usize,
+}
+
 /// DLSS actif : le path tracer rend en basse résolution, DLSS reconstruit
 /// (et, en Ray Reconstruction, débruite) à la résolution d'affichage.
 struct DlssState {
@@ -733,10 +550,6 @@ pub struct RayTracer {
     triangle_buffer: wgpu::Buffer,
     /// Les positions seules (buffer « chaud » de la traversée logicielle).
     tri_pos_buffer: wgpu::Buffer,
-    /// Les structures d'accélération du pilote : le décor est construit
-    /// une fois (son BLAS reste référencé par le TLAS), chaque personnage
-    /// est reconstruit à chaque pose.
-    _static_blas: wgpu::Blas,
     tlas: wgpu::Tlas,
     /// Les triangles de la frame précédente (même ordre, stable) : la
     /// matière première des motion vectors.
@@ -752,8 +565,15 @@ pub struct RayTracer {
     /// ordre) — de simples bouchons tant qu'aucune voie logicielle n'a
     /// tourné.
     oracle_capacity: usize,
-    /// La partie fixe de la scène (pièce, cube, lampes), en espace MONDE.
-    static_triangles: Vec<Triangle>,
+    /// Le générateur de monde et sa mémoïse de chunks.
+    world: crate::world::World,
+    /// Les chunks résidents, dans l'ordre d'assemblage (déterministe).
+    resident: Vec<(i32, i32)>,
+    /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
+    chunks_gpu: std::collections::HashMap<(i32, i32), ChunkGpu>,
+    /// L'assemblage des chunks résidents : la « partie statique » de la
+    /// frame, reconstruite au passage d'une frontière de chunk.
+    static_region: Vec<Triangle>,
     /// Les espèces de la horde : un modèle skinné + son BLAS chacun.
     slots: Vec<CharacterSlot>,
     /// Les instances de la horde : (espèce, transformation monde).
@@ -838,20 +658,15 @@ impl RayTracer {
         });
 
         // --- Les données de la scène ------------------------------------
-        let lights = demo_lights();
-        let light_data = if lights.is_empty() {
-            vec![QuadLight::zeroed()]
-        } else {
-            lights.clone()
-        };
-        let light_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("lampes"),
-                contents: bytemuck::cast_slice(&light_data),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
+        // Les lampes viennent des CHUNKS résidents : le buffer est à
+        // capacité fixe (rempli par update_residency), pour ne jamais
+        // avoir à rattacher les bind groups au passage d'une frontière.
+        let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("lampes"),
+            size: (LIGHT_CAPACITY * std::mem::size_of::<QuadLight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         // (le décor est construit plus bas, une fois les cartes chargées)
         // Les modèles de l'utilisateur, trop lourds pour git : chargés
         // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
@@ -1011,8 +826,9 @@ impl RayTracer {
             }
         }
 
-        let static_triangles = demo_triangles(brick, &brick_height);
-        let static_count = static_triangles.len();
+        // Le générateur de monde : la ruine se déplace UNE fois ici, les
+        // chunks viendront à la demande (update_residency, dans render).
+        let world = crate::world::World::new(brick, &brick_height);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
         // [statique | espèces locales], où la horde ne coûte qu'une fois
@@ -1023,7 +839,9 @@ impl RayTracer {
         // ensure_scene_capacity). Le plafond de 128 Mo de wgpu ne
         // contraint donc plus que les oracles, jamais la scène rendue —
         // c'est la porte d'entrée de l'openworld.
-        let grouped_count = static_count + models_count;
+        // Au départ, aucun chunk résident : la capacité initiale couvre
+        // les espèces ; la première résidence fera grandir les buffers.
+        let grouped_count = models_count.max(64);
         let triangle_count = grouped_count;
 
         // Le tableau de textures : une couche par image, toutes à la même
@@ -1219,48 +1037,10 @@ impl RayTracer {
         // place 1 instance de décor + N instances de personnages.
         // (Indices identité : le chemin non indexé de wgpu expérimental
         // passe un nombre de primitives faux au pilote — appris à la dure.)
-        let make_blas = |label: &str, count: usize, fast_build: bool| {
-            let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some(label),
-                size: (count * 3 * 12) as u64, // 3 sommets × vec3<f32>
-                usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let identity_indices: Vec<u32> = (0..(count * 3) as u32).collect();
-            let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
-                device,
-                &wgpu::util::BufferInitDescriptor {
-                    label: Some(label),
-                    contents: bytemuck::cast_slice(&identity_indices),
-                    usage: wgpu::BufferUsages::BLAS_INPUT,
-                },
-            );
-            let size = wgpu::BlasTriangleGeometrySizeDescriptor {
-                vertex_format: wgpu::VertexFormat::Float32x3,
-                vertex_count: (count * 3) as u32,
-                index_format: Some(wgpu::IndexFormat::Uint32),
-                index_count: Some((count * 3) as u32),
-                flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
-            };
-            let blas = device.create_blas(
-                &wgpu::CreateBlasDescriptor {
-                    label: Some(label),
-                    flags: if fast_build {
-                        wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
-                    } else {
-                        wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
-                    },
-                    update_mode: wgpu::AccelerationStructureUpdateMode::Build,
-                },
-                wgpu::BlasGeometrySizeDescriptors::Triangles {
-                    descriptors: vec![size.clone()],
-                },
-            );
-            (vertex_buffer, index_buffer, size, blas)
-        };
-        let (static_blas_vertex_buffer, static_blas_index_buffer, static_blas_size, static_blas) =
-            make_blas("BLAS décor", static_count, false);
-        // Un BLAS par espèce de la horde.
+        let make_blas =
+            |label: &str, count: usize, fast_build: bool| make_blas_raw(device, label, count, fast_build);
+        // Un BLAS par espèce de la horde. (Ceux des chunks se créent à la
+        // résidence, avec la même fabrique.)
         let slots: Vec<CharacterSlot> = models
             .into_iter()
             .map(|model| {
@@ -1280,66 +1060,14 @@ impl RayTracer {
             })
             .collect();
 
-        // Le décor ne bouge jamais : sommets envoyés et BLAS construit
-        // une fois pour toutes, ici.
-        {
-            let flat: Vec<[f32; 3]> = static_triangles
-                .iter()
-                .flat_map(|t| [t.v0, t.v1, t.v2])
-                .collect();
-            queue.write_buffer(&static_blas_vertex_buffer, 0, bytemuck::cast_slice(&flat));
-            let mut encoder =
-                device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("construction BLAS décor"),
-                });
-            encoder.build_acceleration_structures(
-                std::iter::once(&wgpu::BlasBuildEntry {
-                    blas: &static_blas,
-                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                        wgpu::BlasTriangleGeometry {
-                            size: &static_blas_size,
-                            vertex_buffer: &static_blas_vertex_buffer,
-                            first_vertex: 0,
-                            vertex_stride: 12,
-                            index_buffer: Some(&static_blas_index_buffer),
-                            first_index: Some(0),
-                            transform_buffer: None,
-                            transform_buffer_offset: None,
-                        },
-                    ]),
-                }),
-                std::iter::empty(),
-            );
-            queue.submit([encoder.finish()]);
-        }
-
-        let mut tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
+        // Le TLAS : chunks résidents + horde, remplis par
+        // update_residency (le décor N'EXISTE PAS encore à la création).
+        let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
             label: Some("TLAS scène"),
-            max_instances: 1 + instances.len() as u32,
+            max_instances: MAX_TLAS_INSTANCES,
             flags: wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE,
             update_mode: wgpu::AccelerationStructureUpdateMode::Build,
         });
-        // Instance 0 : le décor, identité, custom_data = 0.
-        // Instances 1..N : la horde, custom_data = espèce + 1 (le shader
-        // saura à quel offset lire les attributs).
-        let to_rows_4x3 = |m: &glam::Mat4| -> [f32; 12] {
-            let t = m.transpose().to_cols_array();
-            t[..12].try_into().unwrap()
-        };
-        tlas[0] = Some(wgpu::TlasInstance::new(
-            &static_blas,
-            to_rows_4x3(&glam::Mat4::IDENTITY),
-            0,
-            0xFF,
-        ));
-        for (i, (slot, m)) in instances.iter().enumerate() {
-            tlas[1 + i] = Some(wgpu::TlasInstance::new(
-                &slots[*slot as usize].blas,
-                to_rows_4x3(m),
-                slot + 1,
-                0xFF,
-            ));
-        }
         // Construction initiale des BLAS de la horde (poses vides, buffers
         // à zéro) puis du TLAS : le shader LIE toujours le TLAS, même en
         // voie logicielle — wgpu exige qu'il ait été construit une fois.
@@ -1764,7 +1492,7 @@ impl RayTracer {
             tonemap_blit_pipeline,
             uniform_buffer,
             light_buffer,
-            light_count: lights.len() as u32,
+            light_count: 0,
             triangle_buffer,
             tri_pos_buffer,
             prev_triangle_buffer,
@@ -1773,9 +1501,11 @@ impl RayTracer {
             attr_capacity: triangle_count,
             oracle_capacity: ORACLE_MIN_CAPACITY,
             triangle_count: grouped_count as u32,
-            _static_blas: static_blas,
             tlas,
-            static_triangles,
+            world,
+            resident: Vec::new(),
+            chunks_gpu: std::collections::HashMap::new(),
+            static_region: Vec::new(),
             slots,
             instances,
             current_triangles: Vec::with_capacity(triangle_count),
@@ -2019,6 +1749,153 @@ impl RayTracer {
         }
     }
 
+    /// Fait suivre la résidence des chunks à l'œil. Retourne vrai si
+    /// elle a changé — attributs, lampes et instances du TLAS ont alors
+    /// été refaits, et l'appelant doit reconstruire la scène de frame.
+    fn update_residency(
+        &mut self,
+        gpu: &crate::gpu::GpuContext,
+        queue: &wgpu::Queue,
+        eye: Vec3,
+    ) -> bool {
+        let desired = crate::world::World::resident_around(eye);
+        if desired == self.resident {
+            return false;
+        }
+
+        // Les chunks partis rendent leur GPU (BLAS compris) ; les
+        // arrivés génèrent leur géométrie et construisent le leur.
+        self.chunks_gpu.retain(|k, _| desired.contains(k));
+        let mut fresh: Vec<(i32, i32)> = Vec::new();
+        for &key in &desired {
+            if self.chunks_gpu.contains_key(&key) {
+                continue;
+            }
+            let chunk = self.world.chunk(key.0, key.1);
+            let tri_count = chunk.triangle_count();
+            let (vertex_buffer, index_buffer, size, blas) =
+                make_blas_raw(&gpu.device, "BLAS chunk", tri_count.max(1), false);
+            // Les positions seules comptent pour le BLAS : l'index de
+            // lampe des attributs sera global, celui-ci est indifférent.
+            let geo = chunk.geometry(0);
+            let flat: Vec<[f32; 3]> =
+                geo.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+            if !flat.is_empty() {
+                queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
+            }
+            self.chunks_gpu.insert(
+                key,
+                ChunkGpu {
+                    chunk,
+                    vertex_buffer,
+                    index_buffer,
+                    size,
+                    blas,
+                    tri_count,
+                },
+            );
+            fresh.push(key);
+        }
+        if !fresh.is_empty() {
+            let mut encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("construction BLAS chunks"),
+                    });
+            let entries: Vec<wgpu::BlasBuildEntry> = fresh
+                .iter()
+                .map(|k| {
+                    let c = &self.chunks_gpu[k];
+                    wgpu::BlasBuildEntry {
+                        blas: &c.blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                            wgpu::BlasTriangleGeometry {
+                                size: &c.size,
+                                vertex_buffer: &c.vertex_buffer,
+                                first_vertex: 0,
+                                vertex_stride: 12,
+                                index_buffer: Some(&c.index_buffer),
+                                first_index: Some(0),
+                                transform_buffer: None,
+                                transform_buffer_offset: None,
+                            },
+                        ]),
+                    }
+                })
+                .collect();
+            encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
+            queue.submit([encoder.finish()]);
+        }
+
+        // L'assemblage : les attributs des chunks bout à bout, les
+        // lampes renumérotées GLOBALEMENT au passage (le triangle de
+        // lampe porte l'index de SA lampe dans le buffer résident).
+        self.static_region.clear();
+        let mut lights: Vec<QuadLight> = Vec::new();
+        let mut bases: Vec<(usize, (i32, i32))> = Vec::new();
+        for &key in &desired {
+            let slot = &self.chunks_gpu[&key];
+            bases.push((self.static_region.len(), key));
+            let light_base = lights.len();
+            self.static_region.extend(slot.chunk.geometry(light_base));
+            lights.extend_from_slice(&slot.chunk.lights);
+        }
+        assert!(
+            lights.len() <= LIGHT_CAPACITY,
+            "trop de lampes résidentes ({})",
+            lights.len()
+        );
+        if !lights.is_empty() {
+            queue.write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
+        }
+        self.light_count = lights.len() as u32;
+
+        // Le TLAS : les chunks à l'identité, puis la horde. custom_data
+        // encode (base d'attributs << 1) | skinné : plus d'offsets
+        // câblés dans le shader, chaque instance porte le sien.
+        let tlas = &mut self.tlas;
+        let chunks_gpu = &self.chunks_gpu;
+        let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
+        let mut idx = 0usize;
+        for (base, key) in &bases {
+            let slot = &chunks_gpu[key];
+            if slot.tri_count == 0 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &slot.blas,
+                identity,
+                (*base as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        let mut species_base = self.static_region.len();
+        let species_bases: Vec<usize> = self
+            .slots
+            .iter()
+            .map(|s| {
+                let b = species_base;
+                species_base += s.tri_count;
+                b
+            })
+            .collect();
+        for (slot_index, m) in &self.instances {
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &self.slots[*slot_index as usize].blas,
+                to_rows_4x3(m),
+                ((species_bases[*slot_index as usize] as u32) << 1) | 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        for i in idx..MAX_TLAS_INSTANCES as usize {
+            tlas[i] = None;
+        }
+        self.resident = desired;
+        true
+    }
+
     /// Garantit la place pour `needed` triangles. Côté ATTRIBUTS (les
     /// deux buffers que toutes les voies lisent), et — si une voie
     /// logicielle le demande — côté ORACLE (positions chaudes, BVH,
@@ -2122,6 +1999,7 @@ impl RayTracer {
     pub fn limit_instances_for_tests(&mut self, n: usize) {
         self.instances.truncate(n);
         self.last_scene_time = None; // forcer la re-préparation
+        self.resident.clear(); // et la résidence : le TLAS liste la horde
     }
 
     /// Le mode DLSS actif.
@@ -2306,6 +2184,12 @@ impl RayTracer {
         // 2. Reconstruire le BVH sur la scène complète ;
         // 3. Renvoyer les deux au GPU.
         // Temps figé (pause) : rien de tout ça, la scène n'a pas bougé.
+        // Le MONDE suit l'œil : au passage d'une frontière de chunk, la
+        // résidence change — nouveaux BLAS, assemblage et lampes refaits,
+        // et la scène est marquée à reconstruire.
+        if self.update_residency(gpu, queue, camera.eye) {
+            self.last_scene_time = None;
+        }
         let time_changed = self.last_scene_time != Some(time_secs);
         let mode_changed = self.last_scene_traversal != Some(self.traversal);
         if time_changed || mode_changed {
@@ -2329,9 +2213,9 @@ impl RayTracer {
                 // locales], le TLAS place les instances — la horde est
                 // gratuite, chaque espèce n'existe qu'une fois.
                 self.current_triangles.clear();
-                self.current_triangles.extend_from_slice(&self.static_triangles);
+                self.current_triangles.extend_from_slice(&self.static_region);
                 self.prev_triangles.clear();
-                self.prev_triangles.extend_from_slice(&self.static_triangles);
+                self.prev_triangles.extend_from_slice(&self.static_region);
                 for slot in &self.slots {
                     self.current_triangles.extend_from_slice(&slot.local);
                     self.prev_triangles.extend_from_slice(&slot.local_prev);
@@ -2414,8 +2298,8 @@ impl RayTracer {
                 };
                 let mut current = std::mem::take(&mut self.current_triangles);
                 let mut prev = std::mem::take(&mut self.prev_triangles);
-                bake(false, &self.static_triangles, &self.slots, &self.instances, &mut current);
-                bake(true, &self.static_triangles, &self.slots, &self.instances, &mut prev);
+                bake(false, &self.static_region, &self.slots, &self.instances, &mut current);
+                bake(true, &self.static_region, &self.slots, &self.instances, &mut prev);
                 self.current_triangles = current;
                 self.prev_triangles = prev;
 
@@ -2502,7 +2386,7 @@ impl RayTracer {
             depth_linear: depth_linear as u32,
             light_count: self.light_count,
             sun_enabled: self.sun_enabled as u32,
-            static_tri_count: self.static_triangles.len() as u32,
+            static_tri_count: self.static_region.len() as u32,
             char0_tri_count: self.slots.first().map_or(0, |s| s.tri_count) as u32,
             debug_view: self.debug_view as u32,
             sky_textured: self.sky_textured as u32,

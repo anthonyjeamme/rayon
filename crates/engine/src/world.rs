@@ -1,0 +1,388 @@
+//! Le MONDE en chunks : une grille infinie, générée par hachage.
+//!
+//! Chaque case de 12 m × 12 m se déduit entièrement de ses coordonnées :
+//! mêmes coordonnées, même chunk — au triangle près. C'est la clef de
+//! voûte du streaming : rien à sauvegarder, rien à synchroniser, les
+//! oracles logiciels reproduisent le monde exact que la voie matérielle
+//! rend, et un golden test reste un golden test.
+//!
+//! Un chunk fournit deux choses : sa géométrie SOLIDE (pylônes, ruines,
+//! cubes — en espace monde, le TLAS place chaque chunk avec l'identité)
+//! et ses LAMPES. Les triangles de lampe sont ajoutés à l'assemblage par
+//! le raytracer, qui seul connaît l'index GLOBAL de chaque lampe dans le
+//! buffer résident.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use glam::Vec3;
+
+use crate::raytracer::{BrickMaps, QuadLight, Triangle};
+
+/// Côté d'un chunk, en mètres.
+pub const CHUNK_SIZE: f32 = 12.0;
+/// Rayon de résidence, en chunks : 2 → un carré de 5 × 5 autour de la
+/// caméra, soit 60 m de monde éclairé. Le reste n'existe pas (encore).
+pub const RESIDENT_RADIUS: i32 = 2;
+
+/// Un chunk généré : la matière et les lampes.
+pub struct Chunk {
+    /// Géométrie solide, en espace MONDE (le TLAS place à l'identité).
+    pub solid: Vec<Triangle>,
+    /// Les lampes du chunk. Leur géométrie visible est ajoutée par
+    /// l'assemblage (l'index global n'est connu qu'à ce moment-là).
+    pub lights: Vec<QuadLight>,
+}
+
+impl Chunk {
+    /// Nombre total de triangles une fois les lampes ajoutées — la
+    /// taille que le BLAS et l'assemblage doivent prévoir.
+    pub fn triangle_count(&self) -> usize {
+        self.solid.len() + self.lights.len() * 2
+    }
+
+    /// La géométrie complète [solide | lampes], les lampes numérotées à
+    /// partir de `light_base` (l'index global de la première). Le BLAS
+    /// est construit sur cet ordre : l'assemblage DOIT le reproduire.
+    pub fn geometry(&self, light_base: usize) -> Vec<Triangle> {
+        let mut out = self.solid.clone();
+        for (i, light) in self.lights.iter().enumerate() {
+            out.extend_from_slice(&light.as_triangles(light_base + i));
+        }
+        out
+    }
+}
+
+/// Le générateur : l'état partagé (la ruine pré-déplacée) + la mémoïse.
+pub struct World {
+    brick: BrickMaps,
+    /// La ruine de briques, déplacée UNE fois en espace local (coin à
+    /// l'origine, face +z), puis posée par translation/rotation. La
+    /// subdivision adaptative coûte des secondes : on ne la paie qu'au
+    /// démarrage, jamais au passage d'une frontière de chunk.
+    ruin: Vec<Triangle>,
+    cache: HashMap<(i32, i32), Arc<Chunk>>,
+}
+
+/// PCG déterministe sur les coordonnées : le hasard FIGÉ du monde.
+fn hash(cx: i32, cz: i32, salt: u32) -> u32 {
+    let mut state = (cx as u32).wrapping_mul(0x9E37_79B9)
+        ^ (cz as u32).wrapping_mul(0x85EB_CA6B)
+        ^ salt.wrapping_mul(0xC2B2_AE35);
+    state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+    let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+    (word >> 22) ^ word
+}
+
+/// Un flottant [0, 1) tiré du hachage.
+fn hashf(cx: i32, cz: i32, salt: u32) -> f32 {
+    hash(cx, cz, salt) as f32 * (1.0 / 4_294_967_296.0)
+}
+
+impl World {
+    pub fn new(brick: BrickMaps, height: &crate::displace::HeightMap) -> Self {
+        // La ruine locale : 6,4 m × 3,4 m, mêmes cartes que le mur
+        // d'origine mais un seuil d'erreur plus lâche (3 cm) — un pan de
+        // ruine par-ci par-là n'a pas besoin de la finesse d'un mur de
+        // premier plan, et le budget triangles est multiplié par le
+        // nombre de ruines résidentes.
+        let surface = crate::displace::displace_adaptive(
+            &crate::displace::Displacement {
+                corner: Vec3::ZERO,
+                edge_u: Vec3::new(6.4, 0.0, 0.0),
+                edge_v: Vec3::new(0.0, 3.4, 0.0),
+                tile: 3.2,
+                amplitude: 0.06,
+                vertices_per_meter: 40.0,
+                range: (0.45, 0.80),
+                height,
+            },
+            &crate::displace::Adaptive {
+                max_error: 0.030,
+                base_cell: 0.25,
+                max_level: 4,
+            },
+        );
+        let mut ruin = Vec::new();
+        for tri in surface.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+            let mut t = Triangle::smooth(
+                surface.positions[i0],
+                surface.positions[i1],
+                surface.positions[i2],
+                surface.normals[i0],
+                surface.normals[i1],
+                surface.normals[i2],
+                [1.0, 1.0, 1.0],
+                0.0,
+            )
+            .with_uvs(surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
+            .with_roughness(0.85);
+            t.textured = brick.base;
+            t.normal_tex = brick.normal;
+            t.rough_tex = brick.roughness;
+            ruin.push(t);
+        }
+        log::info!("ruine de briques déplacée : {} triangles", ruin.len());
+        Self {
+            brick,
+            ruin,
+            cache: HashMap::new(),
+        }
+    }
+
+    /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
+    /// l'assemblage des attributs et des lampes en dépend).
+    pub fn resident_around(eye: Vec3) -> Vec<(i32, i32)> {
+        let cx = (eye.x / CHUNK_SIZE).floor() as i32;
+        let cz = (eye.z / CHUNK_SIZE).floor() as i32;
+        let mut out = Vec::new();
+        for z in cz - RESIDENT_RADIUS..=cz + RESIDENT_RADIUS {
+            for x in cx - RESIDENT_RADIUS..=cx + RESIDENT_RADIUS {
+                out.push((x, z));
+            }
+        }
+        out
+    }
+
+    /// Le chunk (cx, cz), généré à la première demande puis mémoïsé.
+    pub fn chunk(&mut self, cx: i32, cz: i32) -> Arc<Chunk> {
+        if let Some(c) = self.cache.get(&(cx, cz)) {
+            return c.clone();
+        }
+        let c = Arc::new(self.generate(cx, cz));
+        self.cache.insert((cx, cz), c.clone());
+        c
+    }
+
+    /// La recette d'un chunk. Tout vient du hachage des coordonnées.
+    fn generate(&self, cx: i32, cz: i32) -> Chunk {
+        let origin = Vec3::new(cx as f32 * CHUNK_SIZE, -1.0, cz as f32 * CHUNK_SIZE);
+        let mut solid = Vec::new();
+        let mut lights = Vec::new();
+        let (cube_verts, cube_idx) = crate::mesh::cube();
+
+        // Une boîte posée au sol : le legos de tout le chunk.
+        let push_box = |center: Vec3, half: Vec3, yaw: f32, albedo: [f32; 3],
+                            steel: bool,
+                            out: &mut Vec<Triangle>| {
+            let rot = glam::Mat3::from_rotation_y(yaw);
+            for tri in cube_idx.chunks(3) {
+                let p = |i: u16| {
+                    center + rot * (Vec3::from(cube_verts[i as usize].position) * half)
+                };
+                let t = Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), albedo, 0.04);
+                out.push(if steel {
+                    t.metal(0.22)
+                } else {
+                    t.with_roughness(0.75)
+                });
+            }
+        };
+
+        // Les PYLÔNES : 2 à 4, sur une sous-grille 2×2 tremblée — jamais
+        // au bord (une lanterne déportée doit rester dans son chunk).
+        let count = 2 + (hash(cx, cz, 1) % 3) as usize;
+        for p in 0..count {
+            let (gx, gz) = ((p % 2) as f32, (p / 2 % 2) as f32);
+            let jx = hashf(cx, cz, 10 + p as u32) * 3.0 - 1.5;
+            let jz = hashf(cx, cz, 20 + p as u32) * 3.0 - 1.5;
+            let x = origin.x + 3.0 + gx * 6.0 + jx;
+            let z = origin.z + 3.0 + gz * 6.0 + jz;
+            let h = 2.5 + hashf(cx, cz, 30 + p as u32) * 3.0;
+            let yaw = hashf(cx, cz, 40 + p as u32) * std::f32::consts::TAU;
+            let steel = hash(cx, cz, 50 + p as u32) % 5 == 0;
+            push_box(
+                Vec3::new(x, -1.0 + h * 0.5, z),
+                Vec3::new(0.30, h * 0.5, 0.30),
+                yaw,
+                if steel {
+                    [0.60, 0.61, 0.65]
+                } else {
+                    [0.30, 0.29, 0.28]
+                },
+                steel,
+                &mut solid,
+            );
+            // Une LANTERNE sur environ un pylône sur deux : un petit
+            // panneau sous potence, déporté vers le centre du chunk.
+            if hash(cx, cz, 60 + p as u32) % 2 == 0 {
+                let center = origin + Vec3::new(CHUNK_SIZE * 0.5, 0.0, CHUNK_SIZE * 0.5);
+                let toward =
+                    (Vec3::new(center.x - x, 0.0, center.z - z)).normalize_or_zero();
+                let c = Vec3::new(x, -1.0 + h * 0.62, z) + toward * 0.60;
+                let warm = hash(cx, cz, 70 + p as u32) % 4 != 0;
+                let tint: [f32; 3] = if warm {
+                    [1.00, 0.62, 0.30]
+                } else {
+                    [0.72, 0.84, 1.00]
+                };
+                let power = 14.0 + hashf(cx, cz, 80 + p as u32) * 14.0;
+                lights.push(QuadLight::new(
+                    c + Vec3::new(-0.16, 0.0, -0.16),
+                    Vec3::new(0.0, 0.0, 0.32),
+                    Vec3::new(0.32, 0.0, 0.0),
+                    [power * tint[0], power * tint[1], power * tint[2]],
+                ));
+            }
+        }
+
+        // Une RUINE de briques, un chunk sur six : le pan pré-déplacé,
+        // posé le long d'une direction cardinale hachée.
+        if hash(cx, cz, 2) % 6 == 0 {
+            let quarter = (hash(cx, cz, 3) % 4) as f32 * std::f32::consts::FRAC_PI_2;
+            let rot = glam::Mat3::from_rotation_y(quarter);
+            let place = origin
+                + Vec3::new(
+                    1.6 + hashf(cx, cz, 4) * 2.0,
+                    0.0,
+                    1.6 + hashf(cx, cz, 5) * 2.0,
+                );
+            for t in &self.ruin {
+                let mut w = *t;
+                w.v0 = (place + rot * Vec3::from(t.v0)).to_array();
+                w.v1 = (place + rot * Vec3::from(t.v1)).to_array();
+                w.v2 = (place + rot * Vec3::from(t.v2)).to_array();
+                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                solid.push(w);
+            }
+        }
+
+        // Un CUBE D'OR un chunk sur huit ; un BLOC DE VERRE (avec son
+        // accent de couleur derrière) sur un autre huitième. Les vitrines
+        // des matériaux vivent dans le monde, pas dans une scène de démo.
+        let relic = hash(cx, cz, 6) % 8;
+        let rx = origin.x + 4.0 + hashf(cx, cz, 7) * 4.0;
+        let rz = origin.z + 4.0 + hashf(cx, cz, 8) * 4.0;
+        if relic == 3 {
+            const OR: [f32; 3] = [1.00, 0.77, 0.34];
+            let s = 0.45 + hashf(cx, cz, 9) * 0.3;
+            let yaw = hashf(cx, cz, 11) * std::f32::consts::TAU;
+            let rot = glam::Mat3::from_rotation_y(yaw);
+            for tri in cube_idx.chunks(3) {
+                let p = |i: u16| {
+                    Vec3::new(rx, -1.0 + s, rz)
+                        + rot * (Vec3::from(cube_verts[i as usize].position) * s)
+                };
+                solid.push(
+                    Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), OR, 0.0).metal(0.35),
+                );
+            }
+            // Sa braise, au pied.
+            lights.push(QuadLight::new(
+                Vec3::new(rx - 0.45, -0.95, rz - 0.15),
+                Vec3::new(0.40, 0.0, 0.20),
+                Vec3::new(0.0, 0.22, 0.0),
+                [6.5, 1.4, 0.5],
+            ));
+        } else if relic == 5 {
+            let yaw = hashf(cx, cz, 12) * std::f32::consts::TAU;
+            let rot = glam::Mat3::from_rotation_y(yaw);
+            let half = Vec3::new(0.45, 0.95, 0.45);
+            for tri in cube_idx.chunks(3) {
+                let p = |i: u16| {
+                    Vec3::new(rx, -1.0 + half.y, rz)
+                        + rot * (Vec3::from(cube_verts[i as usize].position) * half)
+                };
+                solid.push(
+                    Triangle::flat(
+                        p(tri[0]),
+                        p(tri[1]),
+                        p(tri[2]),
+                        [0.92, 0.98, 0.96],
+                        0.0,
+                    )
+                    .glass(),
+                );
+            }
+            // L'accent derrière le verre : la teinte est hachée aussi.
+            let hue = hashf(cx, cz, 13);
+            let accent = [
+                1.2 + 6.0 * (1.0 - hue),
+                2.6,
+                1.2 + 6.0 * hue,
+            ];
+            lights.push(QuadLight::new(
+                Vec3::new(rx + 0.30, -0.92, rz - 0.65),
+                Vec3::new(0.0, 0.28, 0.0),
+                Vec3::new(-0.50, 0.0, 0.25),
+                accent,
+            ));
+        }
+
+        Chunk { solid, lights }
+    }
+
+    /// Les couches de texture des briques (pour les tests).
+    pub fn brick(&self) -> BrickMaps {
+        self.brick
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flat_world() -> World {
+        World::new(BrickMaps::default(), &crate::displace::HeightMap::flat())
+    }
+
+    /// Mêmes coordonnées, même chunk — au bit près. C'est le contrat qui
+    /// rend le monde streamable ET testable.
+    #[test]
+    fn le_monde_est_deterministe() {
+        let mut a = flat_world();
+        let mut b = flat_world();
+        for &(cx, cz) in &[(0, 0), (-3, 7), (12, -5)] {
+            let ca = a.chunk(cx, cz);
+            let cb = b.chunk(cx, cz);
+            assert_eq!(ca.solid.len(), cb.solid.len());
+            assert_eq!(ca.lights.len(), cb.lights.len());
+            for (ta, tb) in ca.solid.iter().zip(cb.solid.iter()) {
+                assert_eq!(ta.v0, tb.v0);
+                assert_eq!(ta.albedo, tb.albedo);
+            }
+        }
+    }
+
+    /// Chaque chunk reste dans sa case (marge : une lanterne déportée).
+    /// Un triangle qui déborde irait se faire ranger dans le BLAS d'un
+    /// chunk mais éclairerait comme s'il vivait dans un autre.
+    #[test]
+    fn un_chunk_reste_dans_sa_case() {
+        let mut w = flat_world();
+        for &(cx, cz) in &[(0, 0), (5, -2), (-8, 3), (2, 9)] {
+            let c = w.chunk(cx, cz);
+            let (x0, z0) = (cx as f32 * CHUNK_SIZE, cz as f32 * CHUNK_SIZE);
+            for t in c.geometry(0) {
+                for v in [t.v0, t.v1, t.v2] {
+                    assert!(
+                        v[0] >= x0 - 0.01 && v[0] <= x0 + CHUNK_SIZE + 0.01,
+                        "x = {} hors de [{x0}, {}] au chunk ({cx}, {cz})",
+                        v[0],
+                        x0 + CHUNK_SIZE
+                    );
+                    assert!(
+                        v[2] >= z0 - 0.01 && v[2] <= z0 + CHUNK_SIZE + 0.01,
+                        "z = {} hors du chunk ({cx}, {cz})",
+                        v[2]
+                    );
+                }
+            }
+        }
+    }
+
+    /// L'ensemble résident : 5 × 5 centré sur la case de l'œil, dans un
+    /// ordre stable (l'assemblage des attributs en dépend).
+    #[test]
+    fn la_residence_suit_l_oeil() {
+        let r = World::resident_around(Vec3::new(0.5, 0.0, 0.5));
+        assert_eq!(r.len(), 25);
+        assert_eq!(r[0], (-2, -2));
+        assert_eq!(r[24], (2, 2));
+        let r2 = World::resident_around(Vec3::new(CHUNK_SIZE + 0.5, 0.0, 0.5));
+        assert_eq!(r2[0], (-1, -2));
+    }
+}
