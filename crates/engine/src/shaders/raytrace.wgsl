@@ -20,7 +20,7 @@ struct RtUniforms {
     eye: vec3f,      time: f32,
     right: vec3f,    half_w: f32,
     up: vec3f,       half_h: f32,
-    forward: vec3f,  sphere_count: u32,
+    forward: vec3f,  _pad_a: u32,
     size: vec2u,     triangle_count: u32,
     // 0 = brute force (oracle absolu), 1 = BVH logiciel (oracle du
     // matériel), 2 = cœurs RT (ray queries).
@@ -65,14 +65,6 @@ struct RtUniforms {
     prev_forward: vec3f, _pad7: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
-
-struct Sphere {
-    center: vec3f,
-    radius: f32,
-    albedo: vec3f,
-    reflectivity: f32,
-};
-@group(0) @binding(1) var<storage, read> spheres: array<Sphere>;
 
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba8unorm, write>;
 
@@ -264,11 +256,6 @@ fn sky_radiance(rd: vec3f) -> vec3f {
     }
     let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
     return mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);
-}
-
-fn sphere_center(i: u32) -> vec3f {
-    let s = spheres[i];
-    return s.center + vec3f(0.0, 0.15 * sin(u.time * 1.3 + f32(i) * 1.9), 0.0);
 }
 
 // ------------------------------------------------------------- hasard ----
@@ -472,17 +459,6 @@ struct Hit {
     prev_valid: bool,
 };
 
-fn hit_sphere(ro: vec3f, rd: vec3f, center: vec3f, radius: f32) -> f32 {
-    let oc = ro - center;
-    let b = dot(oc, rd);
-    let c = dot(oc, oc) - radius * radius;
-    let disc = b * b - c;
-    if disc < 0.0 {
-        return -1.0;
-    }
-    return -b - sqrt(disc);
-}
-
 struct TriHit {
     t: f32,
     u: f32,
@@ -562,23 +538,6 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.emission = vec3f(0.0);
     best.glow = vec3f(0.0);
     best.prev_valid = false;
-
-    for (var i = 0u; i < u.sphere_count; i++) {
-        let center = sphere_center(i);
-        let t = hit_sphere(ro, rd, center, spheres[i].radius);
-        if t > 1e-3 && t < best.t {
-            let p = ro + rd * t;
-            best.ok = true;
-            best.t = t;
-            best.normal = normalize(p - center);
-            best.albedo = spheres[i].albedo;
-            best.reflectivity = spheres[i].reflectivity;
-            best.metallic = 0.0;
-            best.roughness = 0.15;
-            best.emission = vec3f(0.0);
-            best.tri = -1;
-        }
-    }
 
     if u.traversal == 2u {
         // La voie matérielle : les cœurs RT répondent directement.
@@ -784,12 +743,6 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 // et on s'arrête là. C'est ~2× moins cher, et les rayons d'ombre sont
 // majoritaires dans une scène éclairée par des lampes.
 fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
-    for (var i = 0u; i < u.sphere_count; i++) {
-        let t = hit_sphere(ro, rd, sphere_center(i), spheres[i].radius);
-        if t > 1e-3 && t < t_max {
-            return true;
-        }
-    }
     let tg = hit_ground(ro, rd);
     if tg > 1e-3 && tg < t_max {
         return true;
@@ -1423,7 +1376,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             let cur_pos = u.eye + rd0 * prim.t;
             mv = screen_pos_prev(prim.prev_pos) - screen_pos(cur_pos);
         } else if prim.ok {
-            // Sol et sphères : immobiles — le mouvement vient de la caméra.
+            // Le sol : immobile — le mouvement vient de la caméra.
             let cur_pos = u.eye + rd0 * prim.t;
             mv = screen_pos_prev(cur_pos) - screen_pos(cur_pos);
         }

@@ -28,11 +28,6 @@ const CHANNEL_TOLERANCE: u8 = 3;
 const MAX_DIFFERING_RATIO: f64 = 0.002;
 
 #[test]
-fn raster_reference() {
-    check_against_reference("raster", OffscreenMode::Raster);
-}
-
-#[test]
 fn raytraced_reference() {
     check_against_reference("raytrace", OffscreenMode::RayTraced);
 }
@@ -371,10 +366,7 @@ fn dump_hw_sw_pair() {
 #[test]
 #[ignore]
 fn bless_references() {
-    for (name, mode) in [
-        ("raster", OffscreenMode::Raster),
-        ("raytrace", OffscreenMode::RayTraced),
-    ] {
+    for (name, mode) in [("raytrace", OffscreenMode::RayTraced)] {
         let img = render(mode);
         let ref_path = reference_path(name);
         std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();

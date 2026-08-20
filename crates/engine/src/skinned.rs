@@ -475,7 +475,7 @@ impl SkinnedModel {
             let (p0, n0) = self.skinned[tri[0] as usize];
             let (p1, n1) = self.skinned[tri[1] as usize];
             let (p2, n2) = self.skinned[tri[2] as usize];
-            let mut t = Triangle::smooth(p0, p1, p2, n0, n1, n2, mat.factor, 0.03, false)
+            let mut t = Triangle::smooth(p0, p1, p2, n0, n1, n2, mat.factor, 0.03)
                 .with_roughness(mat.roughness);
             if base_layer > 0.0 || emissive_layer > 0.0 {
                 t = t.with_uvs(

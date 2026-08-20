@@ -3,9 +3,8 @@
 //! - `cargo run -p viewer` : la fenêtre interactive (raytracing en direct,
 //!   Échap pour quitter). Le temps de calcul par image s'affiche dans le
 //!   titre — c'est notre thermomètre pour les optimisations à venir.
-//! - `cargo run -p viewer -- --screenshot capture.png [--raster]` : rend
-//!   une image hors écran, l'enregistre en PNG et s'arrête. `--raster`
-//!   pour l'ancien rendu rastérisé (conservé comme point de comparaison).
+//! - `cargo run -p viewer -- --screenshot capture.png [--brute|--view <nom>]` :
+//!   rend une image hors écran, l'enregistre en PNG et s'arrête.
 
 mod bench;
 mod screenshot;
@@ -23,7 +22,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::{DebugView, DlssMode, RayTracer, Traversal};
+use engine::raytracer::{DebugView, DlssMode, RayTracer};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -32,9 +31,6 @@ fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().collect();
-    if args.iter().any(|a| a == "--repro-resize") {
-        return bench::repro_resize();
-    }
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let (w, h) = args
             .get(pos + 1)
@@ -49,9 +45,7 @@ fn main() -> Result<()> {
             .filter(|a| !a.starts_with("--"))
             .cloned()
             .unwrap_or_else(|| "captures/capture.png".to_string());
-        let mode = if args.iter().any(|a| a == "--raster") {
-            OffscreenMode::Raster
-        } else if args.iter().any(|a| a == "--brute") {
+        let mode = if args.iter().any(|a| a == "--brute") {
             OffscreenMode::RayTracedBruteForce
         } else {
             OffscreenMode::RayTraced
@@ -196,13 +190,6 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Tab) => {
                         state.raytracer.debug_view = state.raytracer.debug_view.next();
                         log::info!("vue : {}", state.raytracer.debug_view.label());
-                    }
-                    // F2 : bascule cœurs RT ↔ BVH logiciel (comparaison).
-                    Key::Named(NamedKey::F2) => {
-                        state.raytracer.traversal = match state.raytracer.traversal {
-                            Traversal::Hardware => Traversal::SoftwareBvh,
-                            _ => Traversal::Hardware,
-                        };
                     }
                     // F1 : cycle DLSS Off → SuperResolution → RayReconstruction.
                     Key::Named(NamedKey::F1) => {
@@ -404,15 +391,10 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
-            let rt = match self.raytracer.traversal {
-                Traversal::Hardware => " [RT matériel]",
-                Traversal::SoftwareBvh => " [BVH logiciel]",
-                Traversal::BruteForce => " [brute force]",
-            };
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (ZQSD + clic droit : caméra, Espace : pause, Tab : vue, F1 : DLSS, F2 : matériel/logiciel)"
+                " (ZQSD + clic droit : caméra, Espace : pause, Tab : vue, F1 : DLSS)"
             };
             let view = match self.raytracer.debug_view {
                 DebugView::Off => String::new(),
@@ -433,7 +415,7 @@ impl State {
                 }
             };
             self.window.set_title(&format!(
-                "rayon — path tracing{rt}{view} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
+                "rayon — path tracing{view} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
                 1000.0 / ms
             ));
             self.frames = 0;

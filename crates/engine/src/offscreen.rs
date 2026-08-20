@@ -10,11 +10,9 @@ use anyhow::{Context, Result};
 use crate::camera::Camera;
 use crate::gpu::GpuContext;
 use crate::raytracer::{RayTracer, Traversal};
-use crate::renderer::Renderer;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OffscreenMode {
-    Raster,
     /// Le path tracer, voie par défaut (cœurs RT).
     RayTraced,
     /// Le path tracer sur notre BVH logiciel : l'oracle du matériel.
@@ -62,7 +60,6 @@ pub fn render_to_rgba(
     time_secs: f32,
 ) -> Result<Vec<u8>> {
     let spp = match mode {
-        OffscreenMode::Raster => 1,
         OffscreenMode::RayTraced
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce => OFFSCREEN_SPP,
@@ -85,7 +82,7 @@ pub fn render_to_rgba_with_spp(
     spp: u32,
 ) -> Result<Vec<u8>> {
     let config = match mode {
-        OffscreenMode::Raster | OffscreenMode::RayTraced => OffscreenConfig::default(),
+        OffscreenMode::RayTraced => OffscreenConfig::default(),
         OffscreenMode::RayTracedSoftware => OffscreenConfig {
             traversal: Some(Traversal::SoftwareBvh),
             ..Default::default()
@@ -142,10 +139,6 @@ pub fn render_to_rgba_configured(
             label: Some("encodeur hors écran"),
         });
     match mode {
-        OffscreenMode::Raster => {
-            Renderer::new(&gpu.device, format, width, height)
-                .render(&gpu.queue, &mut encoder, &view, camera, time_secs);
-        }
         OffscreenMode::RayTraced
         | OffscreenMode::RayTracedSoftware
         | OffscreenMode::RayTracedBruteForce

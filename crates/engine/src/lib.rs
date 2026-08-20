@@ -4,7 +4,7 @@
 //! - [`gpu::GpuContext`] : la connexion à la carte graphique ;
 //! - [`mesh`] : la géométrie (sommets, triangles) ;
 //! - [`camera::Camera`] : le point de vue et la projection en 2D ;
-//! - [`renderer::Renderer`] : orchestre le tout et dessine dans une
+//! - [`raytracer::RayTracer`] : le path tracer, qui dessine dans une
 //!   texture cible.
 //!
 //! Le moteur ne connaît ni les fenêtres ni le clavier : c'est le rôle de
@@ -19,5 +19,4 @@ pub mod gpu;
 pub mod mesh;
 pub mod offscreen;
 pub mod raytracer;
-pub mod renderer;
 pub mod skinned;

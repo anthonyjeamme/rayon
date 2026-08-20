@@ -16,16 +16,6 @@ use glam::Vec3;
 use crate::camera::Camera;
 
 /// Une sphère de la scène, telle que le shader la lit.
-/// Miroir exact du `struct Sphere` de raytrace.wgsl.
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-pub struct Sphere {
-    pub center: [f32; 3],
-    pub radius: f32,
-    pub albedo: [f32; 3],
-    /// 0 = mat, 1 = miroir parfait.
-    pub reflectivity: f32,
-}
 
 /// Un triangle de la scène, tel que le shader le lit.
 /// Miroir exact du `struct Triangle` de raytrace.wgsl (un vec3 occupe
@@ -34,9 +24,7 @@ pub struct Sphere {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct Triangle {
     pub v0: [f32; 3],
-    /// Rembourrage GPU recyclé en méta-donnée CPU : 1.0 = ce triangle
-    /// se déforme (l'ondulation du tore). Le shader ne le lit jamais.
-    pub deformable: f32,
+    _pad0: f32,
     pub v1: [f32; 3],
     /// Un `vec3` occupe 16 octets sur GPU : les 4 qui suivent chaque
     /// sommet seraient perdus. On y loge les deux cartes restantes plutôt
@@ -91,11 +79,10 @@ impl Triangle {
         n2: Vec3,
         albedo: [f32; 3],
         reflectivity: f32,
-        deformable: bool,
     ) -> Self {
         Self {
             v0: v0.to_array(),
-            deformable: deformable as u32 as f32,
+            _pad0: 0.0,
             v1: v1.to_array(),
             normal_tex: 0.0,
             v2: v2.to_array(),
@@ -122,7 +109,7 @@ impl Triangle {
     /// (arêtes vives voulues, comme un cube).
     pub fn flat(v0: Vec3, v1: Vec3, v2: Vec3, albedo: [f32; 3], reflectivity: f32) -> Self {
         let n = (v1 - v0).cross(v2 - v0).normalize();
-        Self::smooth(v0, v1, v2, n, n, n, albedo, reflectivity, false)
+        Self::smooth(v0, v1, v2, n, n, n, albedo, reflectivity)
     }
 
     pub fn with_emission(mut self, emission: [f32; 3]) -> Self {
@@ -458,7 +445,6 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
             surface.normals[i2],
             [1.0, 1.0, 1.0],
             0.0,
-            false,
         )
         .with_uvs(surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
         .with_roughness(0.85);
@@ -500,12 +486,6 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
     triangles
 }
 
-/// Les sphères de la scène. Vide pour l'instant : la vedette est le
-/// personnage. (Le chemin analytique reste en place, prêt à resservir.)
-pub fn demo_scene() -> Vec<Sphere> {
-    Vec::new()
-}
-
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
 /// alignements : un vec3 occupe 16 octets, le champ f32 suivant se loge
 /// dans le trou).
@@ -519,7 +499,7 @@ struct RtUniforms {
     up: [f32; 3],
     half_h: f32,
     forward: [f32; 3],
-    sphere_count: u32,
+    _pad_a: u32,
     size: [u32; 2],
     triangle_count: u32,
     traversal: u32,
@@ -708,7 +688,6 @@ pub struct RayTracer {
     /// Blit avec tone mapping : pour la sortie HDR de DLSS.
     tonemap_blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
-    sphere_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
     light_count: u32,
     triangle_buffer: wgpu::Buffer,
@@ -741,7 +720,6 @@ pub struct RayTracer {
     nodes: Vec<crate::bvh::BvhNode>,
     /// La table d'indices qui va avec (stable entre deux rebuilds).
     order: Vec<u32>,
-    sphere_count: u32,
     triangle_count: u32,
     /// Matériel par défaut ; les deux voies logicielles restent les
     /// oracles — les trois doivent produire la même image, c'est testé.
@@ -804,23 +782,6 @@ impl RayTracer {
         });
 
         // --- Les données de la scène ------------------------------------
-        let spheres = demo_scene();
-        // Un buffer de taille zéro est interdit : s'il n'y a pas de sphère,
-        // on alloue une entrée factice que le shader ne lira jamais
-        // (sphere_count = 0).
-        let sphere_data = if spheres.is_empty() {
-            vec![Sphere::zeroed()]
-        } else {
-            spheres.clone()
-        };
-        let sphere_buffer = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor {
-                label: Some("sphères"),
-                contents: bytemuck::cast_slice(&sphere_data),
-                usage: wgpu::BufferUsages::STORAGE,
-            },
-        );
         let lights = demo_lights();
         let light_data = if lights.is_empty() {
             vec![QuadLight::zeroed()]
@@ -1293,16 +1254,6 @@ impl RayTracer {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::StorageTexture {
@@ -1605,7 +1556,6 @@ impl RayTracer {
             &compute_layout,
             &blit_layout,
             &uniform_buffer,
-            &sphere_buffer,
             &light_buffer,
             &triangle_buffer,
             &tri_pos_buffer,
@@ -1626,7 +1576,6 @@ impl RayTracer {
             blit_pipeline,
             tonemap_blit_pipeline,
             uniform_buffer,
-            sphere_buffer,
             light_buffer,
             light_count: lights.len() as u32,
             triangle_buffer,
@@ -1634,7 +1583,6 @@ impl RayTracer {
             prev_triangle_buffer,
             order_buffer,
             bvh_buffer,
-            sphere_count: spheres.len() as u32,
             triangle_count: grouped_count as u32,
             _static_blas: static_blas,
             tlas,
@@ -1677,7 +1625,6 @@ impl RayTracer {
         compute_layout: &wgpu::BindGroupLayout,
         blit_layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
-        sphere_buffer: &wgpu::Buffer,
         light_buffer: &wgpu::Buffer,
         triangle_buffer: &wgpu::Buffer,
         tri_pos_buffer: &wgpu::Buffer,
@@ -1763,10 +1710,6 @@ impl RayTracer {
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: uniform_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: sphere_buffer.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
@@ -1879,7 +1822,6 @@ impl RayTracer {
             &self.compute_layout,
             &self.blit_layout,
             &self.uniform_buffer,
-            &self.sphere_buffer,
             &self.light_buffer,
             &self.triangle_buffer,
             &self.tri_pos_buffer,
@@ -2267,7 +2209,7 @@ impl RayTracer {
             up: up.to_array(),
             half_h,
             forward: forward.to_array(),
-            sphere_count: self.sphere_count,
+            _pad_a: 0,
             size: [self.width, self.height],
             triangle_count: self.triangle_count,
             traversal: match self.traversal {
