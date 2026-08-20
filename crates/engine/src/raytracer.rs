@@ -509,6 +509,9 @@ struct SizeDependent {
     normal_rough_view: wgpu::TextureView,
     diffuse_view: wgpu::TextureView,
     specular_view: wgpu::TextureView,
+    /// Distance entre le point vu et ce que son reflet touche : le guide
+    /// qui empêche DLSS de traîner les reflets.
+    spec_mv_view: wgpu::TextureView,
 }
 
 /// Comment les rayons trouvent leurs intersections.
@@ -564,10 +567,15 @@ pub enum DebugView {
     Uvs = 5,
     Albedo = 6,
     Roughness = 7,
+    /// Le mouvement de ce qui se REFLÈTE, distinct de celui de la
+    /// surface. Vert là où le reflet bouge — un miroir immobile devant
+    /// une scène animée doit y apparaître vert, alors que son propre
+    /// motion vector est nul.
+    SpecularMotion = 8,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 8] = [
+    pub const ALL: [DebugView; 9] = [
         DebugView::Off,
         DebugView::Wireframe,
         DebugView::Density,
@@ -576,6 +584,7 @@ impl DebugView {
         DebugView::Uvs,
         DebugView::Albedo,
         DebugView::Roughness,
+        DebugView::SpecularMotion,
     ];
 
     pub fn label(self) -> &'static str {
@@ -588,6 +597,7 @@ impl DebugView {
             DebugView::Uvs => "UV",
             DebugView::Albedo => "albédo",
             DebugView::Roughness => "rugosité",
+            DebugView::SpecularMotion => "reflets",
         }
     }
 
@@ -1363,6 +1373,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 20 : les motion vectors des reflets (guide spéculaire).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 20,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rg32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
                 // 14 : les lampes (échantillonnage direct des sources).
                 wgpu::BindGroupLayoutEntry {
                     binding: 14,
@@ -1676,6 +1697,10 @@ impl RayTracer {
             "albedo spéculaire (entrée DLSS-RR)",
             wgpu::TextureFormat::Rgba8Unorm,
         );
+        let spec_mv_view = aux(
+            "motion vectors des reflets (entrée DLSS-RR)",
+            wgpu::TextureFormat::Rg32Float,
+        );
 
         let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bind group raytracer"),
@@ -1738,6 +1763,10 @@ impl RayTracer {
                     resource: wgpu::BindingResource::TextureView(&specular_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 20,
+                    resource: wgpu::BindingResource::TextureView(&spec_mv_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 14,
                     resource: light_buffer.as_entire_binding(),
                 },
@@ -1786,6 +1815,7 @@ impl RayTracer {
             normal_rough_view,
             diffuse_view,
             specular_view,
+            spec_mv_view,
         }
     }
 
@@ -2262,11 +2292,13 @@ impl RayTracer {
                             color: &self.size_dep.hdr_view,
                             depth: &self.size_dep.depth_view,
                             motion_vectors: &self.size_dep.mv_view,
-                            // Nos reflets sont marginaux : les motion vectors
-                            // écran suffisent comme guide spéculaire.
+                            // Le mouvement de ce qui se REFLÈTE, calculé à
+                            // part : sans lui le débruiteur traîne les
+                            // reflets du cube d'or, qui ne bouge pas alors
+                            // que ce qu'il montre danse.
                             specular_guide:
                                 dlss_wgpu::ray_reconstruction::DlssRayReconstructionSpecularGuide::SpecularMotionVectors(
-                                    &self.size_dep.mv_view,
+                                    &self.size_dep.spec_mv_view,
                                 ),
                             screen_space_subsurface_scattering_guide: None,
                             bias: None,

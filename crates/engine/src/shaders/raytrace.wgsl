@@ -144,6 +144,11 @@ struct BvhNode {
 @group(0) @binding(11) var out_normal_rough: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(12) var out_diffuse: texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(13) var out_specular: texture_storage_2d<rgba8unorm, write>;
+// Les motion vectors de ce qui se REFLÈTE, distincts de ceux de la
+// surface. Sans eux, un débruiteur temporel traîne les reflets : le cube
+// d'or ne bouge pas — son motion vector est nul — donc DLSS croit le
+// pixel stable, alors que ce qui s'y reflète, lui, danse.
+@group(0) @binding(20) var out_spec_mv: texture_storage_2d<rg32float, write>;
 
 // Les lampes rectangulaires, pour l'échantillonnage direct des sources.
 struct QuadLight {
@@ -1096,6 +1101,11 @@ fn heat(x: f32) -> vec3f {
 // La couleur d'un pixel dans une vue de diagnostic. Toutes court-circuitent
 // l'éclairage : c'est la GÉOMÉTRIE et les matériaux qu'on inspecte, pas le
 // transport de lumière.
+// Le point d'impact, reconstruit depuis l'origine de la caméra.
+fn ro_dbg(hit: Hit, rd: vec3f) -> vec3f {
+    return u.eye + rd * hit.t;
+}
+
 fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
     if !hit.ok {
         return vec3f(0.02);
@@ -1166,6 +1176,23 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         }
         case 6u: { return hit.albedo; }
         case 7u: { return heat(hit.roughness); }
+        // 8 — le mouvement de ce qui se REFLÈTE. Vert = le reflet bouge
+        // (et le débruiteur doit le savoir), noir = rien de net à
+        // refléter ici. Sur un miroir immobile devant une scène animée,
+        // c'est vert alors que le motion vector de la surface est nul :
+        // toute la raison d'être de ce second jeu de vecteurs.
+        case 8u: {
+            let refl = reflect(rd, n);
+            let origin = ro_dbg(hit, rd) + n * SHADOW_BIAS;
+            let h2 = intersect_scene(origin, refl);
+            if !h2.ok {
+                return vec3f(0.05); // rien à refléter (le ciel)
+            }
+            let seen = origin + refl * h2.t;
+            let was = select(seen, h2.prev_pos, h2.prev_valid);
+            let m = screen_pos_prev(was) - screen_pos(seen);
+            return vec3f(min(abs(m.x) * 0.1, 1.0), min(length(m) * 0.1, 1.0), 0.0);
+        }
         default: { return vec3f(0.0); }
     }
 }
@@ -1267,6 +1294,34 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));
         textureStore(out_specular, px, vec4f(specular, 1.0));
+
+        // Le mouvement DU REFLET. Un rayon de plus, dans la direction
+        // spéculaire : ce qu'il touche est ce que le pixel montre
+        // réellement, et c'est SON déplacement qui compte pour le
+        // débruiteur, pas celui du miroir.
+        //
+        // On ne le calcule que là où le reflet est net (surface peu
+        // rugueuse et bien réfléchissante). Ailleurs le reflet est si
+        // flou qu'il n'a pas de mouvement propre identifiable, et le
+        // motion vector de la surface reste le bon.
+        var spec_mv = mv;
+        if prim.ok && roughness < 0.35 && luminance(specular) > 0.1 {
+            let refl = reflect(rd0, n);
+            let origin = u.eye + rd0 * prim.t + n * SHADOW_BIAS;
+            let hit2 = intersect_scene(origin, refl);
+            if hit2.ok {
+                // Où l'objet reflété se projetait hier, où il se projette
+                // aujourd'hui : la différence est le mouvement apparent
+                // du contenu de ce pixel.
+                let seen = origin + refl * hit2.t;
+                // Sol et ciel n'ont pas de position d'hier : ils sont
+                // immobiles, leur « hier » est leur « aujourd'hui ». Le
+                // mouvement apparent ne vient alors que de la caméra.
+                let was = select(seen, hit2.prev_pos, hit2.prev_valid);
+                spec_mv = screen_pos_prev(was) - screen_pos(seen);
+            }
+        }
+        textureStore(out_spec_mv, px, vec4f(spec_mv, 0.0, 0.0));
 
         // Une vue de diagnostic remplace l'image : elle est DÉTERMINISTE
         // (aucun échantillonnage), donc ni accumulation ni tone mapping.
