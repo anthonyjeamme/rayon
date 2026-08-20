@@ -209,14 +209,25 @@ impl QuadLight {
 
     /// Les deux triangles visibles de la lampe (pour qu'elle brille quand
     /// on la regarde — l'éclairage, lui, passe par l'échantillonnage).
+    ///
+    /// Chacun porte l'AIRE du panneau entier dans son champ `roughness`
+    /// (inutilisé pour une lampe : le chemin s'y arrête). Le shader en a
+    /// besoin pour le MIS — au moment où un rayon BRDF touche la lampe,
+    /// il doit reconstruire la probabilité que l'échantillonnage direct
+    /// aurait eue de viser ce même point : 1 / (aire × nb de lampes).
     fn as_triangles(&self) -> [Triangle; 2] {
         let c = Vec3::from(self.corner);
         let e1 = Vec3::from(self.edge1);
         let e2 = Vec3::from(self.edge2);
+        let area = e1.cross(e2).length();
         let (a, b, d, e) = (c, c + e1, c + e1 + e2, c + e2);
         [
-            Triangle::flat(a, b, d, [0.0; 3], 0.0).with_emission(self.emission),
-            Triangle::flat(a, d, e, [0.0; 3], 0.0).with_emission(self.emission),
+            Triangle::flat(a, b, d, [0.0; 3], 0.0)
+                .with_emission(self.emission)
+                .with_roughness(area),
+            Triangle::flat(a, d, e, [0.0; 3], 0.0)
+                .with_emission(self.emission)
+                .with_roughness(area),
         ]
     }
 }

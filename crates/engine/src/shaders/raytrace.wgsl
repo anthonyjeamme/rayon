@@ -327,8 +327,16 @@ fn random_unit(state: ptr<function, u32>) -> vec3f {
 
 // Le Fresnel de Schlick : la part réfléchie MONTE en incidence rasante
 // (une table vernie devient miroir quand on la regarde de loin).
+//
+// Avec le garde-fou de Karis (F90 = saturate(50·F0)) : Schlick brut donne
+// un voile rasant même à F0 = 0 — or F0 = 0 signifie « pas d'interface »,
+// donc pas de reflet DU TOUT. Sans ce terme, nos murs mats (F0 = 0)
+// gagnaient une pellicule brillante fantôme, invisible tant qu'elle
+// vivait dans des fireflies écrêtées… et révélée le jour où le MIS s'est
+// mis à l'échantillonner proprement.
 fn fresnel_schlick(f0: vec3f, cos_theta: f32) -> vec3f {
-    return f0 + (vec3f(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+    let f90 = clamp(f0 * 50.0, vec3f(0.0), vec3f(1.0));
+    return f0 + (f90 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
 fn luminance(c: vec3f) -> f32 {
@@ -342,6 +350,26 @@ fn smith_lambda(v: vec3f, alpha: f32) -> f32 {
     let sin2 = max(1.0 - cos2, 0.0);
     let tan2 = sin2 / max(cos2, 1e-8);
     return 0.5 * (-1.0 + sqrt(1.0 + alpha * alpha * tan2));
+}
+
+// La distribution GGX : la densité de micro-facettes orientées selon `h`.
+fn ggx_d(h_z: f32, alpha: f32) -> f32 {
+    let a2 = alpha * alpha;
+    let d = h_z * h_z * (a2 - 1.0) + 1.0;
+    return a2 / max(3.14159265 * d * d, 1e-8);
+}
+
+// La pdf (en angle solide) d'une direction sortie de l'échantillonnage
+// VNDF. Le tirage l'annule dans son propre estimateur — mais le MIS a
+// besoin de l'ÉVALUER pour une direction venue d'ailleurs (une lampe) :
+// « quelle chance ce lobe avait-il de produire cette direction ? »
+fn ggx_vndf_pdf(vl: vec3f, ll: vec3f, alpha: f32) -> f32 {
+    let hl = normalize(vl + ll);
+    if hl.z <= 0.0 || vl.z <= 0.0 {
+        return 0.0;
+    }
+    let g1 = 1.0 / (1.0 + smith_lambda(vl, alpha));
+    return g1 * ggx_d(hl.z, alpha) / (4.0 * max(vl.z, 1e-6));
 }
 
 // Tire une micro-normale VISIBLE depuis la direction `ve` (Heitz 2018).
@@ -827,12 +855,30 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     // Le chemin s'est-il éteint sous la surface ? C'est une perte RÉELLE
     // du lobe, à ne pas confondre avec un budget de rebonds épuisé.
     var dead = false;
-    // Les lampes sont déjà comptées par l'échantillonnage direct : un
-    // rebond DIFFUS qui les touche « par hasard » ne doit pas les recompter
-    // (double comptage = énergie inventée). Seuls les rayons dont le
-    // DERNIER rebond est caméra ou miroir les voient directement (le
-    // miroir, lui, ne sait pas viser une lampe — pas d'échantillonnage).
-    var last_bounce_specular = true;
+    // Le MIS (multiple importance sampling) : les lampes sont comptées
+    // par DEUX stratégies — l'échantillonnage direct (viser la lampe) et
+    // le rebond BRDF (la toucher en suivant la matière). Chacune excelle
+    // là où l'autre échoue : la première sur les surfaces mates, la
+    // seconde sur les reflets nets, où viser la lampe ne tombe presque
+    // jamais dans le lobe. Compter les deux doublerait l'énergie ;
+    // n'en garder qu'une au drapeau (l'ancien `last_bounce_specular`)
+    // produisait des fireflies. Le MIS PONDÈRE : chaque contribution est
+    // multipliée par la part de sa propre probabilité dans le total, et
+    // la somme des deux poids vaut exactement 1 — sans biais, et chaque
+    // chemin est porté par la stratégie la plus sûre.
+    //
+    // Le MIS est apparié PAR LOBE, pas sur le BSDF entier : pour une
+    // surface mate face à une grande lampe, la NEE seule est déjà
+    // quasi parfaite — la diluer vers des impacts aléatoires triplait le
+    // moutonnement (mesuré). Le transport DIFFUS garde donc le vieux
+    // partage net (NEE poids 1, impact direct poids 0) ; seul le
+    // transport SPÉCULAIRE — celui des fireflies — est partagé entre ses
+    // deux stratégies.
+    //
+    // `prev_pdf` : la probabilité (en angle solide) du rebond précédent.
+    // -1 : rayon caméra (poids 1). -2 : rebond diffus (poids 0, la NEE a
+    // tout compté). > 0 : rebond spéculaire, pdf = p_spec × pdf_vndf.
+    var prev_pdf = -1.0;
 
     for (var bounce = 0u; bounce < max_bounces; bounce++) {
         let hit = intersect_scene(ro, rd);
@@ -854,9 +900,25 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // four blanc, où elle redevient une surface blanche ordinaire —
         // sinon elle absorberait des chemins et fausserait la mesure.)
         if u.furnace == 0u && hit.emission.r + hit.emission.g + hit.emission.b > 0.0 {
-            if last_bounce_specular {
-                radiance += throughput * hit.emission;
+            var w = 1.0;
+            if prev_pdf < -1.5 {
+                w = 0.0; // rebond diffus : la NEE a déjà tout compté
+            } else if prev_pdf >= 0.0 && u.light_count > 0u {
+                // La probabilité que l'échantillonnage direct avait de
+                // viser CE point : 1/(aire × nb de lampes) en surface,
+                // convertie en angle solide vu du rebond précédent.
+                // (L'aire du panneau voyage dans le champ `roughness` de
+                // ses triangles — inutilisé pour une lampe.)
+                let cos_l = max(abs(dot(hit.normal, rd)), 1e-4);
+                let pdf_light = hit.t * hit.t
+                    / (cos_l * max(hit.roughness, 1e-4) * f32(u.light_count));
+                // Power heuristic (β = 2) : écrase le poids de la
+                // stratégie minoritaire, donc les échantillons rares et
+                // violents — les fireflies.
+                w = prev_pdf * prev_pdf
+                    / max(prev_pdf * prev_pdf + pdf_light * pdf_light, 1e-8);
             }
+            radiance += throughput * hit.emission * w;
             break;
         }
 
@@ -903,23 +965,62 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             fresnel = fresnel_schlick(f0, max(dot(-rd, n), 0.0));
         }
 
+        // Le repère tangent et les grandeurs partagées par la NEE et le
+        // rebond : la NEE doit désormais évaluer le lobe spéculaire (et
+        // sa pdf, pour le MIS), il lui faut donc le même repère local.
+        let alpha = max(hit.roughness * hit.roughness, 1e-3);
+        let tang = make_tangent(n);
+        let bitan = cross(n, tang);
+        let to_local = mat3x3f(tang, bitan, n);
+        let v = -rd;
+        let vl = vec3f(dot(v, tang), dot(v, bitan), dot(v, n));
+
+        // Quelle couche visiter au rebond ? On compare ce que chacune
+        // transporte. Le bornage à [0,05 ; 0,95] n'a de sens que si les
+        // DEUX comptent : sur un métal, la couche diffuse est vide, et y
+        // envoyer 5 % des chemins les tuerait.
+        let w_spec = luminance(fresnel);
+        let w_diff = luminance(albedo) * (1.0 - luminance(fresnel));
+        var p_spec = 0.0;
+        if w_spec + w_diff > 1e-6 {
+            p_spec = w_spec / (w_spec + w_diff);
+            if w_diff > 1e-6 && w_spec > 1e-6 {
+                p_spec = clamp(p_spec, 0.05, 0.95);
+            }
+        }
+
+        // L'évaluation du BRDF complet pour une direction imposée (celle
+        // d'une lampe) : couche diffuse pondérée par (1 − F), plus le
+        // lobe GGX — F, D et G2 au complet cette fois, rien ne s'annule.
+        // C'est la moitié « viser la lampe » du MIS, celle qui manquait
+        // aux reflets : sans elle, un reflet de lampe dans le métal
+        // n'existait que si un rayon GGX tombait dessus par chance.
+
         // Lumière directe, en deux familles de sources (hors four blanc) :
         if u.furnace == 0u {
             // 1. Le soleil : un rayon vers un point aléatoire de son
-            //    disque. Le tirage EST la pénombre.
+            //    disque. Le tirage EST la pénombre. Pas de poids MIS : le
+            //    ciel ne contient pas le disque solaire, un rayon BRDF ne
+            //    peut donc pas le compter une deuxième fois.
             if u.sun_enabled == 1u {
                 let sun_dir = sample_sun_dir(state);
                 let n_dot_l = dot(n, sun_dir);
                 if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
-                    radiance += throughput * (vec3f(1.0) - fresnel) * albedo
-                        * SUN_ENERGY * n_dot_l;
+                    let sl = vec3f(dot(sun_dir, tang), dot(sun_dir, bitan), n_dot_l);
+                    let sh = normalize(vl + sl);
+                    let f_s = fresnel_schlick(f0, max(dot(vl, sh), 0.0))
+                        * ggx_d(sh.z, alpha)
+                        / max(4.0 * vl.z * (1.0 + smith_lambda(vl, alpha) + smith_lambda(sl, alpha)) * sl.z, 1e-6);
+                    let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
+                    radiance += throughput * (f_d + f_s) * n_dot_l
+                        * SUN_ENERGY * 3.14159265;
                 }
             }
 
             // 2. Les lampes : on en tire UNE au sort, un point au hasard
             //    sur sa surface, et un rayon d'ombre vers ce point.
-            //    Contribution = émission × BRDF × géométrie / probabilité
-            //    du tirage (1 / (aire × nb de lampes)).
+            //    Contribution = émission × BRDF × cos / pdf, pondérée par
+            //    le poids MIS de cette stratégie.
             if u.light_count > 0u {
                 let li = min(u32(rand(state) * f32(u.light_count)), u.light_count - 1u);
                 let light = lights[li];
@@ -938,46 +1039,42 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                     // Visible si rien AVANT la lampe (le quad de la lampe
                     // est à t = dist, exclu par la marge).
                     if !occluded_within(p + n * SHADOW_BIAS, ldir, dist - 2.0 * SHADOW_BIAS) {
-                        let geometry = cos_surface * cos_light / max(dist * dist, 1e-4);
-                        radiance += throughput * (vec3f(1.0) - fresnel)
-                            * (albedo / 3.14159265)
-                            * light.emission * geometry * area * f32(u.light_count);
+                        let ll_nee = vec3f(dot(ldir, tang), dot(ldir, bitan), cos_surface);
+                        // Le BRDF complet dans cette direction.
+                        let hl_nee = normalize(vl + ll_nee);
+                        let f_h = fresnel_schlick(f0, max(dot(vl, hl_nee), 0.0));
+                        let g2 = 1.0
+                            / (1.0 + smith_lambda(vl, alpha) + smith_lambda(ll_nee, alpha));
+                        let f_s = f_h * ggx_d(hl_nee.z, alpha) * g2
+                            / max(4.0 * vl.z * ll_nee.z, 1e-6);
+                        let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
+
+                        // Les deux probabilités d'avoir produit ce rayon,
+                        // en angle solide : viser la lampe, ou rebondir.
+                        let pdf_light = dist * dist
+                            / max(cos_light * area * f32(u.light_count), 1e-6);
+                        // Le poids MIS du terme SPÉCULAIRE seul : sa
+                        // stratégie concurrente est le lobe GGX (pdf du
+                        // tirage : p_spec × pdf_vndf). Le terme diffus,
+                        // lui, garde le poids 1 — sa contrepartie (l'impact
+                        // direct après rebond diffus) vaut zéro.
+                        let pdf_spec = p_spec * ggx_vndf_pdf(vl, ll_nee, alpha);
+                        let w_s = pdf_light * pdf_light
+                            / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
+
+                        radiance += throughput * (f_d + f_s * w_s) * cos_surface
+                            * light.emission / pdf_light;
                     }
                 }
             }
         }
 
-        // Le rebond : couche spéculaire ou couche diffuse, tirée au sort
-        // selon le Fresnel (choisir UN lobe par rebond garde l'énergie
-        // juste : en moyenne, chaque lobe reçoit exactement sa part).
-        // La probabilité est bornée : à Fresnel très faible, le lobe
-        // spéculaire finirait par n'être jamais visité, et ses reflets
-        // manqueraient purement et simplement.
-        // Quelle couche visiter ? On compare ce que chacune transporte.
-        // Le bornage à [0,05 ; 0,95] n'a de sens que si les DEUX comptent :
-        // sur un métal, la couche diffuse est vide, et y envoyer 5 % des
-        // chemins les tuerait — c'est précisément ce qui a d'abord fait
-        // accuser GGX d'une perte de 90 % dans le four spéculaire.
-        let w_spec = luminance(fresnel);
-        let w_diff = luminance(albedo) * (1.0 - luminance(fresnel));
-        var p_spec = 0.0;
-        if w_spec + w_diff > 1e-6 {
-            p_spec = w_spec / (w_spec + w_diff);
-            if w_diff > 1e-6 && w_spec > 1e-6 {
-                p_spec = clamp(p_spec, 0.05, 0.95);
-            }
-        }
+        // Le rebond : couche spéculaire ou couche diffuse, tirée au sort.
         if rand(state) < p_spec {
             // La couche spéculaire, en GGX. On tire une micro-normale
             // visible, le rayon s'y réfléchit, et l'estimateur se réduit
             // à G2/G1 — tout le reste (D, la pdf, le cosinus) s'annule
             // exactement, c'est le cadeau de l'échantillonnage VNDF.
-            let alpha = max(hit.roughness * hit.roughness, 1e-3);
-            let tang = make_tangent(n);
-            let bitan = cross(n, tang);
-            let to_local = mat3x3f(tang, bitan, n);
-            let v = -rd;
-            let vl = vec3f(dot(v, tang), dot(v, bitan), dot(v, n));
             let hl = sample_ggx_vndf(vl, alpha, rand(state), rand(state));
             let ll = reflect(-vl, hl);
             if ll.z <= 0.0 {
@@ -991,15 +1088,17 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             let lam_l = smith_lambda(ll, alpha);
             let g2_over_g1 = (1.0 + lam_v) / (1.0 + lam_v + lam_l);
             throughput *= f_h * g2_over_g1 / p_spec;
+            // La pdf de CE tirage — celle que le MIS opposera à la lampe
+            // si ce rayon en touche une.
+            prev_pdf = p_spec * ggx_vndf_pdf(vl, ll, alpha);
             rd = normalize(to_local * ll);
-            last_bounce_specular = true;
         } else {
             // Couche diffuse. La pondération de couche (1 − F) et la
             // probabilité de tirage (1 − p_spec) s'annulent quand la
             // seconde n'est pas bornée — d'où le simple `albedo`.
             throughput *= albedo * ((vec3f(1.0) - fresnel) / max(1.0 - p_spec, 1e-4));
+            prev_pdf = -2.0; // diffus : l'impact direct d'une lampe vaudra 0
             rd = cosine_hemisphere(n, state);
-            last_bounce_specular = false;
         }
         ro = p + n * SHADOW_BIAS;
 
@@ -1175,7 +1274,7 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
             return vec3f(fract(uv), 0.0);
         }
         case 6u: { return hit.albedo; }
-        case 7u: { return heat(hit.roughness); }
+        case 7u: { return heat(clamp(hit.roughness, 0.0, 1.0)); }
         // 8 — le mouvement de ce qui se REFLÈTE. Vert = le reflet bouge
         // (et le débruiteur doit le savoir), noir = rien de net à
         // refléter ici. Sur un miroir immobile devant une scène animée,
@@ -1289,7 +1388,9 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // le reflet comme du bruit sur une surface colorée.
             diffuse = prim.albedo * (1.0 - prim.metallic) * (1.0 - prim.reflectivity);
             specular = mix(vec3f(prim.reflectivity), prim.albedo, prim.metallic);
-            roughness = prim.roughness;
+            // Clampée : les triangles de LAMPE transportent leur aire
+            // dans ce champ (pour le MIS) — le débruiteur n'a pas à la voir.
+            roughness = clamp(prim.roughness, 0.0, 1.0);
         }
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));
