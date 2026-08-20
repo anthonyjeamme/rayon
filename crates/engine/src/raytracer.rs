@@ -462,8 +462,10 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
     // rendre. C'est aussi la seule matière où le lobe GGX porte 100 % de
     // l'énergie : le cube est donc la vitrine du BRDF, et le premier
     // objet de la scène dont l'aspect dépend entièrement de sa justesse.
-    // Rugosité 0,15 : assez poli pour réfléchir la pièce, assez brossé
-    // pour éviter une forêt de points lumineux (des « fireflies »).
+    // Rugosité 0,35 : de l'or BROSSÉ — le matériau que la compensation
+    // de multi-diffusion vient de débloquer. Sans elle, un métal rugueux
+    // perd une part franche de son énergie à chaque rebond interne et
+    // sort visiblement trop sombre.
     const OR: [f32; 3] = [1.00, 0.77, 0.34];
     let (vertices, indices) = crate::mesh::cube();
     let rotation = glam::Mat3::from_rotation_y(0.55);
@@ -473,7 +475,7 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
     for tri in indices.chunks(3) {
         // `flat` : arêtes vives, c'est un cube.
         triangles.push(
-            Triangle::flat(place(tri[0]), place(tri[1]), place(tri[2]), OR, 0.0).metal(0.15),
+            Triangle::flat(place(tri[0]), place(tri[1]), place(tri[2]), OR, 0.0).metal(0.35),
         );
     }
 
@@ -758,6 +760,8 @@ pub struct RayTracer {
     base_color_view: wgpu::TextureView,
     /// La même texture, lue en linéaire : relief et rugosité.
     data_view: wgpu::TextureView,
+    /// L'albédo directionnel GGX (table de Kulla-Conty).
+    energy_lut_view: wgpu::TextureView,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -1041,6 +1045,39 @@ impl RayTracer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+
+        // La table de Kulla-Conty : l'albédo directionnel du lobe GGX,
+        // précalculé par Monte-Carlo au démarrage (~10 ms). Le shader la
+        // lit pour réinjecter l'énergie que le mono-rebond perd — sans
+        // elle, les surfaces rugueuses (et surtout les métaux rugueux)
+        // sortent jusqu'à 40 % trop sombres.
+        let lut = crate::ggx::energy_lut(2048);
+        let lut_size = crate::ggx::LUT_SIZE as u32;
+        let energy_lut_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("albédo directionnel GGX"),
+            size: wgpu::Extent3d {
+                width: lut_size,
+                height: lut_size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            energy_lut_texture.as_image_copy(),
+            bytemuck::cast_slice(&lut),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * lut_size),
+                rows_per_image: None,
+            },
+            energy_lut_texture.size(),
+        );
+        let energy_lut_view = energy_lut_texture.create_view(&Default::default());
 
         // Géométrie et arbre changent à chaque image (pose du squelette +
         // rebuild) : buffers de taille fixe, remplis dans render().
@@ -1456,6 +1493,18 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 21 : l'albédo directionnel GGX (R32Float : non filtrable,
+                // le shader interpole lui-même).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1573,6 +1622,7 @@ impl RayTracer {
             &tlas,
             &base_color_view,
             &data_view,
+            &energy_lut_view,
             &base_sampler,
             &sampler,
             width,
@@ -1613,6 +1663,7 @@ impl RayTracer {
             sampler,
             base_color_view,
             data_view,
+            energy_lut_view,
             base_sampler,
             compute_layout,
             blit_layout,
@@ -1642,6 +1693,7 @@ impl RayTracer {
         tlas: &wgpu::Tlas,
         base_color_view: &wgpu::TextureView,
         data_view: &wgpu::TextureView,
+        energy_lut_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -1772,6 +1824,10 @@ impl RayTracer {
                     resource: wgpu::BindingResource::TextureView(&spec_mv_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 21,
+                    resource: wgpu::BindingResource::TextureView(energy_lut_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 14,
                     resource: light_buffer.as_entire_binding(),
                 },
@@ -1839,6 +1895,7 @@ impl RayTracer {
             &self.tlas,
             &self.base_color_view,
             &self.data_view,
+            &self.energy_lut_view,
             &self.base_sampler,
             &self.sampler,
             self.width,

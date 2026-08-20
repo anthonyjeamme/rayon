@@ -175,6 +175,11 @@ struct TrianglePos {
 // couleurs, les passer par le décodeur gamma tordrait le résultat.
 @group(0) @binding(19) var data_tex: texture_2d_array<f32>;
 
+// L'albédo directionnel du lobe GGX (table de Kulla-Conty, voir ggx.rs) :
+// E(μ, rugosité) = ce que le lobe mono-rebond renvoie. R32Float non
+// filtrable — l'interpolation bilinéaire est faite à la main.
+@group(0) @binding(21) var energy_lut: texture_2d<f32>;
+
 // La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
 // les cœurs RT de la carte. Même question, même réponse que notre BVH
 // maison — en silicium.
@@ -365,6 +370,35 @@ fn ggx_vndf_pdf(vl: vec3f, ll: vec3f, alpha: f32) -> f32 {
     }
     let g1 = 1.0 / (1.0 + smith_lambda(vl, alpha));
     return g1 * ggx_d(hl.z, alpha) / (4.0 * max(vl.z, 1e-6));
+}
+
+// E(μ, rugosité) : lecture bilinéaire manuelle de la table (les texels
+// sont aux centres, comme à la génération).
+fn ggx_energy(mu: f32, rough: f32) -> f32 {
+    let n = f32(textureDimensions(energy_lut).x);
+    let fx = clamp(mu, 0.0, 1.0) * n - 0.5;
+    let fy = clamp(rough, 0.0, 1.0) * n - 0.5;
+    let x0 = clamp(i32(floor(fx)), 0, i32(n) - 1);
+    let y0 = clamp(i32(floor(fy)), 0, i32(n) - 1);
+    let x1 = min(x0 + 1, i32(n) - 1);
+    let y1 = min(y0 + 1, i32(n) - 1);
+    let tx = clamp(fx - f32(x0), 0.0, 1.0);
+    let ty = clamp(fy - f32(y0), 0.0, 1.0);
+    let a = textureLoad(energy_lut, vec2i(x0, y0), 0).r;
+    let b = textureLoad(energy_lut, vec2i(x1, y0), 0).r;
+    let c = textureLoad(energy_lut, vec2i(x0, y1), 0).r;
+    let d = textureLoad(energy_lut, vec2i(x1, y1), 0).r;
+    return mix(mix(a, b, tx), mix(c, d, tx), ty);
+}
+
+// La compensation de multi-diffusion (Turquin 2019) : le lobe simple ne
+// renvoie que E — le reste ricoche de facette en facette et finit par
+// sortir aussi, en payant ≈ F à chaque rebond interne. D'où le facteur
+// 1 + F·(1/E − 1) : à F = 1 il vaut exactement 1/E (le four spéculaire
+// remonte à 1), à F faible il s'éteint avec la couche.
+fn ms_compensation(f: vec3f, mu: f32, rough: f32) -> vec3f {
+    let e = max(ggx_energy(mu, rough), 0.05);
+    return vec3f(1.0) + f * (1.0 / e - 1.0);
 }
 
 // Tire une micro-normale VISIBLE depuis la direction `ve` (Heitz 2018).
@@ -1003,9 +1037,11 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                 if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
                     let sl = vec3f(dot(sun_dir, tang), dot(sun_dir, bitan), n_dot_l);
                     let sh = normalize(vl + sl);
-                    let f_s = fresnel_schlick(f0, max(dot(vl, sh), 0.0))
+                    let f_sun = fresnel_schlick(f0, max(dot(vl, sh), 0.0));
+                    let f_s = f_sun
                         * ggx_d(sh.z, alpha)
-                        / max(4.0 * vl.z * (1.0 + smith_lambda(vl, alpha) + smith_lambda(sl, alpha)) * sl.z, 1e-6);
+                        / max(4.0 * vl.z * (1.0 + smith_lambda(vl, alpha) + smith_lambda(sl, alpha)) * sl.z, 1e-6)
+                        * ms_compensation(f_sun, vl.z, hit.roughness);
                     let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
                     radiance += throughput * (f_d + f_s) * n_dot_l
                         * SUN_ENERGY * 3.14159265;
@@ -1058,7 +1094,8 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                         let g2 = 1.0
                             / (1.0 + smith_lambda(vl, alpha) + smith_lambda(ll_nee, alpha));
                         let f_s = f_h * ggx_d(hl_nee.z, alpha) * g2
-                            / max(4.0 * vl.z * ll_nee.z, 1e-6);
+                            / max(4.0 * vl.z * ll_nee.z, 1e-6)
+                            * ms_compensation(f_h, vl.z, hit.roughness);
                         let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
 
                         // Les deux probabilités d'avoir produit ce rayon,
@@ -1101,7 +1138,8 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             let lam_v = smith_lambda(vl, alpha);
             let lam_l = smith_lambda(ll, alpha);
             let g2_over_g1 = (1.0 + lam_v) / (1.0 + lam_v + lam_l);
-            throughput *= f_h * g2_over_g1 / p_spec;
+            throughput *= f_h * g2_over_g1 * ms_compensation(f_h, vl.z, hit.roughness)
+                / p_spec;
             // La pdf de CE tirage — celle que le MIS opposera à la lampe
             // si ce rayon en touche une.
             prev_pdf = p_spec * ggx_vndf_pdf(vl, ll, alpha);

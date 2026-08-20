@@ -79,13 +79,10 @@ fn white_furnace() {
 /// (F0 = 1), et chaque matériau garde SA rugosité — la scène en couvre
 /// toute la plage, du cube presque poli (0,08) au mur de briques (0,85).
 ///
-/// Attention à ce que ce test dit, et à ce qu'il ne dit PAS : GGX à
-/// simple diffusion perd de l'énergie quand la surface est rugueuse,
-/// parce qu'un rayon qui rebondit d'une micro-facette à l'autre n'est
-/// compté qu'une fois. C'est une limite CONNUE du modèle (la compenser
-/// demande un terme de multi-diffusion, à la Kulla-Conty). La borne
-/// basse tolère donc cette perte ; la borne haute, elle, reste serrée —
-/// inventer de l'énergie n'a aucune excuse.
+/// Depuis la compensation de multi-diffusion (Kulla-Conty/Turquin, voir
+/// ggx.rs), le rendement doit frôler 1 : mesuré à 0,984 — le résidu est
+/// l'approximation de Turquin (le multi-rebond est réinjecté dans le
+/// lobe simple au lieu de sa vraie distribution). Avant elle : 0,60.
 #[test]
 fn specular_furnace() {
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
@@ -122,17 +119,10 @@ fn specular_furnace() {
         "four spéculaire : luminance moyenne {mean:.4} — le lobe GGX INVENTE \
          de l'énergie (pdf ou terme de masquage faux)"
     );
-    // Borne basse lâche, et assumée : la scène est dominée par des
-    // surfaces très rugueuses (0,85 pour le mur, 0,55 pour les
-    // personnages), où GGX simple diffusion perd beaucoup. Vérifié en
-    // forçant la rugosité à 0,1 : la mesure remonte alors au-dessus de
-    // 0,80, ce qui prouve que le lobe lui-même est juste et que la perte
-    // vient bien du modèle, pas du code. Elle se resserrera le jour où
-    // la multi-diffusion sera compensée.
     assert!(
-        mean >= 0.55,
-        "four spéculaire : luminance moyenne {mean:.4} — au-delà même de la \
-         perte connue de GGX simple diffusion ; le lobe perd de l'énergie"
+        mean >= 0.95,
+        "four spéculaire : luminance moyenne {mean:.4} — le lobe (compensé) \
+         perd de l'énergie"
     );
 }
 
