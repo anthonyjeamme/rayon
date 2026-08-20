@@ -88,6 +88,9 @@ struct Triangle {
     // Couche de la carte de RUGOSITÉ + 1 ; 0 = `roughness` uniforme.
     rough_tex: f32,
     n0: vec3f,
+    // 0 = diélectrique, 1 = MÉTAL : plus de couche diffuse, et un reflet
+    // teinté par `albedo` — c'est ce qui distingue l'or du chrome.
+    metallic: f32,
     n1: vec3f,
     n2: vec3f,
     albedo: vec3f,
@@ -319,8 +322,12 @@ fn random_unit(state: ptr<function, u32>) -> vec3f {
 
 // Le Fresnel de Schlick : la part réfléchie MONTE en incidence rasante
 // (une table vernie devient miroir quand on la regarde de loin).
-fn fresnel_schlick(f0: f32, cos_theta: f32) -> f32 {
-    return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+fn fresnel_schlick(f0: vec3f, cos_theta: f32) -> vec3f {
+    return f0 + (vec3f(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn luminance(c: vec3f) -> f32 {
+    return dot(c, vec3f(0.2126, 0.7152, 0.0722));
 }
 
 // Le terme Lambda de Smith : « combien cette direction est-elle masquée
@@ -375,6 +382,7 @@ struct Hit {
     normal: vec3f,
     albedo: vec3f,
     reflectivity: f32,
+    metallic: f32,
     roughness: f32,
     emission: vec3f,
     // Lumière émise par la TEXTURE de la surface (les rayures des
@@ -484,6 +492,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.t = 1e30;
     best.tri = -1;
     best.prim_id = -1;
+    best.metallic = 0.0;
     best.emission = vec3f(0.0);
     best.glow = vec3f(0.0);
     best.prev_valid = false;
@@ -498,6 +507,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = normalize(p - center);
             best.albedo = spheres[i].albedo;
             best.reflectivity = spheres[i].reflectivity;
+            best.metallic = 0.0;
             best.roughness = 0.15;
             best.emission = vec3f(0.0);
             best.tri = -1;
@@ -578,6 +588,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.normal = n;
             best.albedo = albedo;
             best.reflectivity = tri.reflectivity;
+            best.metallic = tri.metallic;
             best.roughness = roughness;
             best.emission = tri.emission;
             best.glow = glow;
@@ -657,6 +668,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let checker = (i32(floor(p.x)) + i32(floor(p.z))) % 2;
         best.albedo = select(vec3f(0.85), vec3f(0.25), checker == 0);
         best.reflectivity = 0.08;
+        best.metallic = 0.0;
         best.roughness = 0.3;
         best.emission = vec3f(0.0);
         best.glow = vec3f(0.0); // le sol peut battre un impact déjà résolu
@@ -686,6 +698,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
+        best.metallic = tri.metallic;
         best.roughness = tri.roughness;
         if tri.rough_tex > 0.5 {
             best.roughness *= textureSampleLevel(
@@ -842,15 +855,31 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             break;
         }
 
-        var albedo = hit.albedo;
+        // Le modèle « metallic/roughness » (celui du glTF et de tous les
+        // moteurs actuels). Un même `albedo` sert deux rôles opposés :
+        //  - sur un DIÉLECTRIQUE (plastique, pierre, peau) il colore la
+        //    couche diffuse, et le reflet reste blanc et faible (F0≈0,04) ;
+        //  - sur un MÉTAL, il n'y a plus de couche diffuse du tout, et
+        //    c'est le REFLET qui prend cette couleur (F0 = albedo).
+        // Voilà pourquoi l'or est jaune : il ne « peint » pas, il filtre
+        // ce qu'il réfléchit.
+        var base = hit.albedo;
+        var metallic = hit.metallic;
         if u.furnace == 1u {
-            albedo = vec3f(1.0);
+            base = vec3f(1.0);
+            metallic = 0.0;
         } else if u.furnace == 2u {
-            // Four SPÉCULAIRE : plus de couche diffuse du tout, et un
-            // miroir parfait (F0 = 1) à la rugosité du matériau touché.
-            // Toute l'énergie doit repartir — ce que le four ordinaire
-            // ne vérifie jamais, puisqu'il met le Fresnel à zéro.
-            albedo = vec3f(0.0);
+            // Four SPÉCULAIRE : un miroir parfait (F0 = 1) à la rugosité
+            // du matériau touché, sans couche diffuse. C'est exactement
+            // un métal blanc — le four ordinaire, lui, met le Fresnel à
+            // zéro et ne regarde donc jamais ce lobe.
+            base = vec3f(1.0);
+            metallic = 1.0;
+        }
+        var f0 = mix(vec3f(hit.reflectivity), base, metallic);
+        let albedo = base * (1.0 - metallic);
+        if u.furnace == 2u {
+            f0 = vec3f(1.0);
         }
 
         let p = ro + rd * hit.t;
@@ -864,11 +893,9 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // vernie de loin : elle devient miroir). C'est la pondération
         // d'entrée de la couche spéculaire — la couche diffuse, en
         // dessous, ne reçoit que le reste (1 - F).
-        var fresnel = 0.0;
-        if u.furnace == 0u {
-            fresnel = fresnel_schlick(hit.reflectivity, max(dot(-rd, n), 0.0));
-        } else if u.furnace == 2u {
-            fresnel = 1.0; // four spéculaire : tout passe par le lobe GGX
+        var fresnel = vec3f(0.0);
+        if u.furnace != 1u {
+            fresnel = fresnel_schlick(f0, max(dot(-rd, n), 0.0));
         }
 
         // Lumière directe, en deux familles de sources (hors four blanc) :
@@ -879,7 +906,8 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                 let sun_dir = sample_sun_dir(state);
                 let n_dot_l = dot(n, sun_dir);
                 if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
-                    radiance += throughput * (1.0 - fresnel) * albedo * SUN_ENERGY * n_dot_l;
+                    radiance += throughput * (vec3f(1.0) - fresnel) * albedo
+                        * SUN_ENERGY * n_dot_l;
                 }
             }
 
@@ -906,7 +934,8 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                     // est à t = dist, exclu par la marge).
                     if !occluded_within(p + n * SHADOW_BIAS, ldir, dist - 2.0 * SHADOW_BIAS) {
                         let geometry = cos_surface * cos_light / max(dist * dist, 1e-4);
-                        radiance += throughput * (1.0 - fresnel) * (albedo / 3.14159265)
+                        radiance += throughput * (vec3f(1.0) - fresnel)
+                            * (albedo / 3.14159265)
                             * light.emission * geometry * area * f32(u.light_count);
                     }
                 }
@@ -919,16 +948,19 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         // La probabilité est bornée : à Fresnel très faible, le lobe
         // spéculaire finirait par n'être jamais visité, et ses reflets
         // manqueraient purement et simplement.
+        // Quelle couche visiter ? On compare ce que chacune transporte.
+        // Le bornage à [0,05 ; 0,95] n'a de sens que si les DEUX comptent :
+        // sur un métal, la couche diffuse est vide, et y envoyer 5 % des
+        // chemins les tuerait — c'est précisément ce qui a d'abord fait
+        // accuser GGX d'une perte de 90 % dans le four spéculaire.
+        let w_spec = luminance(fresnel);
+        let w_diff = luminance(albedo) * (1.0 - luminance(fresnel));
         var p_spec = 0.0;
-        if u.furnace == 2u {
-            // Four spéculaire : TOUT passe par le lobe GGX. Sans ce cas
-            // à part, le plancher/plafond du clamp enverrait 5 % des
-            // chemins dans une couche diffuse d'albédo nul — ils
-            // mourraient, et la mesure accuserait GGX d'une perte qui
-            // vient en réalité de la sélection de lobe.
-            p_spec = 1.0;
-        } else if u.furnace == 0u {
-            p_spec = clamp(fresnel, 0.05, 0.95);
+        if w_spec + w_diff > 1e-6 {
+            p_spec = w_spec / (w_spec + w_diff);
+            if w_diff > 1e-6 && w_spec > 1e-6 {
+                p_spec = clamp(p_spec, 0.05, 0.95);
+            }
         }
         if rand(state) < p_spec {
             // La couche spéculaire, en GGX. On tire une micro-normale
@@ -949,10 +981,6 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             }
             // Le Fresnel se prend sur la MICRO-normale, pas sur celle de
             // la surface : c'est elle que le rayon voit réellement.
-            var f0 = hit.reflectivity;
-            if u.furnace == 2u {
-                f0 = 1.0;
-            }
             let f_h = fresnel_schlick(f0, max(dot(vl, hl), 0.0));
             let lam_v = smith_lambda(vl, alpha);
             let lam_l = smith_lambda(ll, alpha);
@@ -964,7 +992,7 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             // Couche diffuse. La pondération de couche (1 − F) et la
             // probabilité de tirage (1 − p_spec) s'annulent quand la
             // seconde n'est pas bornée — d'où le simple `albedo`.
-            throughput *= albedo * ((1.0 - fresnel) / max(1.0 - p_spec, 1e-4));
+            throughput *= albedo * ((vec3f(1.0) - fresnel) / max(1.0 - p_spec, 1e-4));
             rd = cosine_hemisphere(n, state);
             last_bounce_specular = false;
         }
@@ -1229,8 +1257,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             if dot(n, rd0) > 0.0 {
                 n = -n;
             }
-            diffuse = prim.albedo * (1.0 - prim.reflectivity);
-            specular = vec3f(prim.reflectivity);
+            // Un métal n'a pas d'albédo diffus : sa couleur est celle de
+            // son reflet. Le débruiteur doit le savoir, sinon il traite
+            // le reflet comme du bruit sur une surface colorée.
+            diffuse = prim.albedo * (1.0 - prim.metallic) * (1.0 - prim.reflectivity);
+            specular = mix(vec3f(prim.reflectivity), prim.albedo, prim.metallic);
             roughness = prim.roughness;
         }
         textureStore(out_normal_rough, px, vec4f(n, roughness));

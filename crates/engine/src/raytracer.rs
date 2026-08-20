@@ -51,7 +51,11 @@ pub struct Triangle {
     /// une surface faite de facettes plates — sans ça, chaque facette a
     /// sa normale et l'éclairage saute d'une facette à l'autre.
     pub n0: [f32; 3],
-    _pad3: f32,
+    /// 0 = diélectrique (plastique, pierre, peau : reflet blanc et faible,
+    /// couleur portée par la couche diffuse), 1 = MÉTAL (aucune couche
+    /// diffuse, et un reflet TEINTÉ — c'est ce qui fait qu'on distingue
+    /// l'or du chrome). Encore un rembourrage de vec3 recyclé.
+    pub metallic: f32,
     pub n1: [f32; 3],
     _pad4: f32,
     pub n2: [f32; 3],
@@ -97,7 +101,7 @@ impl Triangle {
             v2: v2.to_array(),
             rough_tex: 0.0,
             n0: n0.to_array(),
-            _pad3: 0.0,
+            metallic: 0.0,
             n1: n1.to_array(),
             _pad4: 0.0,
             n2: n2.to_array(),
@@ -127,6 +131,14 @@ impl Triangle {
     }
 
     pub fn with_roughness(mut self, roughness: f32) -> Self {
+        self.roughness = roughness;
+        self
+    }
+
+    /// En fait un métal : `albedo` cesse d'être la couleur diffuse pour
+    /// devenir celle du REFLET, et la couche diffuse disparaît.
+    pub fn metal(mut self, roughness: f32) -> Self {
+        self.metallic = 1.0;
         self.roughness = roughness;
         self
     }
@@ -405,9 +417,14 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
         triangles.push(t);
     }
 
-    // Le cube, déplacé à l'intérieur de la pièce : un plastique brillant
-    // (F0 faible mais reflet NET — rugosité basse). C'est le reflet que
-    // le débruiteur mangeait quand la rugosité mentait.
+    // Le cube : un bloc d'OR. Un métal n'a pas de couche diffuse — sa
+    // couleur EST celle de son reflet, ce que seul un Fresnel coloré sait
+    // rendre. C'est aussi la seule matière où le lobe GGX porte 100 % de
+    // l'énergie : le cube est donc la vitrine du BRDF, et le premier
+    // objet de la scène dont l'aspect dépend entièrement de sa justesse.
+    // Rugosité 0,15 : assez poli pour réfléchir la pièce, assez brossé
+    // pour éviter une forêt de points lumineux (des « fireflies »).
+    const OR: [f32; 3] = [1.00, 0.77, 0.34];
     let (vertices, indices) = crate::mesh::cube();
     let rotation = glam::Mat3::from_rotation_y(0.55);
     let scale = 0.62;
@@ -416,14 +433,7 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
     for tri in indices.chunks(3) {
         // `flat` : arêtes vives, c'est un cube.
         triangles.push(
-            Triangle::flat(
-                place(tri[0]),
-                place(tri[1]),
-                place(tri[2]),
-                vertices[tri[0] as usize].color,
-                0.05,
-            )
-            .with_roughness(0.08),
+            Triangle::flat(place(tri[0]), place(tri[1]), place(tri[2]), OR, 0.0).metal(0.15),
         );
     }
 
