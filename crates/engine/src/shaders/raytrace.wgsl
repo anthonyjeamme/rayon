@@ -1596,6 +1596,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // Le sol : immobile — le mouvement vient de la caméra.
             let cur_pos = u.eye + rd0 * prim.t;
             mv = screen_pos_prev(cur_pos) - screen_pos(cur_pos);
+        } else {
+            // Le CIEL. « C'est juste une image » — justement : un motion
+            // vector nul dit au débruiteur « ce pixel n'a pas bougé »,
+            // alors qu'en tournant la caméra la skybox défile à l'écran.
+            // DLSS mélangeait donc chaque pixel de ciel avec l'historique
+            // d'un AUTRE point du ciel : la traînée. Le ciel est un point
+            // à l'infini : on projette un point très loin sur le rayon —
+            // la rotation compte, la translation devient négligeable.
+            let far_pos = u.eye + rd0 * 1e6;
+            mv = screen_pos_prev(far_pos) - screen_pos(far_pos);
         }
         textureStore(out_mv, px, vec4f(mv, 0.0, 0.0));
 
