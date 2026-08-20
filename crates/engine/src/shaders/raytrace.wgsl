@@ -1531,9 +1531,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // On ne le calcule que là où le reflet est net (surface peu
         // rugueuse et bien réfléchissante). Ailleurs le reflet est si
         // flou qu'il n'a pas de mouvement propre identifiable, et le
-        // motion vector de la surface reste le bon.
+        // motion vector de la surface reste le bon. Le seuil doit couvrir
+        // le cube d'or (rugosité 0.35) : un `< 0.35` strict excluait
+        // exactement le cas qui a motivé ce tampon.
         var spec_mv = mv;
-        if prim.ok && roughness < 0.35 && luminance(specular) > 0.1 {
+        if prim.ok && roughness <= 0.4 && luminance(specular) > 0.1 {
             let refl = reflect(rd0, n);
             let origin = u.eye + rd0 * prim.t + n * SHADOW_BIAS;
             let hit2 = intersect_scene(origin, refl);
