@@ -55,7 +55,8 @@ struct RtUniforms {
     char0_tri_count: u32,
     // 0 = l'image normale ; sinon une vue de diagnostic (voir debug_color).
     debug_view: u32,
-    _pad5: u32,
+    // 1 = ciel texturé (équirectangulaire), 0 = dégradé de repli.
+    sky_textured: u32,
     // La caméra de la frame PRÉCÉDENTE : les motion vectors projettent
     // « où c'était hier » avec l'œil d'hier — indispensable dès que la
     // caméra bouge.
@@ -180,6 +181,9 @@ struct TrianglePos {
 // filtrable — l'interpolation bilinéaire est faite à la main.
 @group(0) @binding(21) var energy_lut: texture_2d<f32>;
 
+// Le ciel, en projection équirectangulaire : x = longitude, y = latitude.
+@group(0) @binding(22) var sky_tex: texture_2d<f32>;
+
 // La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
 // les cœurs RT de la carte. Même question, même réponse que notre BVH
 // maison — en silicium.
@@ -204,6 +208,10 @@ const SUN_ANGULAR_RADIUS: f32 = 0.06;
 // Intensité des textures émissives (les rayures des personnages). Le
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
 const EMISSIVE_BOOST: f32 = 1.5;
+
+// Le ciel est une image 8 bits [0,1] : son intensité RÉELLE (un ciel de
+// jour éclaire fort) est un choix de scène.
+const SKY_INTENSITY: f32 = 1.2;
 
 // Force du relief. La GÉOMÉTRIE porte désormais les briques (le mur est
 // déplacé, voir displace.rs) : la carte ne doit plus garder que le grain
@@ -261,6 +269,14 @@ fn sky_radiance(rd: vec3f) -> vec3f {
     }
     if u.furnace != 0u {
         return vec3f(1.0); // le four : un blanc uniforme, partout
+    }
+    if u.sky_textured == 1u {
+        // Direction → longitude/latitude → coordonnées de l'image.
+        // (atan2 pour le tour d'horizon, acos pour la hauteur.)
+        let uu = 0.5 + atan2(rd.x, -rd.z) / 6.2831853;
+        let vv = clamp(acos(clamp(rd.y, -1.0, 1.0)) / 3.14159265, 0.001, 0.999);
+        return SKY_INTENSITY
+            * textureSampleLevel(sky_tex, base_sampler, vec2f(uu, vv), 0.0).rgb;
     }
     let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
     return mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);

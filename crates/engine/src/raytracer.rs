@@ -522,7 +522,7 @@ struct RtUniforms {
     static_tri_count: u32,
     char0_tri_count: u32,
     debug_view: u32,
-    _pad: u32,
+    sky_textured: u32,
     // La caméra de la frame précédente (motion vectors).
     prev_eye: [f32; 3],
     prev_half_w: f32,
@@ -762,6 +762,9 @@ pub struct RayTracer {
     data_view: wgpu::TextureView,
     /// L'albédo directionnel GGX (table de Kulla-Conty).
     energy_lut_view: wgpu::TextureView,
+    sky_view: wgpu::TextureView,
+    /// 1 = ciel texturé chargé, 0 = repli en dégradé.
+    sky_textured: bool,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -1078,6 +1081,49 @@ impl RayTracer {
             energy_lut_texture.size(),
         );
         let energy_lut_view = energy_lut_texture.create_view(&Default::default());
+
+        // Le CIEL : une image équirectangulaire (longitude × latitude).
+        // Chaque direction de rayon devient une coordonnée sur la sphère —
+        // le dégradé codé en dur ne sert plus que de repli si le fichier
+        // manque.
+        let sky = image::open(format!("{root}skybox/sky_106_2k.png")).ok();
+        let sky_textured = sky.is_some();
+        if !sky_textured {
+            log::warn!("assets/skybox/sky_106_2k.png absent — ciel en dégradé");
+        }
+        let (sky_w, sky_h, sky_data) = match &sky {
+            Some(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                (w, h, rgba.into_raw())
+            }
+            None => (1, 1, vec![128u8, 160, 200, 255]),
+        };
+        let sky_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ciel équirectangulaire"),
+            size: wgpu::Extent3d {
+                width: sky_w,
+                height: sky_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            sky_texture.as_image_copy(),
+            &sky_data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * sky_w),
+                rows_per_image: None,
+            },
+            sky_texture.size(),
+        );
+        let sky_view = sky_texture.create_view(&Default::default());
 
         // Géométrie et arbre changent à chaque image (pose du squelette +
         // rebuild) : buffers de taille fixe, remplis dans render().
@@ -1505,6 +1551,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 22 : le ciel équirectangulaire.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 22,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1623,6 +1680,7 @@ impl RayTracer {
             &base_color_view,
             &data_view,
             &energy_lut_view,
+            &sky_view,
             &base_sampler,
             &sampler,
             width,
@@ -1664,6 +1722,8 @@ impl RayTracer {
             base_color_view,
             data_view,
             energy_lut_view,
+            sky_view,
+            sky_textured,
             base_sampler,
             compute_layout,
             blit_layout,
@@ -1694,6 +1754,7 @@ impl RayTracer {
         base_color_view: &wgpu::TextureView,
         data_view: &wgpu::TextureView,
         energy_lut_view: &wgpu::TextureView,
+        sky_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -1828,6 +1889,10 @@ impl RayTracer {
                     resource: wgpu::BindingResource::TextureView(energy_lut_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 22,
+                    resource: wgpu::BindingResource::TextureView(sky_view),
+                },
+                wgpu::BindGroupEntry {
                     binding: 14,
                     resource: light_buffer.as_entire_binding(),
                 },
@@ -1896,6 +1961,7 @@ impl RayTracer {
             &self.base_color_view,
             &self.data_view,
             &self.energy_lut_view,
+            &self.sky_view,
             &self.base_sampler,
             &self.sampler,
             self.width,
@@ -2296,7 +2362,7 @@ impl RayTracer {
             static_tri_count: self.static_triangles.len() as u32,
             char0_tri_count: self.slots.first().map_or(0, |s| s.tri_count) as u32,
             debug_view: self.debug_view as u32,
-            _pad: 0,
+            sky_textured: self.sky_textured as u32,
             prev_eye: prev_cam.0.to_array(),
             prev_half_w: prev_cam.4,
             prev_right: prev_cam.1.to_array(),

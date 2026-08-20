@@ -521,15 +521,14 @@ mod probe {
                         .base_color_texture()
                         .map(|t| t.texture().source().index());
                     eprintln!(
-                        "  primitive {i} : matériau {:?}, base color factor {:?}, \
-                         image #{tex:?}, émissif {:?}, tex émissive {:?}, \
-                         métal {:.2}, rugosité {:.2}",
+                        "  primitive {i} : matériau {:?}, base #{tex:?}, \
+                         émissive #{:?}, NORMAL #{:?}, MR #{:?}, alpha {:?}",
                         mat.name(),
-                        pbr.base_color_factor(),
-                        mat.emissive_factor(),
                         mat.emissive_texture().map(|t| t.texture().source().index()),
-                        pbr.metallic_factor(),
-                        pbr.roughness_factor(),
+                        mat.normal_texture().map(|t| t.texture().source().index()),
+                        pbr.metallic_roughness_texture()
+                            .map(|t| t.texture().source().index()),
+                        mat.alpha_mode(),
                     );
                 }
             }

@@ -14,9 +14,17 @@ pub fn capture(
     height: u32,
     mode: OffscreenMode,
     view: Option<DebugView>,
+    yaw_deg: f32,
 ) -> Result<()> {
     let gpu = pollster::block_on(GpuContext::new(true))?;
-    let camera = Camera::default_orbit();
+    let mut camera = Camera::default_orbit();
+    // `--yaw` : la caméra pivote autour de son œil — pour regarder ce que
+    // le cadrage standard tourne le dos (le ciel, la sortie de la pièce).
+    if yaw_deg != 0.0 {
+        let dir = camera.target - camera.eye;
+        let rot = glam::Mat3::from_rotation_y(yaw_deg.to_radians());
+        camera.target = camera.eye + rot * dir;
+    }
     // Une vue de diagnostic est déterministe : un seul échantillon suffit,
     // et il donne exactement la même image que mille.
     let spp = if view.is_some() { 1 } else { 16 };

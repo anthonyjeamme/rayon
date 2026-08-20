@@ -73,7 +73,13 @@ fn main() -> Result<()> {
                         None
                     })
             });
-        return screenshot::capture(&path, 1280, 720, mode, view);
+        let yaw = args
+            .iter()
+            .position(|a| a == "--yaw")
+            .and_then(|p| args.get(p + 1))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
+        return screenshot::capture(&path, 1280, 720, mode, view, yaw);
     }
 
     let event_loop = EventLoop::new()?;
