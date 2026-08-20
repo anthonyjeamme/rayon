@@ -85,6 +85,8 @@ struct Triangle {
     // teinté par `albedo` — c'est ce qui distingue l'or du chrome.
     metallic: f32,
     n1: vec3f,
+    // 1 = VERRE (transmission de Snell), `albedo` = teinte du verre.
+    transmission: f32,
     n2: vec3f,
     albedo: vec3f,
     // F0 : part réfléchie en miroir sous incidence normale (Fresnel).
@@ -483,6 +485,7 @@ struct Hit {
     albedo: vec3f,
     reflectivity: f32,
     metallic: f32,
+    transmission: f32,
     roughness: f32,
     emission: vec3f,
     // Lumière émise par la TEXTURE de la surface (les rayures des
@@ -582,6 +585,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.tri = -1;
     best.prim_id = -1;
     best.metallic = 0.0;
+    best.transmission = 0.0;
     best.emission = vec3f(0.0);
     best.glow = vec3f(0.0);
     best.prev_valid = false;
@@ -670,6 +674,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.albedo = albedo;
             best.reflectivity = tri.reflectivity;
             best.metallic = tri.metallic;
+            best.transmission = tri.transmission;
             best.roughness = roughness;
             best.emission = tri.emission;
             best.glow = glow;
@@ -753,6 +758,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.roughness = 0.3;
         best.emission = vec3f(0.0);
         best.glow = vec3f(0.0); // le sol peut battre un impact déjà résolu
+        best.transmission = 0.0;
         best.tri = -1;
     }
 
@@ -780,6 +786,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
         best.metallic = tri.metallic;
+        best.transmission = tri.transmission;
         best.roughness = tri.roughness;
         if tri.rough_tex > 0.5 {
             best.roughness *= textureSampleLevel(
@@ -968,6 +975,55 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             }
             radiance += throughput * hit.emission * w;
             break;
+        }
+
+        // Le VERRE : une surface delta — le rayon se reflète ou TRAVERSE
+        // en se pliant (Snell), au choix du Fresnel. Pas de NEE ici (on
+        // ne sait pas viser une lampe à travers une réfraction), pas de
+        // couche diffuse. Les caustiques — la lumière concentrée par les
+        // bords — sortent toutes seules du transport, en payant leur
+        // prix en bruit. Hors des fours 1 et 2, qui mesurent leurs
+        // couches à eux.
+        if hit.transmission > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
+            let p = ro + rd * hit.t;
+            var n = hit.normal;
+            // De quel côté du verre sommes-nous ? La normale géométrique
+            // le dit AVANT d'être retournée face au rayon.
+            let entering = dot(rd, hit.normal) < 0.0;
+            if !entering {
+                n = -n;
+            }
+            let eta = select(1.5, 1.0 / 1.5, entering);
+            let cos_i = max(dot(-rd, n), 0.0);
+            let f = fresnel_schlick(vec3f(0.04), cos_i).x;
+            let refr = refract(rd, n, eta);
+            // refract() rend le vecteur nul en réflexion totale interne
+            // (l'angle rasant sous l'eau où la surface devient miroir).
+            if dot(refr, refr) < 1e-8 || rand(state) < f {
+                rd = reflect(rd, n);
+                ro = p + n * SHADOW_BIAS;
+            } else {
+                rd = normalize(refr);
+                ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
+                throughput *= hit.albedo; // la teinte du verre
+            }
+            prev_pdf = -1.0; // delta : la NEE ne concurrence jamais
+            // La roulette russe s'applique AUSSI aux chaînes de verre :
+            // sans elle, tout chemin qui touche le bloc courait jusqu'au
+            // plafond de rebonds (réflexions internes comprises) — mesuré
+            // à la moitié des fps de la scène.
+            if u.furnace == 0u && bounce >= 1u {
+                let p_survive = clamp(
+                    0.75 * max(throughput.r, max(throughput.g, throughput.b)),
+                    0.05,
+                    0.90,
+                );
+                if rand(state) >= p_survive {
+                    break;
+                }
+                throughput /= p_survive;
+            }
+            continue;
         }
 
         // Le modèle « metallic/roughness » (celui du glTF et de tous les

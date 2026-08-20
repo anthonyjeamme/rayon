@@ -45,7 +45,10 @@ pub struct Triangle {
     /// l'or du chrome). Encore un rembourrage de vec3 recyclé.
     pub metallic: f32,
     pub n1: [f32; 3],
-    _pad4: f32,
+    /// 1 = VERRE : le rayon traverse en se pliant (Snell) au lieu de
+    /// rebondir. `albedo` devient la teinte du verre, la couche diffuse
+    /// disparaît. Encore un rembourrage de vec3 recyclé.
+    pub transmission: f32,
     pub n2: [f32; 3],
     _pad5: f32,
     pub albedo: [f32; 3],
@@ -90,7 +93,7 @@ impl Triangle {
             n0: n0.to_array(),
             metallic: 0.0,
             n1: n1.to_array(),
-            _pad4: 0.0,
+            transmission: 0.0,
             n2: n2.to_array(),
             _pad5: 0.0,
             albedo,
@@ -127,6 +130,14 @@ impl Triangle {
     pub fn metal(mut self, roughness: f32) -> Self {
         self.metallic = 1.0;
         self.roughness = roughness;
+        self
+    }
+
+    /// En fait du verre : le rayon traverse (réfraction de Snell) ou se
+    /// reflète, au choix du Fresnel. `albedo` teinte ce qui traverse.
+    pub fn glass(mut self) -> Self {
+        self.transmission = 1.0;
+        self.reflectivity = 0.04; // F0 du verre ordinaire (IOR 1,5)
         self
     }
 
@@ -476,6 +487,29 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
         // `flat` : arêtes vives, c'est un cube.
         triangles.push(
             Triangle::flat(place(tri[0]), place(tri[1]), place(tri[2]), OR, 0.0).metal(0.35),
+        );
+    }
+
+    // Un BLOC DE VERRE : la vitrine de la réfraction. Ce qu'on voit à
+    // travers est déformé par Snell, les bords concentrent la lumière
+    // (caustiques), et le Fresnel fait vivre ses faces — reflet rasant,
+    // transparence de face.
+    let (vertices, indices) = crate::mesh::cube();
+    let g_rot = glam::Mat3::from_rotation_y(-0.35);
+    let g_scale = Vec3::new(0.45, 0.95, 0.45);
+    let g_pos = Vec3::new(2.05, -1.0 + 0.95, 1.7);
+    let g_place =
+        |i: u16| g_pos + g_rot * (Vec3::from(vertices[i as usize].position) * g_scale);
+    for tri in indices.chunks(3) {
+        triangles.push(
+            Triangle::flat(
+                g_place(tri[0]),
+                g_place(tri[1]),
+                g_place(tri[2]),
+                [0.92, 0.98, 0.96], // très légère teinte verte de verre épais
+                0.0,
+            )
+            .glass(),
         );
     }
 
