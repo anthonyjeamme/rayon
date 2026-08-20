@@ -994,7 +994,17 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
 // Suit UN chemin de lumière : caméra → surface → rebond → … → ciel.
 // `throughput` = la fraction d'énergie qui survit aux rebonds (chaque
 // surface mate absorbe 1 - albedo).
-fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
+// `first`/`first_valid` : l'impact caméra DÉJÀ résolu par le G-buffer.
+// En mode DLSS le jitter est imposé : le rayon du chemin est EXACTEMENT
+// rd0 — le retracer doublait le rayon le plus coûteux de la frame pour
+// retrouver le même impact au bit près.
+fn trace_path(
+    ro_in: vec3f,
+    rd_in: vec3f,
+    state: ptr<function, u32>,
+    first: Hit,
+    first_valid: bool,
+) -> vec3f {
     var ro = ro_in;
     var rd = rd_in;
     var radiance = vec3f(0.0);
@@ -1047,7 +1057,12 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     var escaped = false;
 
     for (var bounce = 0u; bounce < max_bounces; bounce++) {
-        let hit = intersect_scene_alpha(ro, rd);
+        var hit: Hit;
+        if bounce == 0u && first_valid {
+            hit = first;
+        } else {
+            hit = intersect_scene_alpha(ro, rd);
+        }
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
             escaped = true;
@@ -1560,6 +1575,14 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let fjx = select(0.5, 0.5 - u.jitter.x, u.jitter_fixed == 1u);
     let fjy = select(0.5, 0.5 - u.jitter.y, u.jitter_fixed == 1u);
 
+    // L'impact caméra du pixel, résolu UNE fois : le G-buffer s'en sert,
+    // et en mode DLSS (jitter imposé → le chemin part du même rayon) le
+    // premier rebond du chemin le réutilise au lieu de le retracer.
+    let cx = (f32(gid.x) + fjx) / f32(u.size.x) * 2.0 - 1.0;
+    let cy = 1.0 - (f32(gid.y) + fjy) / f32(u.size.y) * 2.0;
+    let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
+    let prim = intersect_scene_alpha(u.eye, rd0);
+
     var sample_sum = vec3f(0.0);
     for (var s = 0u; s < u.samples_per_frame; s++) {
         // Le rayon part d'un point décalé DANS le pixel (pas son centre) :
@@ -1574,20 +1597,13 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let px = (f32(gid.x) + jx) / f32(u.size.x) * 2.0 - 1.0;
         let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
         let rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
-        sample_sum += trace_path(u.eye, rd, &state);
+        sample_sum += trace_path(u.eye, rd, &state, prim, u.jitter_fixed == 1u);
     }
 
     // Le G-buffer pour DLSS : ce que le premier impact révèle de la
     // surface. Profondeur, motion vectors (le déplacement écran du point
     // touché depuis la frame précédente), normale+rugosité, albedos.
     {
-        // Le même point de visée que la couleur : DLSS exige que la
-        // profondeur et les motion vectors regardent exactement là où la
-        // couleur a été calculée.
-        let cx = (f32(gid.x) + fjx) / f32(u.size.x) * 2.0 - 1.0;
-        let cy = 1.0 - (f32(gid.y) + fjy) / f32(u.size.y) * 2.0;
-        let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
-        let prim = intersect_scene_alpha(u.eye, rd0);
         let px = vec2i(i32(gid.x), i32(gid.y));
 
         // Profondeur : linéaire (distance le long de l'axe caméra) pour
@@ -1663,8 +1679,11 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // motion vector de la surface reste le bon. Le seuil doit couvrir
         // le cube d'or (rugosité 0.35) : un `< 0.35` strict excluait
         // exactement le cas qui a motivé ce tampon.
+        // Rayon tiré SEULEMENT si Ray Reconstruction consomme ce tampon
+        // (depth_linear est son marqueur exact) : en SR, sans DLSS, au
+        // banc ou en capture, c'était un rayon par pixel jeté au vent.
         var spec_mv = mv;
-        if prim.ok && roughness <= 0.4 && luminance(specular) > 0.1 {
+        if u.depth_linear == 1u && prim.ok && roughness <= 0.4 && luminance(specular) > 0.1 {
             let refl = reflect(rd0, n);
             let origin = u.eye + rd0 * prim.t + n * SHADOW_BIAS;
             let hit2 = intersect_scene_alpha(origin, refl);
