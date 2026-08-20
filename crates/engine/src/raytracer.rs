@@ -244,63 +244,72 @@ impl QuadLight {
 ///
 /// Une grille de panneaux au plafond, teintes et puissances variées, plus
 /// deux bandeaux d'accent sur le mur du fond.
+/// Les pylônes de la scène nocturne : (x, z, hauteur, acier ?). Partagés
+/// entre la géométrie (demo_triangles) et l'éclairage (demo_lights) —
+/// une lanterne est VISSÉE sur son pylône, les deux doivent le savoir.
+const PYLONS: [(f32, f32, f32, bool); 8] = [
+    (-4.5, -3.5, 4.2, false),
+    (-1.5, -5.2, 3.4, false),
+    (2.6, -4.2, 4.8, true),
+    (5.0, -1.4, 3.6, false),
+    (4.2, 2.8, 3.0, false),
+    (0.8, 4.8, 4.4, true),
+    (-3.6, 3.5, 3.8, false),
+    (-6.0, 0.2, 5.2, false),
+];
+/// Demi-côté d'un pylône, en mètres.
+const PYLON_HALF: f32 = 0.30;
+
+/// L'intensité du ciel est un choix de SCÈNE : l'image est 8 bits [0,1],
+/// sa vraie radiance n'y est pas. La nuit : un souffle — assez pour
+/// silhouetter les pylônes contre l'horizon, pas assez pour éclairer.
+const NIGHT_SKY_INTENSITY: f32 = 0.05;
+
 pub fn demo_lights() -> Vec<QuadLight> {
     let mut lights = Vec::new();
-    // La grille plafonnière : 7 × 4 petits panneaux. Les teintes tournent
-    // autour de la roue chromatique, les puissances alternent fort/faible
-    // — le pire cas pour un tirage uniforme, le cas nominal du pondéré.
-    let (cols, rows) = (7u32, 4u32);
-    for row in 0..rows {
-        for col in 0..cols {
-            let i = row * cols + col;
-            let x = -2.55 + col as f32 * 0.78;
-            let z = -2.0 + row as f32 * 1.05;
-            // Une teinte par lampe, saturée mais pas pure (jolie ET utile :
-            // une lampe monochrome pure rendrait un canal invisible).
-            let hue = i as f32 * 0.618_034; // le nombre d'or brasse la roue
-            let (r, g, b) = hue_to_rgb(hue.fract());
-            // Puissances alternées : quelques phares, beaucoup de veilleuses.
-            let power = if i % 5 == 0 { 60.0 } else { 9.0 };
-            lights.push(QuadLight::new(
-                Vec3::new(x, 3.12, z),
-                Vec3::new(0.0, 0.0, 0.30),
-                Vec3::new(0.30, 0.0, 0.0),
-                [
-                    power * (0.35 + 0.65 * r),
-                    power * (0.35 + 0.65 * g),
-                    power * (0.35 + 0.65 * b),
-                ],
-            ));
-        }
+    // Trois lanternes vissées aux pylônes : de petits panneaux sous
+    // potence, déportés vers le centre. Des flaques de lumière au pied
+    // des pylônes — et la nuit entre elles. Celle du pylône 1 lèche le
+    // mur en ruine en lumière RASANTE : le relief des briques au rasoir.
+    for (i, tint, power) in [
+        (1usize, [1.00, 0.62, 0.30], 26.0f32),
+        (4, [1.00, 0.62, 0.30], 22.0),
+        (6, [0.72, 0.84, 1.00], 14.0),
+    ] {
+        let (x, z, h, _) = PYLONS[i];
+        let toward = -Vec3::new(x, 0.0, z).normalize();
+        let c = Vec3::new(x, -1.0 + h * 0.62, z) + toward * (PYLON_HALF + 0.30);
+        lights.push(QuadLight::new(
+            c + Vec3::new(-0.16, 0.0, -0.16),
+            Vec3::new(0.0, 0.0, 0.32),
+            Vec3::new(0.32, 0.0, 0.0),
+            [power * tint[0], power * tint[1], power * tint[2]],
+        ));
     }
-    // Deux bandeaux d'accent sur le mur du fond, comme avant.
+    // Un accent BLEU au ras du sol, DERRIÈRE le bloc de verre vu de la
+    // caméra : c'est lui qu'on regarde se plier dans la réfraction.
     lights.push(QuadLight::new(
-        Vec3::new(-2.6, 0.2, -2.44),
-        Vec3::new(0.5, 0.0, 0.0),
-        Vec3::new(0.0, 1.6, 0.0),
-        [1.6, 2.8, 7.5],
+        Vec3::new(2.35, -0.92, 1.05),
+        Vec3::new(0.0, 0.28, 0.0),
+        Vec3::new(-0.50, 0.0, 0.25),
+        [1.2, 2.6, 7.5],
     ));
+    // Une braise rouge sombre au pied du cube d'or — juste assez pour
+    // que le métal ait quelque chose à refléter de ce côté.
     lights.push(QuadLight::new(
-        Vec3::new(2.1, 0.2, -2.44),
-        Vec3::new(0.5, 0.0, 0.0),
-        Vec3::new(0.0, 1.6, 0.0),
-        [7.5, 2.2, 1.2],
+        Vec3::new(-2.45, -0.95, -0.15),
+        Vec3::new(0.40, 0.0, 0.20),
+        Vec3::new(0.0, 0.22, 0.0),
+        [6.5, 1.4, 0.5],
     ));
     lights
 }
 
-/// Une teinte [0,1) → RGB (roue chromatique, saturation pleine).
-fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
-    let k = |n: f32| {
-        let x = (n + h * 6.0) % 6.0;
-        (4.0 - x).min(x).clamp(0.0, 1.0)
-    };
-    (k(5.0), k(3.0), k(1.0))
-}
-
-/// La partie STATIQUE de la scène : une pièce à la Cornell Box — sol en
-/// damier (le plan), murs colorés, plafond, OUVERTE côté caméra — plus le
-/// cube fidèle au poste et la géométrie visible des lampes.
+/// La partie STATIQUE de la scène : l'ESPLANADE NOCTURNE — le damier
+/// sous un ciel presque éteint, huit pylônes, trois lanternes, un mur de
+/// briques en ruine, le cube d'or et le bloc de verre fidèles au poste.
+/// C'est le banc d'essai de la pénombre : toute la lumière est CHOISIE
+/// (NEE, sélection pondérée), rien ne vient gratuitement d'un plafond.
 /// (Le personnage animé, lui, vit dans [`crate::skinned`].)
 /// Les couches du mur de briques dans le tableau de textures (numéro + 1,
 /// 0 = carte absente). Un vrai matériau PBR : la couleur ne fait qu'un
@@ -374,65 +383,42 @@ const WALL_HEIGHT_RANGE: (f32, f32) = (0.45, 0.80);
 pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
-    // Un rectangle mural, découpé en grille 8×8 : des triangles géants
-    // (murs entiers) donnent des boîtes de BVH énormes que chaque rayon
-    // de la pièce doit visiter — les découper resserre l'arbre.
-    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3]| {
-        const N: u32 = 8;
-        for i in 0..N {
-            for j in 0..N {
-                let o = corner
-                    + e1 * (i as f32 / N as f32)
-                    + e2 * (j as f32 / N as f32);
-                let (a, b, c, d) = (
-                    o,
-                    o + e1 / N as f32,
-                    o + e1 / N as f32 + e2 / N as f32,
-                    o + e2 / N as f32,
-                );
-                triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
-                triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
-            }
+    // Les pylônes : des colonnes carrées plantées en anneau, pierre
+    // sombre mate — sauf deux en ACIER, qui n'existent la nuit que par
+    // leurs reflets de lanternes. Chacune tourne d'un angle propre :
+    // huit silhouettes, pas une palissade.
+    let (vertices, indices) = crate::mesh::cube();
+    for (pi, &(x, z, h, steel)) in PYLONS.iter().enumerate() {
+        let scale = Vec3::new(PYLON_HALF, h * 0.5, PYLON_HALF);
+        let pos = Vec3::new(x, -1.0 + h * 0.5, z);
+        let rot = glam::Mat3::from_rotation_y(pi as f32 * 0.7);
+        let place =
+            |i: u16| pos + rot * (Vec3::from(vertices[i as usize].position) * scale);
+        for tri in indices.chunks(3) {
+            let t = Triangle::flat(
+                place(tri[0]),
+                place(tri[1]),
+                place(tri[2]),
+                if steel { [0.60, 0.61, 0.65] } else { [0.30, 0.29, 0.28] },
+                0.04,
+            );
+            triangles.push(if steel {
+                t.metal(0.22)
+            } else {
+                t.with_roughness(0.75)
+            });
         }
-    };
+    }
 
-    // La pièce : x ∈ [-3, 3], plafond y = 3.2, fond z = -2.5, ouverte
-    // derrière la caméra (z = 5). C'est la lumière INDIRECTE qui peint
-    // ici : le mur rouge teinte tout ce qui s'en approche, le vert aussi.
-    let (x0, x1, y1, z0, z1) = (-3.0f32, 3.0f32, 3.2f32, -2.5f32, 5.0f32);
-    // Mur gauche, rouge — uni, c'est lui qui teinte l'indirect.
-    quad(
-        Vec3::new(x0, -1.0, z0),
-        Vec3::new(0.0, y1 + 1.0, 0.0),
-        Vec3::new(0.0, 0.0, z1 - z0),
-        [0.70, 0.10, 0.08],
-    );
-    // Mur droit, vert — uni lui aussi.
-    quad(
-        Vec3::new(x1, -1.0, z0),
-        Vec3::new(0.0, 0.0, z1 - z0),
-        Vec3::new(0.0, y1 + 1.0, 0.0),
-        [0.10, 0.55, 0.16],
-    );
-    // Plafond, neutre.
-    quad(
-        Vec3::new(x0, y1, z0),
-        Vec3::new(0.0, 0.0, z1 - z0),
-        Vec3::new(x1 - x0, 0.0, 0.0),
-        [0.75, 0.73, 0.70],
-    );
-    drop(quad); // les briques poussent dans `triangles` à leur tour
-
-    // Mur du fond : les BRIQUES, en vraie géométrie. La grille est
-    // creusée d'après la carte de hauteurs — d'où la parallaxe, les
-    // ombres entre briques et la silhouette dentelée que la normal map
-    // seule ne sait pas donner. Albédo blanc : toute la couleur vient
-    // de la texture.
+    // Le mur en RUINE : les BRIQUES en vraie géométrie, un pan isolé
+    // derrière les pylônes. La lanterne la plus proche le prend en
+    // lumière rasante — le pire angle pour une normal map, le meilleur
+    // pour du VRAI relief : chaque brique jette son ombre sur le joint.
     let surface = crate::displace::displace_adaptive(
         &crate::displace::Displacement {
-            corner: Vec3::new(x0, -1.0, z0),
-            edge_u: Vec3::new(x1 - x0, 0.0, 0.0),
-            edge_v: Vec3::new(0.0, y1 + 1.0, 0.0),
+            corner: Vec3::new(-3.2, -1.0, -7.5),
+            edge_u: Vec3::new(6.4, 0.0, 0.0),
+            edge_v: Vec3::new(0.0, 3.4, 0.0),
             tile: WALL_TILE,
             amplitude: WALL_RELIEF,
             vertices_per_meter: WALL_VERTICES_PER_METER,
@@ -539,7 +525,7 @@ struct RtUniforms {
     up: [f32; 3],
     half_h: f32,
     forward: [f32; 3],
-    _pad_a: u32,
+    sky_intensity: f32,
     size: [u32; 2],
     triangle_count: u32,
     traversal: u32,
@@ -783,6 +769,9 @@ pub struct RayTracer {
     /// La table d'indices qui va avec (stable entre deux rebuilds).
     order: Vec<u32>,
     triangle_count: u32,
+    /// L'intensité du ciel — un choix de scène (1.2 = jour, 0.05 = nuit).
+    /// L'image équirectangulaire est 8 bits : sa radiance vient d'ici.
+    pub sky_intensity: f32,
     /// Matériel par défaut ; les deux voies logicielles restent les
     /// oracles — les trois doivent produire la même image, c'est testé.
     pub traversal: Traversal,
@@ -1002,18 +991,23 @@ impl RayTracer {
         // n'existe qu'une fois par espèce — le TLAS duplique, gratuitement.
         let mut instances: Vec<(u32, glam::Mat4)> = Vec::new();
         if !models.is_empty() {
-            for row in 0..3u32 {
-                for col in 0..4u32 {
-                    let i = row * 4 + col;
-                    let x = -2.1 + col as f32 * 1.4;
-                    let z = -1.6 + row as f32 * 1.7;
-                    let yaw = i as f32 * 1.3;
-                    instances.push((
-                        i % models.len() as u32,
-                        glam::Mat4::from_translation(glam::Vec3::new(x, -1.0, z))
-                            * glam::Mat4::from_rotation_y(yaw),
-                    ));
-                }
+            // Quatre silhouettes entre les pylônes : les rayures
+            // émissives des aliens deviennent des lucioles dans le noir,
+            // et les oracles d'instanciation gardent de quoi travailler.
+            for (i, &(x, z, yaw)) in [
+                (-2.6f32, -2.4f32, 0.6f32),
+                (2.9, -1.2, -2.2),
+                (-0.4, 1.9, 2.8),
+                (1.6, 3.2, 0.2),
+            ]
+            .iter()
+            .enumerate()
+            {
+                instances.push((
+                    i as u32 % models.len() as u32,
+                    glam::Mat4::from_translation(glam::Vec3::new(x, -1.0, z))
+                        * glam::Mat4::from_rotation_y(yaw),
+                ));
             }
         }
 
@@ -1788,6 +1782,7 @@ impl RayTracer {
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
             order: Vec::new(),
+            sky_intensity: NIGHT_SKY_INTENSITY,
             traversal: Traversal::Hardware,
             samples_per_frame: 1,
             furnace: Furnace::Off,
@@ -2488,7 +2483,7 @@ impl RayTracer {
             up: up.to_array(),
             half_h,
             forward: forward.to_array(),
-            _pad_a: 0,
+            sky_intensity: self.sky_intensity,
             size: [self.width, self.height],
             triangle_count: self.triangle_count,
             traversal: match self.traversal {

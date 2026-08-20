@@ -104,18 +104,47 @@ pub fn directional_albedo(mu: f32, rough: f32, samples: u32) -> f32 {
     (sum / samples as f64) as f32
 }
 
-/// La table complète, ligne par ligne : `lut[r][mu]`, aux CENTRES des
-/// texels (le shader lit avec le même décalage d'un demi-texel).
+/// La table complète, ligne par ligne : `lut[r][s]`, aux CENTRES des
+/// texels. L'axe horizontal n'est PAS μ mais s = √μ : E(μ) plonge et se
+/// courbe au RASANT (μ → 0), et c'est exactement là qu'une esplanade vue
+/// au ras du sol échantillonne la table. Sur un axe μ linéaire, la corde
+/// bilinéaire passe SOUS la courbe (fonction concave) : E sous-estimée,
+/// 1/E sur-compensé — le four spéculaire montait à 1,036 sur la scène
+/// nocturne. L'axe en √μ dépense la moitié des texels sous μ = 0,25 et
+/// aplanit la courbe interpolée. Le shader lit avec le même √ (ggx_energy).
+/// Les texels vont de BORD À BORD : le premier échantillonne exactement
+/// μ = 0 (resp. r = 0), le dernier exactement 1 — sinon le clamp du bord
+/// rejoue l'erreur qu'on vient de chasser (4,4 % mesurés à μ = 1, r ≈ 1
+/// avec des centres de texels décalés d'un demi-pas).
 pub fn energy_lut(samples_per_cell: u32) -> Vec<f32> {
     let mut lut = Vec::with_capacity(LUT_SIZE * LUT_SIZE);
     for ir in 0..LUT_SIZE {
-        let rough = (ir as f32 + 0.5) / LUT_SIZE as f32;
-        for imu in 0..LUT_SIZE {
-            let mu = (imu as f32 + 0.5) / LUT_SIZE as f32;
-            lut.push(directional_albedo(mu, rough, samples_per_cell));
+        let rough = ir as f32 / (LUT_SIZE - 1) as f32;
+        for is in 0..LUT_SIZE {
+            let s = is as f32 / (LUT_SIZE - 1) as f32;
+            lut.push(directional_albedo(s * s, rough, samples_per_cell));
         }
     }
     lut
+}
+
+/// La lecture du shader, au bit près : bilinéaire aux centres de texels,
+/// axe √μ, bords clampés. Sert au diagnostic d'erreur ci-dessous — si le
+/// shader change, changer ICI aussi.
+pub fn lut_lookup(lut: &[f32], mu: f32, rough: f32) -> f32 {
+    let n = (LUT_SIZE - 1) as f32;
+    let fx = mu.clamp(0.0, 1.0).sqrt() * n;
+    let fy = rough.clamp(0.0, 1.0) * n;
+    let x0 = (fx.floor() as i32).clamp(0, LUT_SIZE as i32 - 1);
+    let y0 = (fy.floor() as i32).clamp(0, LUT_SIZE as i32 - 1);
+    let x1 = (x0 + 1).min(LUT_SIZE as i32 - 1);
+    let y1 = (y0 + 1).min(LUT_SIZE as i32 - 1);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+    let at = |x: i32, y: i32| lut[y as usize * LUT_SIZE + x as usize];
+    let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+    let bot = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+    top * (1.0 - ty) + bot * ty
 }
 
 #[cfg(test)]
@@ -154,5 +183,47 @@ mod tests {
         for e in energy_lut(256) {
             assert!(e > 0.0 && e <= 1.0 + 1e-4, "E = {e} hors de (0, 1]");
         }
+    }
+
+    /// L'erreur d'INTERPOLATION de la table, mesurée contre la vérité
+    /// Monte-Carlo sur une grille serrée. C'est elle qui fait dériver le
+    /// four spéculaire : une compensation 1/E amplifie chaque pour-cent
+    /// d'erreur de E. Le pire cas est le RASANT (μ petit), là où E se
+    /// courbe — c'est pour lui que l'axe est en √μ. On borne l'erreur de
+    /// compensation à 3 % partout au-dessus de μ = 0,02.
+    #[test]
+    fn l_interpolation_de_la_table_est_fidele() {
+        let lut = energy_lut(4096);
+        let mut worst = 0.0f32;
+        let mut worst_at = (0.0f32, 0.0f32);
+        for imu in 0..40 {
+            // Grille serrée au rasant, ENTRE les centres de texels.
+            let mu = 0.02 + (imu as f32 / 39.0).powi(2) * 0.98;
+            for ir in 0..10 {
+                let rough = 0.05 + ir as f32 / 9.0 * 0.9;
+                let truth = directional_albedo(mu, rough, 32_768);
+                let approx = lut_lookup(&lut, mu, rough);
+                // L'erreur qui compte est celle de la COMPENSATION 1/E.
+                let err = (truth / approx - 1.0).abs();
+                if err > worst {
+                    worst = err;
+                    worst_at = (mu, rough);
+                }
+            }
+        }
+        eprintln!(
+            "pire erreur de compensation : {:.2} % à (μ = {:.3}, r = {:.2})",
+            worst * 100.0,
+            worst_at.0,
+            worst_at.1
+        );
+        assert!(
+            worst < 0.03,
+            "l'interpolation de la table dévie de {:.2} % à (μ = {:.3}, r = {:.2}) — \
+             le four spéculaire dérivera d'autant",
+            worst * 100.0,
+            worst_at.0,
+            worst_at.1
+        );
     }
 }

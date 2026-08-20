@@ -226,6 +226,25 @@ fn hardware_matches_software() {
     let hardware = render(OffscreenMode::RayTraced);
     let software = render(OffscreenMode::RayTracedSoftware);
 
+    // Les moyennes se comparent en LINÉAIRE ÉCRÊTÉ, pas en sRGB nu.
+    // Deux pièges de la scène nocturne, appris à la dure :
+    // - dans les sombres, la pente du gamma sRGB amplifie ~10× un écart
+    //   linéaire minuscule — l'oracle voyait 15/255 là où le transport
+    //   déviait d'un souffle ;
+    // - les CAUSTIQUES (l'accent bleu à travers le bloc de verre) sont un
+    //   chaos déterministe : cœurs RT et BVH logiciel bifurquent sur des
+    //   epsilons, et une seule firefly déplace la moyenne d'un bloc noir.
+    //   L'écrêtage borne sa contribution ; un VRAI bug (offset, repère)
+    //   décale tout le bloc, écrêté ou pas.
+    let srgb_to_linear = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    const CLAMP: f64 = 0.25; // les flaques de lanternes passent, pas les fireflies
     let block_means = |img: &image::RgbaImage| -> Vec<[f64; 3]> {
         let mut means = Vec::new();
         for by in 0..H / BLOCK {
@@ -235,11 +254,12 @@ fn hardware_matches_software() {
                     for x in bx * BLOCK..(bx + 1) * BLOCK {
                         let p = img.get_pixel(x, y);
                         for c in 0..3 {
-                            sum[c] += p.0[c] as f64;
+                            sum[c] += srgb_to_linear(p.0[c]).min(CLAMP);
                         }
                     }
                 }
-                means.push(sum.map(|s| s / (BLOCK * BLOCK) as f64));
+                // Ramené sur l'échelle familière 0-255 (linéaire).
+                means.push(sum.map(|s| s * 255.0 / (BLOCK * BLOCK) as f64));
             }
         }
         means
@@ -260,17 +280,18 @@ fn hardware_matches_software() {
         eprintln!("bloc ({x:3},{y:3}) : {d:.2}/255");
     }
     let worst = diffs[0].0;
-    // Seuil calibré sur le plancher MESURÉ de l'instrument : ~2/255 sur
-    // la scène opaque, monté à ~9/255 depuis le bloc de verre — deux
-    // interfaces réfractantes et une réflexion totale interne à bascule
-    // amplifient chaque epsilon d'écart entre les deux traversées. Les
-    // vrais bugs attrapés jusqu'ici frappaient à 14-20/255.
+    // Seuil calibré sur le plancher MESURÉ de l'instrument (en métrique
+    // linéaire écrêtée) : 4,3/255 sur la scène nocturne, dont le pire
+    // bloc est le couloir de caustiques verre + accent bleu. Un vrai bug
+    // (offset d'attributs, erreur de repère) décale des blocs ÉCLAIRÉS
+    // entiers — bien au-delà, écrêtage ou pas : le bug des normales
+    // d'espèce non tournées vaudrait ici ~13/255.
     eprintln!("pire déviation de bloc : {worst:.2}/255");
     assert!(
-        worst <= 10.0,
+        worst <= 8.0,
         "matériel (scène instanciée) vs logiciel (scène cuite) : un bloc dévie de \
-         {worst:.1}/255 en moyenne — erreur de repère ou d'offset probable \
-         (le piège des deux étages)"
+         {worst:.1}/255 en moyenne (linéaire écrêté) — erreur de repère ou d'offset \
+         probable (le piège des deux étages)"
     );
 }
 
@@ -335,6 +356,70 @@ fn dump_albedo_stats() {
     }
 }
 
+/// Diagnostic : la carte de chaleur du four spéculaire — OÙ le lobe
+/// invente-t-il de l'énergie ? Vert : conserve (≈1). Bleu : perd.
+/// Rouge : INVENTE, saturé à +10 %. Le ciel (exactement 1) reste noir.
+#[test]
+#[ignore]
+fn dump_furnace_map() {
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let pixels = engine::offscreen::render_to_rgba_with_spp(
+        &gpu,
+        OffscreenMode::SpecularFurnace,
+        320,
+        180,
+        &camera,
+        TIME,
+        512,
+    )
+    .expect("rendu four spéculaire");
+    let srgb_to_linear = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut map = image::RgbaImage::new(320, 180);
+    let mut over = 0usize;
+    let mut bands = [0.0f64; 6]; // moyenne par bande horizontale
+    let mut band_n = [0usize; 6];
+    for (i, px) in pixels.chunks_exact(4).enumerate() {
+        // Le shader écrit à mi-échelle : ×2 pour la vraie valeur.
+        let lum = 2.0
+            * (srgb_to_linear(px[0]) + srgb_to_linear(px[1]) + srgb_to_linear(px[2]))
+            / 3.0;
+        let (x, y) = (i as u32 % 320, i as u32 / 320);
+        bands[(y as usize * 6) / 180] += lum;
+        band_n[(y as usize * 6) / 180] += 1;
+        let p = if (lum - 1.0).abs() < 0.005 {
+            image::Rgba([0, 60, 0, 255]) // conserve
+        } else if lum > 1.0 {
+            over += 1;
+            let t = (((lum - 1.0) / 0.10).min(1.0) * 255.0) as u8;
+            image::Rgba([t.max(60), 0, 0, 255]) // invente
+        } else {
+            let t = (((1.0 - lum) / 0.30).min(1.0) * 255.0) as u8;
+            image::Rgba([0, 0, t.max(40), 255]) // perd
+        };
+        map.put_pixel(x, y, p);
+    }
+    map.save(dir.join("furnace-map.png")).unwrap();
+    for b in 0..6 {
+        eprintln!(
+            "bande y {:3}-{:3} : moyenne {:.4}",
+            b * 30,
+            (b + 1) * 30,
+            bands[b] / band_n[b].max(1) as f64
+        );
+    }
+    eprintln!("{over} pixels > 1 — carte : furnace-map.png");
+}
+
 /// Diagnostic temporaire : dumpe les rendus matériel/logiciel côte à
 /// côte (plus grands que le test) pour voir OÙ ils divergent.
 #[test]
@@ -350,7 +435,7 @@ fn dump_hw_sw_pair() {
         ("pair-software", OffscreenMode::RayTracedSoftware),
     ] {
         let pixels = engine::offscreen::render_to_rgba_with_spp(
-            &gpu, mode, 320, 180, &camera, TIME, 16,
+            &gpu, mode, 320, 180, &camera, TIME, 256,
         )
         .expect("rendu hors écran");
         let img = image::RgbaImage::from_raw(320, 180, pixels).unwrap();

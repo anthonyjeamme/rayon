@@ -20,7 +20,7 @@ struct RtUniforms {
     eye: vec3f,      time: f32,
     right: vec3f,    half_w: f32,
     up: vec3f,       half_h: f32,
-    forward: vec3f,  _pad_a: u32,
+    forward: vec3f,  sky_intensity: f32,
     size: vec2u,     triangle_count: u32,
     // 0 = brute force (oracle absolu), 1 = BVH logiciel (oracle du
     // matériel), 2 = cœurs RT (ray queries).
@@ -215,10 +215,6 @@ const SUN_ANGULAR_RADIUS: f32 = 0.06;
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
 const EMISSIVE_BOOST: f32 = 1.5;
 
-// Le ciel est une image 8 bits [0,1] : son intensité RÉELLE (un ciel de
-// jour éclaire fort) est un choix de scène.
-const SKY_INTENSITY: f32 = 1.2;
-
 // La couche de texture d'un triangle, depuis son numéro STOCKÉ EN FLOTTANT
 // (couche + 1, 0 = aucune). `round` avant la soustraction, jamais
 // `u32(x - 0.5)` : cette écriture-là décale d'une couche entière — un
@@ -275,11 +271,13 @@ fn sky_radiance(rd: vec3f) -> vec3f {
         // (atan2 pour le tour d'horizon, acos pour la hauteur.)
         let uu = 0.5 + atan2(rd.x, -rd.z) / 6.2831853;
         let vv = clamp(acos(clamp(rd.y, -1.0, 1.0)) / 3.14159265, 0.001, 0.999);
-        return SKY_INTENSITY
+        // L'image est 8 bits [0,1] : sa radiance réelle est un choix de
+        // SCÈNE, porté par l'uniform (1.2 = jour, 0.05 = nuit).
+        return u.sky_intensity
             * textureSampleLevel(sky_tex, base_sampler, vec2f(uu, vv), 0.0).rgb;
     }
     let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
-    return mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);
+    return u.sky_intensity * mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);
 }
 
 // ------------------------------------------------------------- hasard ----
@@ -391,9 +389,15 @@ fn ggx_vndf_pdf(vl: vec3f, ll: vec3f, alpha: f32) -> f32 {
 // E(μ, rugosité) : lecture bilinéaire manuelle de la table (les texels
 // sont aux centres, comme à la génération).
 fn ggx_energy(mu: f32, rough: f32) -> f32 {
-    let n = f32(textureDimensions(energy_lut).x);
-    let fx = clamp(mu, 0.0, 1.0) * n - 0.5;
-    let fy = clamp(rough, 0.0, 1.0) * n - 0.5;
+    let n = f32(textureDimensions(energy_lut).x) - 1.0;
+    // Axe horizontal en √μ (voir ggx.rs) : la moitié des texels sous
+    // μ = 0,25 — là où E se courbe et où une esplanade vue au ras du sol
+    // échantillonne. En axe μ linéaire, la corde bilinéaire sous-estimait
+    // E au rasant et le four spéculaire INVENTAIT 3,6 % d'énergie.
+    // Texels de bord à bord (0 et 1 exacts), pas de demi-décalage : le
+    // clamp du bord coûtait 4,4 % à μ = 1 sur les surfaces très rugueuses.
+    let fx = sqrt(clamp(mu, 0.0, 1.0)) * n;
+    let fy = clamp(rough, 0.0, 1.0) * n;
     let x0 = clamp(i32(floor(fx)), 0, i32(n) - 1);
     let y0 = clamp(i32(floor(fy)), 0, i32(n) - 1);
     let x1 = min(x0 + 1, i32(n) - 1);
@@ -902,7 +906,12 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
             // en trou.
             var o = ro;
             var remaining = t_max;
-            for (var k = 0; k < 8; k++) {
+            // 32 pas, épuisement = PAS bouché : la voie logicielle ignore
+            // les trous sans aucune limite — un plafond à 8 qui concluait
+            // « bouché » sur-ombrait la crinière de la chèvre (dizaines de
+            // cartons superposés en rasant) et l'oracle hw/sw le voyait :
+            // biais de 14/255 sur ses blocs, immuable au spp.
+            for (var k = 0; k < 32; k++) {
                 var rq2: ray_query;
                 rayQueryInitialize(
                     &rq2,
@@ -925,7 +934,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
                     return false;
                 }
             }
-            return true; // 8 couches percées : la suivante fait office de mur
+            return false; // épuisé : on tranche comme la voie logicielle
         }
     } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
@@ -1030,10 +1039,18 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
     // tout compté). > 0 : rebond spéculaire, pdf = p_spec × pdf_vndf.
     var prev_pdf = -1.0;
 
+    // Le chemin s'est-il ÉCHAPPÉ au ciel ? Le ciel est alors déjà compté
+    // dans la boucle — la clôture du four spéculaire ne doit pas le
+    // recompter. (Bug dormant depuis la naissance du four : dans la pièce
+    // fermée, aucun rayon caméra ne voyait le ciel — l'esplanade nocturne
+    // l'a réveillé, +24 % sur la bande de ciel, mesuré à la carte.)
+    var escaped = false;
+
     for (var bounce = 0u; bounce < max_bounces; bounce++) {
         let hit = intersect_scene_alpha(ro, rd);
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
+            escaped = true;
             break;
         }
 
@@ -1358,9 +1375,10 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             throughput /= p_survive;
         }
     }
-    if u.furnace == 2u && !dead {
+    if u.furnace == 2u && !dead && !escaped {
         // Après l'unique rebond mesuré, le ciel blanc uniforme. Ce qui
         // reste dans `throughput` EST le rendement du lobe : 1 = parfait.
+        // (Sauf si le chemin s'est échappé : le ciel est déjà compté.)
         radiance += throughput;
     }
     return radiance;
