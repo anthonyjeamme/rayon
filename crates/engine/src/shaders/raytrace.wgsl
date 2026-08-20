@@ -194,8 +194,11 @@ const SUN_ANGULAR_RADIUS: f32 = 0.06;
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
 const EMISSIVE_BOOST: f32 = 1.5;
 
-// Force du relief : 1.0 = la carte telle quelle.
-const NORMAL_STRENGTH: f32 = 3.0;
+// Force du relief. La GÉOMÉTRIE porte désormais les briques (le mur est
+// déplacé, voir displace.rs) : la carte ne doit plus garder que le grain
+// plus fin que la maille. À 1.0 elle décrirait une deuxième fois les
+// mêmes briques — le relief compterait double et paraîtrait gonflé.
+const NORMAL_STRENGTH: f32 = 0.4;
 
 // La couche de texture d'un triangle, depuis son numéro STOCKÉ EN FLOTTANT
 // (couche + 1, 0 = aucune). `round` avant la soustraction, jamais

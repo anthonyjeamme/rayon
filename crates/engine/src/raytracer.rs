@@ -245,58 +245,48 @@ pub struct BrickMaps {
     pub roughness: f32,
 }
 
-pub fn demo_triangles(brick: BrickMaps) -> Vec<Triangle> {
+/// Finesse de la grille du mur déplacé, en sommets par mètre. C'est LE
+/// curseur du displacement : il achète de la netteté avec du temps GPU.
+/// Mesuré sur la scène complète en 2560×1417 (RTX 3060) :
+///
+/// | sommets/m | triangles | fps  |
+/// |-----------|-----------|------|
+/// | mur plat  |     3 264 | 48,6 |
+/// | 25        |    31 500 | 44,9 |
+/// | 50        |   126 000 | 33,8 |
+///
+/// 25 est le bon point : le relief est visuellement identique à 50, pour
+/// un quart des triangles. Le coût n'est PAS nul — le mur du fond occupe
+/// une grande part de l'écran et récolte beaucoup de rayons indirects,
+/// même si son BLAS, lui, n'est construit qu'une fois au démarrage.
+const WALL_VERTICES_PER_METER: f32 = 25.0;
+/// Profondeur du creux des joints, en mètres.
+const WALL_RELIEF: f32 = 0.035;
+
+/// Taille en mètres d'une répétition du motif de briques.
+const WALL_TILE: f32 = 2.2;
+
+pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> Vec<Triangle> {
     let mut triangles = Vec::new();
 
     // Un rectangle mural, découpé en grille 8×8 : des triangles géants
     // (murs entiers) donnent des boîtes de BVH énormes que chaque rayon
     // de la pièce doit visiter — les découper resserre l'arbre.
-    // `tile` : taille en mètres d'une répétition de la texture (0 = mur
-    // uni, sans texture).
-    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3], tile: f32| {
+    let mut quad = |corner: Vec3, e1: Vec3, e2: Vec3, albedo: [f32; 3]| {
         const N: u32 = 8;
-        // Les UV suivent les arêtes du quad, en unités MONDE : le motif
-        // garde la même taille sur tous les murs, quelle que soit la leur.
-        let (span1, span2) = (e1.length(), e2.length());
         for i in 0..N {
             for j in 0..N {
-                let (fi, fj) = (i as f32 / N as f32, j as f32 / N as f32);
-                let o = corner + e1 * fi + e2 * fj;
+                let o = corner
+                    + e1 * (i as f32 / N as f32)
+                    + e2 * (j as f32 / N as f32);
                 let (a, b, c, d) = (
                     o,
                     o + e1 / N as f32,
                     o + e1 / N as f32 + e2 / N as f32,
                     o + e2 / N as f32,
                 );
-                if tile <= 0.0 {
-                    triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
-                    triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
-                    continue;
-                }
-                let step = 1.0 / N as f32;
-                let uv = |du: f32, dv: f32| {
-                    [
-                        (fi + du) * span1 / tile,
-                        (fj + dv) * span2 / tile,
-                    ]
-                };
-                let (uva, uvb, uvc, uvd) = (
-                    uv(0.0, 0.0),
-                    uv(step, 0.0),
-                    uv(step, step),
-                    uv(0.0, step),
-                );
-                for (t0, t1, t2, ta, tb, tc) in
-                    [(a, b, c, uva, uvb, uvc), (a, c, d, uva, uvc, uvd)]
-                {
-                    let mut t = Triangle::flat(t0, t1, t2, albedo, 0.0)
-                        .with_uvs(ta, tb, tc)
-                        .with_roughness(0.85);
-                    t.textured = brick.base;
-                    t.normal_tex = brick.normal;
-                    t.rough_tex = brick.roughness;
-                    triangles.push(t);
-                }
+                triangles.push(Triangle::flat(a, b, c, albedo, 0.0));
+                triangles.push(Triangle::flat(a, c, d, albedo, 0.0));
             }
         }
     };
@@ -311,7 +301,6 @@ pub fn demo_triangles(brick: BrickMaps) -> Vec<Triangle> {
         Vec3::new(0.0, y1 + 1.0, 0.0),
         Vec3::new(0.0, 0.0, z1 - z0),
         [0.70, 0.10, 0.08],
-        0.0,
     );
     // Mur droit, vert — uni lui aussi.
     quad(
@@ -319,17 +308,6 @@ pub fn demo_triangles(brick: BrickMaps) -> Vec<Triangle> {
         Vec3::new(0.0, 0.0, z1 - z0),
         Vec3::new(0.0, y1 + 1.0, 0.0),
         [0.10, 0.55, 0.16],
-        0.0,
-    );
-    // Mur du fond : les BRIQUES. Albédo blanc — la couleur vient de la
-    // texture, le relief de la normal map, le grain de la carte de
-    // rugosité. Une répétition tous les 1,2 m (des briques de ~20 cm).
-    quad(
-        Vec3::new(x0, -1.0, z0),
-        Vec3::new(x1 - x0, 0.0, 0.0),
-        Vec3::new(0.0, y1 + 1.0, 0.0),
-        [1.0, 1.0, 1.0],
-        2.2,
     );
     // Plafond, neutre.
     quad(
@@ -337,8 +315,50 @@ pub fn demo_triangles(brick: BrickMaps) -> Vec<Triangle> {
         Vec3::new(0.0, 0.0, z1 - z0),
         Vec3::new(x1 - x0, 0.0, 0.0),
         [0.75, 0.73, 0.70],
-        0.0,
     );
+    drop(quad); // les briques poussent dans `triangles` à leur tour
+
+    // Mur du fond : les BRIQUES, en vraie géométrie. La grille est
+    // creusée d'après la carte de hauteurs — d'où la parallaxe, les
+    // ombres entre briques et la silhouette dentelée que la normal map
+    // seule ne sait pas donner. Albédo blanc : toute la couleur vient
+    // de la texture.
+    let surface = crate::displace::displace(&crate::displace::Displacement {
+        corner: Vec3::new(x0, -1.0, z0),
+        edge_u: Vec3::new(x1 - x0, 0.0, 0.0),
+        edge_v: Vec3::new(0.0, y1 + 1.0, 0.0),
+        tile: WALL_TILE,
+        amplitude: WALL_RELIEF,
+        vertices_per_meter: WALL_VERTICES_PER_METER,
+        height,
+    });
+    log::info!(
+        "mur de briques déplacé : {} triangles",
+        surface.triangle_count()
+    );
+    for tri in surface.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        let mut t = Triangle::smooth(
+            surface.positions[i0],
+            surface.positions[i1],
+            surface.positions[i2],
+            surface.normals[i0],
+            surface.normals[i1],
+            surface.normals[i2],
+            [1.0, 1.0, 1.0],
+            0.0,
+            false,
+        )
+        .with_uvs(surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
+        .with_roughness(0.85);
+        t.textured = brick.base;
+        // La géométrie porte déjà les briques : la normal map ne garde
+        // que le grain plus fin que la maille (voir NORMAL_STRENGTH,
+        // baissé en conséquence — sinon le relief compte double).
+        t.normal_tex = brick.normal;
+        t.rough_tex = brick.roughness;
+        triangles.push(t);
+    }
 
     // Le cube, déplacé à l'intérieur de la pièce : un plastique brillant
     // (F0 faible mais reflet NET — rugosité basse). C'est le reflet que
@@ -723,6 +743,17 @@ impl RayTracer {
             normal: load_map("normal_gl"),
             roughness: load_map("roughness"),
         };
+        // La carte de HAUTEURS, elle, reste côté CPU : c'est nous qui
+        // plaçons les sommets du mur, le GPU n'en voit que le résultat.
+        let brick_height = match image::open(format!(
+            "{root}bricks_wall/bricks_wall_07_height_2k.png"
+        )) {
+            Ok(img) => crate::displace::HeightMap::from_image(&img),
+            Err(_) => {
+                log::warn!("carte de hauteurs absente — mur du fond plat");
+                crate::displace::HeightMap::flat()
+            }
+        };
 
         // La horde : une grille d'instances dans la pièce, les espèces en
         // alternance, chacune sa position et son orientation. La GÉOMÉTRIE
@@ -744,7 +775,7 @@ impl RayTracer {
             }
         }
 
-        let static_triangles = demo_triangles(brick);
+        let static_triangles = demo_triangles(brick, &brick_height);
         let static_count = static_triangles.len();
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Deux tailles de scène selon la voie : groupée [statique |

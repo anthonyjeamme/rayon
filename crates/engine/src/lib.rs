@@ -14,6 +14,7 @@
 
 pub mod bvh;
 pub mod camera;
+pub mod displace;
 pub mod gpu;
 pub mod mesh;
 pub mod offscreen;
