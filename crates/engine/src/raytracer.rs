@@ -877,6 +877,8 @@ impl RayTracer {
                     (
                         mat.base_image.map_or(0.0, |i| image_layer[i]),
                         mat.emissive_image.map_or(0.0, |i| image_layer[i]),
+                        mat.normal_image.map_or(0.0, |i| image_layer[i]),
+                        mat.rough_image.map_or(0.0, |i| image_layer[i]),
                     )
                 })
                 .collect();
@@ -916,6 +918,21 @@ impl RayTracer {
             normal: load_map("normal_gl"),
             roughness: load_map("roughness"),
         };
+        // La géométrie du mur porte déjà les briques (displacement) : sa
+        // carte de relief ne doit garder que le grain plus fin que la
+        // maille, sinon le relief compte double. L'atténuation est CUITE
+        // dans la couche (interpolation vers la normale plate) — le
+        // shader, lui, applique toutes les cartes à pleine force, celle
+        // qu'attendent les normal maps des personnages.
+        if brick.normal > 0.0 {
+            const BRICK_NORMAL_STRENGTH: f32 = 0.4;
+            let layer = &mut layers[brick.normal as usize - 1];
+            for px in layer.chunks_exact_mut(4) {
+                px[0] = (128.0 + (px[0] as f32 - 128.0) * BRICK_NORMAL_STRENGTH) as u8;
+                px[1] = (128.0 + (px[1] as f32 - 128.0) * BRICK_NORMAL_STRENGTH) as u8;
+                px[2] = (255.0 + (px[2] as f32 - 255.0) * BRICK_NORMAL_STRENGTH) as u8;
+            }
+        }
         // La carte de HAUTEURS, elle, reste côté CPU : c'est nous qui
         // plaçons les sommets du mur, le GPU n'en voit que le résultat.
         let brick_height = match image::open(format!(

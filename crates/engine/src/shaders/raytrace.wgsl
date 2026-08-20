@@ -213,12 +213,6 @@ const EMISSIVE_BOOST: f32 = 1.5;
 // jour éclaire fort) est un choix de scène.
 const SKY_INTENSITY: f32 = 1.2;
 
-// Force du relief. La GÉOMÉTRIE porte désormais les briques (le mur est
-// déplacé, voir displace.rs) : la carte ne doit plus garder que le grain
-// plus fin que la maille. À 1.0 elle décrirait une deuxième fois les
-// mêmes briques — le relief compterait double et paraîtrait gonflé.
-const NORMAL_STRENGTH: f32 = 0.4;
-
 // La couche de texture d'un triangle, depuis son numéro STOCKÉ EN FLOTTANT
 // (couche + 1, 0 = aucune). `round` avant la soustraction, jamais
 // `u32(x - 0.5)` : cette écriture-là décale d'une couche entière — un
@@ -256,7 +250,7 @@ fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f) -> vec3f {
     // s'écartent du plat que sur les JOINTS — coucher davantage les deux
     // axes tangents creuse le relief sans toucher la géométrie.
     let m = textureSampleLevel(data_tex, base_sampler, uv, layer, 0.0).xyz * 2.0 - 1.0;
-    return normalize(t * m.x * NORMAL_STRENGTH + b * m.y * NORMAL_STRENGTH + n * m.z);
+    return normalize(t * m.x + b * m.y + n * m.z);
 }
 
 fn light_dir() -> vec3f {
@@ -624,6 +618,21 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 
             var n = normalize(tri.n0 * w0 + tri.n1 * bu + tri.n2 * bv);
             var prev_pos = prev.v0 * w0 + prev.v1 * bu + prev.v2 * bv;
+            let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
+            // Le relief s'applique en repère LOCAL, AVANT la rotation
+            // d'instance : le repère tangent se construit sur les arêtes
+            // du triangle, qui sont locales ici. L'appliquer après aurait
+            // mélangé arêtes locales et normale monde — invisible tant
+            // que seul le décor (jamais instancié) portait une carte.
+            //
+            // Débranché dans les fours 1 et 2 : une normale perturbée
+            // envoie une fraction des rayons sous la surface géométrique —
+            // perte d'énergie CONNUE des shading normals (~3 % ici), un
+            // artefact de modélisation, pas de transport. Les fours sont
+            // des instruments : ils mesurent le transport seul.
+            if tri.normal_tex > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
+                n = apply_normal_map(tri, n, uv);
+            }
             if custom != 0u {
                 // Du local au monde : la rotation de l'instance pour la
                 // normale, la transformation complète pour la position.
@@ -638,18 +647,12 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
 
             var albedo = tri.albedo;
             var glow = vec3f(0.0);
-            let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
             if tri.textured > 0.5 {
                 albedo *= textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).rgb;
             }
             if tri.emissive_tex > 0.5 {
                 glow = EMISSIVE_BOOST
                     * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
-            }
-            // Le relief est calculé dans le repère du triangle : pour une
-            // instance, c'est le repère LOCAL — d'où la rotation ensuite.
-            if tri.normal_tex > 0.5 {
-                n = apply_normal_map(tri, n, uv);
             }
             var roughness = tri.roughness;
             if tri.rough_tex > 0.5 {
@@ -771,7 +774,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
         }
-        if tri.normal_tex > 0.5 {
+        if tri.normal_tex > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
             best.normal = apply_normal_map(tri, best.normal, uv);
         }
         best.albedo = albedo;

@@ -59,6 +59,14 @@ pub struct Material {
     pub base_image: Option<usize>,
     /// Texture émissive (les rayures qui brillent) — None : pas de glow.
     pub emissive_image: Option<usize>,
+    /// Le RELIEF (normal map) — None : normales lisses du maillage.
+    pub normal_image: Option<usize>,
+    /// La rugosité par texel. L'image glTF « metallic-roughness » est
+    /// re-rangée au décodage : rugosité (canal G) copiée dans R, pour que
+    /// le shader lise .r comme pour toute carte de rugosité. Le canal
+    /// métallique n'est PAS lu : tous nos personnages ont un facteur
+    /// métallique de 0, et glTF multiplie texture × facteur.
+    pub rough_image: Option<usize>,
     /// « base color factor » glTF : multiplie la texture (ou la remplace).
     pub factor: [f32; 3],
     pub roughness: f32,
@@ -83,8 +91,8 @@ pub struct SkinnedModel {
     /// Les matériaux des primitives (leurs indices d'images).
     pub materials: Vec<Material>,
     /// Emplacements GPU par matériau, assignés par la scène :
-    /// (couche base + 1, couche émissive + 1) — 0.0 = aucune.
-    pub material_layers: Vec<(f32, f32)>,
+    /// (base + 1, émissive + 1, relief + 1, rugosité + 1) — 0.0 = aucune.
+    pub material_layers: Vec<(f32, f32, f32, f32)>,
     /// Le matériau de chaque triangle (indice dans `materials`).
     tri_material: Vec<u32>,
     // Tampons réutilisés à chaque frame (zéro allocation en régime établi).
@@ -194,11 +202,13 @@ impl SkinnedModel {
         fn decode_image(
             texture: gltf::texture::Texture,
             blob: &[u8],
+            swizzle_mr: bool,
             images: &mut Vec<(u32, u32, Vec<u8>)>,
-            cache: &mut std::collections::HashMap<usize, Option<usize>>,
+            cache: &mut std::collections::HashMap<(usize, bool), Option<usize>>,
         ) -> Option<usize> {
             let source = texture.source();
-            if let Some(slot) = cache.get(&source.index()) {
+            let key = (source.index(), swizzle_mr);
+            if let Some(slot) = cache.get(&key) {
                 return *slot;
             }
             let slot = match source.source() {
@@ -206,7 +216,14 @@ impl SkinnedModel {
                     let bytes = &blob[view.offset()..view.offset() + view.length()];
                     match image::load_from_memory(bytes) {
                         Ok(img) => {
-                            let rgba = img.to_rgba8();
+                            let mut rgba = img.to_rgba8();
+                            if swizzle_mr {
+                                // La carte metallic-roughness re-rangée :
+                                // rugosité (G) copiée dans R.
+                                for px in rgba.pixels_mut() {
+                                    px.0[0] = px.0[1];
+                                }
+                            }
                             let (w, h) = rgba.dimensions();
                             log::info!("texture décodée : {w}x{h}");
                             images.push((w, h, rgba.into_raw()));
@@ -220,7 +237,7 @@ impl SkinnedModel {
                 }
                 gltf::image::Source::Uri { .. } => None,
             };
-            cache.insert(source.index(), slot);
+            cache.insert(key, slot);
             slot
         }
 
@@ -256,16 +273,22 @@ impl SkinnedModel {
                     None => {
                         let pbr = gmat.pbr_metallic_roughness();
                         let base_image = pbr.base_color_texture().and_then(|info| {
-                            decode_image(info.texture(), &blob, &mut images, &mut image_cache)
+                            decode_image(info.texture(), &blob, false, &mut images, &mut image_cache)
                         });
                         // L'émissif ne compte que si son facteur est non nul.
                         let emissive_image = if gmat.emissive_factor() != [0.0; 3] {
                             gmat.emissive_texture().and_then(|info| {
-                                decode_image(info.texture(), &blob, &mut images, &mut image_cache)
+                                decode_image(info.texture(), &blob, false, &mut images, &mut image_cache)
                             })
                         } else {
                             None
                         };
+                        let normal_image = gmat.normal_texture().and_then(|info| {
+                            decode_image(info.texture(), &blob, false, &mut images, &mut image_cache)
+                        });
+                        let rough_image = pbr.metallic_roughness_texture().and_then(|info| {
+                            decode_image(info.texture(), &blob, true, &mut images, &mut image_cache)
+                        });
                         let f = pbr.base_color_factor();
                         // Matériau par défaut (aucun dans le fichier) :
                         // c'est l'albedo choisi par la scène qui parle.
@@ -277,6 +300,8 @@ impl SkinnedModel {
                         materials.push(Material {
                             base_image,
                             emissive_image,
+                            normal_image,
+                            rough_image,
                             factor,
                             roughness: pbr.roughness_factor(),
                         });
@@ -340,7 +365,7 @@ impl SkinnedModel {
             indices,
             placement: Mat4::IDENTITY,
             images,
-            material_layers: vec![(0.0, 0.0); materials.len()],
+            material_layers: vec![(0.0, 0.0, 0.0, 0.0); materials.len()],
             materials,
             tri_material,
             locals: vec![Mat4::IDENTITY; node_count],
@@ -470,8 +495,8 @@ impl SkinnedModel {
         // et couche émissive éventuelle (les rayures qui brillent).
         for (ti, tri) in self.indices.chunks_exact(3).enumerate() {
             let mat = &self.materials[self.tri_material[ti] as usize];
-            let (base_layer, emissive_layer) = self.material_layers
-                [self.tri_material[ti] as usize];
+            let (base_layer, emissive_layer, normal_layer, rough_layer) =
+                self.material_layers[self.tri_material[ti] as usize];
             let (p0, n0) = self.skinned[tri[0] as usize];
             let (p1, n1) = self.skinned[tri[1] as usize];
             let (p2, n2) = self.skinned[tri[2] as usize];
@@ -486,6 +511,8 @@ impl SkinnedModel {
             }
             t.textured = base_layer;
             t.emissive_tex = emissive_layer;
+            t.normal_tex = normal_layer;
+            t.rough_tex = rough_layer;
             out.push(t);
         }
     }
