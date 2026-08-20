@@ -92,8 +92,10 @@ struct Triangle {
     uv0: vec2f,
     uv1: vec2f,
     uv2: vec2f,
-    // > 0.5 : l'albedo se lit dans la texture, aux UV interpolés.
+    // Couche du tableau de textures + 1 (0 = couleur unie `albedo`).
     textured: f32,
+    // Couche émissive + 1 (0 = pas de glow). Les rayures qui brillent.
+    emissive_tex: f32,
 };
 @group(0) @binding(3) var<storage, read> triangles: array<Triangle>;
 
@@ -152,11 +154,10 @@ struct TrianglePos {
 };
 @group(0) @binding(15) var<storage, read> tri_pos: array<TrianglePos>;
 
-// Les textures « base color » des personnages (une par espèce) et leur
-// échantillonneur commun. `textured` choisit : 1 → base_tex, 2 → base_tex2.
-@group(0) @binding(16) var base_tex: texture_2d<f32>;
+// Le tableau de textures de la scène (base color ET émissives, une image
+// par couche) et son échantillonneur. Chaque triangle annonce ses couches.
+@group(0) @binding(16) var base_tex: texture_2d_array<f32>;
 @group(0) @binding(17) var base_sampler: sampler;
-@group(0) @binding(19) var base_tex2: texture_2d<f32>;
 
 // La structure d'accélération MATÉRIELLE : le BVH du pilote, traversé par
 // les cœurs RT de la carte. Même question, même réponse que notre BVH
@@ -178,6 +179,10 @@ const SUN_ENERGY: vec3f = vec3f(1.9, 1.72, 1.42);
 // Rayon angulaire (élargi) du disque solaire : c'est LUI qui fait les
 // ombres douces — plus la lampe est grosse, plus la pénombre est large.
 const SUN_ANGULAR_RADIUS: f32 = 0.06;
+
+// Intensité des textures émissives (les rayures des personnages). Le
+// glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
+const EMISSIVE_BOOST: f32 = 1.5;
 
 fn light_dir() -> vec3f {
     return normalize(vec3f(-0.45, -1.0, -0.25));
@@ -261,6 +266,10 @@ struct Hit {
     reflectivity: f32,
     roughness: f32,
     emission: vec3f,
+    // Lumière émise par la TEXTURE de la surface (les rayures des
+    // personnages) : contrairement aux lampes, la surface reste de la
+    // matière — le chemin continue, le glow s'ajoute.
+    glow: vec3f,
     // Pour les motion vectors : QUEL triangle, et OÙ dessus (barycentrique).
     // -1 = pas un triangle (sol, sphère, ciel) ; -2 = déjà résolu (voie
     // matérielle, qui résout dans sa branche — elle a besoin de la
@@ -359,6 +368,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.t = 1e30;
     best.tri = -1;
     best.emission = vec3f(0.0);
+    best.glow = vec3f(0.0);
     best.prev_valid = false;
 
     for (var i = 0u; i < u.sphere_count; i++) {
@@ -422,12 +432,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
 
             var albedo = tri.albedo;
-            if tri.textured > 1.5 {
-                let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
-                albedo *= textureSampleLevel(base_tex2, base_sampler, uv, 0.0).rgb;
-            } else if tri.textured > 0.5 {
-                let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
-                albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
+            var glow = vec3f(0.0);
+            let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
+            if tri.textured > 0.5 {
+                let layer = u32(tri.textured - 0.5);
+                albedo *= textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+            }
+            if tri.emissive_tex > 0.5 {
+                let layer = u32(tri.emissive_tex - 0.5);
+                glow = EMISSIVE_BOOST
+                    * textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
             }
 
             best.ok = true;
@@ -438,6 +452,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.reflectivity = tri.reflectivity;
             best.roughness = tri.roughness;
             best.emission = tri.emission;
+            best.glow = glow;
             best.prev_pos = prev_pos;
             best.prev_valid = true;
         }
@@ -516,6 +531,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.reflectivity = 0.08;
         best.roughness = 0.3;
         best.emission = vec3f(0.0);
+        best.glow = vec3f(0.0); // le sol peut battre un impact déjà résolu
         best.tri = -1;
     }
 
@@ -527,12 +543,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let w0 = 1.0 - best.bu - best.bv;
         best.normal = normalize(tri.n0 * w0 + tri.n1 * best.bu + tri.n2 * best.bv);
         var albedo = tri.albedo;
-        if tri.textured > 1.5 {
-            let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
-            albedo *= textureSampleLevel(base_tex2, base_sampler, uv, 0.0).rgb;
-        } else if tri.textured > 0.5 {
-            let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
-            albedo *= textureSampleLevel(base_tex, base_sampler, uv, 0.0).rgb;
+        best.glow = vec3f(0.0);
+        let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
+        if tri.textured > 0.5 {
+            let layer = u32(tri.textured - 0.5);
+            albedo *= textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
+        }
+        if tri.emissive_tex > 0.5 {
+            let layer = u32(tri.emissive_tex - 0.5);
+            best.glow = EMISSIVE_BOOST
+                * textureSampleLevel(base_tex, base_sampler, uv, layer, 0.0).rgb;
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
@@ -656,6 +676,15 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
             break;
+        }
+
+        // Le glow des textures émissives : de la lumière que la NEE ne
+        // sait PAS viser (elle est peinte sur la surface) — donc toujours
+        // comptée, aucun double comptage possible. La surface reste de la
+        // matière : le chemin continue. Coupé dans le four blanc (ce
+        // serait de l'énergie ajoutée, la mesure doit rester pure).
+        if u.furnace == 0u {
+            radiance += throughput * hit.glow;
         }
 
         // Une lampe : elle émet, elle n'a pas de matière. (Sauf en mode

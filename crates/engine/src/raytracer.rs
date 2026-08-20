@@ -60,12 +60,14 @@ pub struct Triangle {
     /// Rugosité de la couche spéculaire : 0 = miroir poli, 1 = dépoli.
     /// SÉPARÉE de l'intensité (F0) — un reflet peut être faible ET net.
     pub roughness: f32,
-    /// UV de texture par sommet + drapeau « échantillonner la texture ».
+    /// UV de texture par sommet + emplacements dans le tableau de
+    /// textures : `textured` = couche base color + 1 (0 = couleur unie),
+    /// `emissive_tex` = couche émissive + 1 (0 = pas de glow).
     pub uv0: [f32; 2],
     pub uv1: [f32; 2],
     pub uv2: [f32; 2],
     pub textured: f32,
-    _pad7: f32,
+    pub emissive_tex: f32,
 }
 
 impl Triangle {
@@ -103,7 +105,7 @@ impl Triangle {
             uv1: [0.0; 2],
             uv2: [0.0; 2],
             textured: 0.0,
-            _pad7: 0.0,
+            emissive_tex: 0.0,
         }
     }
 
@@ -128,7 +130,6 @@ impl Triangle {
         self.uv0 = uv0;
         self.uv1 = uv1;
         self.uv2 = uv2;
-        self.textured = 1.0;
         self
     }
 }
@@ -500,7 +501,6 @@ pub struct RayTracer {
     prev_camera: Option<(Vec3, Vec3, Vec3, Vec3, f32, f32)>,
     sampler: wgpu::Sampler,
     base_color_view: wgpu::TextureView,
-    base_color2_view: wgpu::TextureView,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -598,9 +598,41 @@ impl RayTracer {
         if let Some(m) = load("Goat.glb", 1.9, [0.80, 0.74, 0.66]) {
             models.push(m);
         }
-        // Chaque espèce annonce SA texture au shader (1.0, 2.0, …).
-        for (i, m) in models.iter_mut().enumerate() {
-            m.texture_slot = (i + 1) as f32;
+        // Le tableau de textures de la scène : TOUTES les images de tous
+        // les modèles (base color ET émissives), redimensionnées à une
+        // taille commune (contrainte d'un texture array — et 4096² ×
+        // RGBA8 = 64 Mo la couche, 2048² en coûte 16). Chaque matériau
+        // apprend ses couches, que ses triangles annonceront au shader.
+        const TEXTURE_DIM: u32 = 2048;
+        let mut layers: Vec<Vec<u8>> = Vec::new();
+        for m in models.iter_mut() {
+            let mut image_layer: Vec<f32> = Vec::with_capacity(m.images.len());
+            for (w, h, data) in &m.images {
+                let img = image::RgbaImage::from_raw(*w, *h, data.clone())
+                    .expect("image décodée incohérente");
+                let resized = if (*w, *h) == (TEXTURE_DIM, TEXTURE_DIM) {
+                    img
+                } else {
+                    image::imageops::resize(
+                        &img,
+                        TEXTURE_DIM,
+                        TEXTURE_DIM,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                layers.push(resized.into_raw());
+                image_layer.push(layers.len() as f32); // couche + 1
+            }
+            m.material_layers = m
+                .materials
+                .iter()
+                .map(|mat| {
+                    (
+                        mat.base_image.map_or(0.0, |i| image_layer[i]),
+                        mat.emissive_image.map_or(0.0, |i| image_layer[i]),
+                    )
+                })
+                .collect();
         }
 
         // La horde : une grille d'instances dans la pièce, les espèces en
@@ -633,18 +665,20 @@ impl RayTracer {
         let baked_count = static_count + max_model_count * instances.len().max(1);
         let triangle_count = baked_count.max(grouped_count);
 
-        // Les textures « base color » (une par espèce, deux emplacements) —
-        // pixel blanc si absente : le drapeau `textured` décide de l'usage.
-        let (tex_w, tex_h, tex_data) = models
-            .first()
-            .and_then(|c| c.base_color.clone())
-            .unwrap_or((1, 1, vec![255u8; 4]));
-        let base_color_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("base color"),
+        // Le tableau de textures : une couche par image, toutes à la même
+        // taille. Sans modèle : une couche blanche 1×1 (le layout exige
+        // que quelque chose soit lié).
+        let (layer_dim, layer_count) = if layers.is_empty() {
+            (1u32, 1u32)
+        } else {
+            (TEXTURE_DIM, layers.len() as u32)
+        };
+        let texture_array = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("textures personnages"),
             size: wgpu::Extent3d {
-                width: tex_w,
-                height: tex_h,
-                depth_or_array_layers: 1,
+                width: layer_dim,
+                height: layer_dim,
+                depth_or_array_layers: layer_count,
             },
             mip_level_count: 1,
             sample_count: 1,
@@ -655,47 +689,52 @@ impl RayTracer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-        queue.write_texture(
-            base_color_texture.as_image_copy(),
-            &tex_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * tex_w),
-                rows_per_image: None,
-            },
-            base_color_texture.size(),
-        );
-        let base_color_view = base_color_texture.create_view(&Default::default());
-        // La texture de la deuxième espèce (emplacement 2.0).
-        let (tex2_w, tex2_h, tex2_data) = models
-            .get(1)
-            .and_then(|c| c.base_color.clone())
-            .unwrap_or((1, 1, vec![255u8; 4]));
-        let base_color2_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("base color 2"),
-            size: wgpu::Extent3d {
-                width: tex2_w,
-                height: tex2_h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+        if layers.is_empty() {
+            queue.write_texture(
+                texture_array.as_image_copy(),
+                &[255u8; 4],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        for (i, data) in layers.iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture_array,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * layer_dim),
+                    rows_per_image: Some(layer_dim),
+                },
+                wgpu::Extent3d {
+                    width: layer_dim,
+                    height: layer_dim,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        drop(layers);
+        let base_color_view = texture_array.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
         });
-        queue.write_texture(
-            base_color2_texture.as_image_copy(),
-            &tex2_data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * tex2_w),
-                rows_per_image: None,
-            },
-            base_color2_texture.size(),
-        );
-        let base_color2_view = base_color2_texture.create_view(&Default::default());
         let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("sampler base color"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1090,13 +1129,13 @@ impl RayTracer {
                     },
                     count: None,
                 },
-                // 16-17 : la texture base color et son échantillonneur.
+                // 16-17 : le tableau de textures et son échantillonneur.
                 wgpu::BindGroupLayoutEntry {
                     binding: 16,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
                         multisampled: false,
                     },
                     count: None,
@@ -1105,17 +1144,6 @@ impl RayTracer {
                     binding: 17,
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                // 19 : la texture de la deuxième espèce.
-                wgpu::BindGroupLayoutEntry {
-                    binding: 19,
-                    visibility: wgpu::ShaderStages::COMPUTE,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
                     count: None,
                 },
             ],
@@ -1235,7 +1263,6 @@ impl RayTracer {
             &bvh_buffer,
             &tlas,
             &base_color_view,
-            &base_color2_view,
             &base_sampler,
             &sampler,
             width,
@@ -1276,7 +1303,6 @@ impl RayTracer {
             prev_camera: None,
             sampler,
             base_color_view,
-            base_color2_view,
             base_sampler,
             compute_layout,
             blit_layout,
@@ -1306,7 +1332,6 @@ impl RayTracer {
         bvh_buffer: &wgpu::Buffer,
         tlas: &wgpu::Tlas,
         base_color_view: &wgpu::TextureView,
-        base_color2_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         width: u32,
@@ -1452,10 +1477,6 @@ impl RayTracer {
                     binding: 18,
                     resource: wgpu::BindingResource::AccelerationStructure(tlas),
                 },
-                wgpu::BindGroupEntry {
-                    binding: 19,
-                    resource: wgpu::BindingResource::TextureView(base_color2_view),
-                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1499,7 +1520,6 @@ impl RayTracer {
             &self.bvh_buffer,
             &self.tlas,
             &self.base_color_view,
-            &self.base_color2_view,
             &self.base_sampler,
             &self.sampler,
             self.width,

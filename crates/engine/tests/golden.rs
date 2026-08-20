@@ -226,23 +226,33 @@ fn dump_albedo_stats() {
             0.0,
         )
         .expect("modèle illisible");
-        let Some((w, h, data)) = model.base_color else {
-            eprintln!("{file} : pas de texture");
-            continue;
-        };
-        let mut sum = [0.0f64; 3];
-        for px in data.chunks_exact(4) {
-            for c in 0..3 {
-                sum[c] += srgb_to_linear(px[c]);
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, (w, h, data)) in model.images.iter().enumerate() {
+            let mut sum = [0.0f64; 3];
+            for px in data.chunks_exact(4) {
+                for c in 0..3 {
+                    sum[c] += srgb_to_linear(px[c]);
+                }
             }
+            let n = (w * h) as f64;
+            eprintln!(
+                "{file} image {i} : {w}x{h}, moyenne linéaire = [{:.3}, {:.3}, {:.3}]",
+                sum[0] / n,
+                sum[1] / n,
+                sum[2] / n
+            );
+            // Vignette 512² pour l'œil.
+            let img = image::RgbaImage::from_raw(*w, *h, data.clone()).unwrap();
+            let thumb = image::imageops::resize(&img, 512, 512, image::imageops::FilterType::Triangle);
+            thumb.save(dir.join(format!("{file}-img{i}.png"))).unwrap();
         }
-        let n = (w * h) as f64;
-        eprintln!(
-            "{file} : texture {w}x{h}, albédo linéaire moyen = [{:.3}, {:.3}, {:.3}]",
-            sum[0] / n,
-            sum[1] / n,
-            sum[2] / n
-        );
+        for (i, m) in model.materials.iter().enumerate() {
+            eprintln!(
+                "{file} matériau {i} : base {:?}, émissive {:?}, facteur {:?}, rugosité {:.2}",
+                m.base_image, m.emissive_image, m.factor, m.roughness
+            );
+        }
     }
 }
 

@@ -50,6 +50,20 @@ struct SkinVertex {
     weights: [f32; 4],
 }
 
+/// Un matériau d'une primitive glTF : de quoi peindre ses triangles.
+/// (Mixamo découpe ses personnages en plusieurs primitives : combinaison,
+/// tête, poils… chacune avec SA texture — les ignorer peint tout le corps
+/// avec la première, appris avec un alien tout noir.)
+pub struct Material {
+    /// Indices dans `images` — None : couleur unie (`factor`).
+    pub base_image: Option<usize>,
+    /// Texture émissive (les rayures qui brillent) — None : pas de glow.
+    pub emissive_image: Option<usize>,
+    /// « base color factor » glTF : multiplie la texture (ou la remplace).
+    pub factor: [f32; 3],
+    pub roughness: f32,
+}
+
 pub struct SkinnedModel {
     nodes: Vec<Node>,
     channels: Vec<Channel>,
@@ -63,13 +77,16 @@ pub struct SkinnedModel {
     /// Où poser le modèle dans notre scène (calculé pour qu'il tienne
     /// debout sur le sol, à l'endroit demandé).
     placement: Mat4,
-    albedo: [f32; 3],
-    /// La texture « base color » du modèle, décodée (largeur, hauteur,
-    /// pixels RGBA8) — None si le modèle n'en a pas.
-    pub base_color: Option<(u32, u32, Vec<u8>)>,
-    /// L'emplacement de texture que les triangles annoncent au shader
-    /// (1.0 = première texture, 2.0 = deuxième…). Posé par la scène.
-    pub texture_slot: f32,
+    /// Les images décodées du modèle (RGBA8, dédupliquées) — la scène les
+    /// range dans son tableau de textures GPU.
+    pub images: Vec<(u32, u32, Vec<u8>)>,
+    /// Les matériaux des primitives (leurs indices d'images).
+    pub materials: Vec<Material>,
+    /// Emplacements GPU par matériau, assignés par la scène :
+    /// (couche base + 1, couche émissive + 1) — 0.0 = aucune.
+    pub material_layers: Vec<(f32, f32)>,
+    /// Le matériau de chaque triangle (indice dans `materials`).
+    tri_material: Vec<u32>,
     // Tampons réutilisés à chaque frame (zéro allocation en régime établi).
     locals: Vec<Mat4>,
     globals: Vec<Mat4>,
@@ -152,23 +169,18 @@ impl SkinnedModel {
             });
         }
 
-        // --- Le maillage : le premier nœud qui porte mesh + skin ---------
-        let skinned_nodes = doc
+        // --- Les maillages : TOUS les nœuds mesh + skin (Mixamo découpe
+        //     parfois un personnage en plusieurs : corps, poils…) ---------
+        let mesh_nodes: Vec<gltf::Node> = doc
             .nodes()
             .filter(|n| n.mesh().is_some() && n.skin().is_some())
-            .count();
-        if skinned_nodes > 1 {
-            log::warn!("{skinned_nodes} maillages skinnés dans le fichier, seul le premier est chargé");
-        }
-        let mesh_node = doc
-            .nodes()
-            .find(|n| n.mesh().is_some() && n.skin().is_some())
-            .context("aucun maillage skinné")?;
-        let mesh = mesh_node.mesh().unwrap();
+            .collect();
+        let first_node = mesh_nodes.first().context("aucun maillage skinné")?;
 
-        // --- Le skin DE CE MAILLAGE : os + inverse bind matrices ---------
-        // (pas « le premier skin du fichier » : rien ne dit que c'est le bon)
-        let skin = mesh_node.skin().unwrap();
+        // --- Le skin DU PREMIER MAILLAGE : os + inverse bind matrices ----
+        // (pas « le premier skin du fichier » : rien ne dit que c'est le
+        // bon). Les maillages accrochés à un AUTRE squelette sont ignorés.
+        let skin = first_node.skin().unwrap();
         let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
         let reader = skin.reader(get_buffer);
         let inverse_bind: Vec<Mat4> = reader
@@ -177,76 +189,143 @@ impl SkinnedModel {
             .map(|m| Mat4::from_cols_array_2d(&m))
             .collect();
 
-        // La texture « base color » du premier matériau : décodée depuis
-        // le chunk binaire (JPEG/PNG). On ignore les autres cartes
-        // (normales, métal/rugosité…) pour l'instant.
-        let base_color = mesh
-            .primitives()
-            .next()
-            .and_then(|p| {
-                p.material()
-                    .pbr_metallic_roughness()
-                    .base_color_texture()
-            })
-            .and_then(|info| match info.texture().source().source() {
+        // Décode une image du chunk binaire (JPEG/PNG), avec mémoïsation :
+        // deux matériaux partagent souvent la même image.
+        fn decode_image(
+            texture: gltf::texture::Texture,
+            blob: &[u8],
+            images: &mut Vec<(u32, u32, Vec<u8>)>,
+            cache: &mut std::collections::HashMap<usize, Option<usize>>,
+        ) -> Option<usize> {
+            let source = texture.source();
+            if let Some(slot) = cache.get(&source.index()) {
+                return *slot;
+            }
+            let slot = match source.source() {
                 gltf::image::Source::View { view, .. } => {
-                    let start = view.offset();
-                    let bytes = &blob[start..start + view.length()];
+                    let bytes = &blob[view.offset()..view.offset() + view.length()];
                     match image::load_from_memory(bytes) {
                         Ok(img) => {
                             let rgba = img.to_rgba8();
                             let (w, h) = rgba.dimensions();
-                            log::info!("texture base color : {w}x{h}");
-                            Some((w, h, rgba.into_raw()))
+                            log::info!("texture décodée : {w}x{h}");
+                            images.push((w, h, rgba.into_raw()));
+                            Some(images.len() - 1)
                         }
                         Err(err) => {
-                            log::warn!("texture base color illisible : {err}");
+                            log::warn!("texture illisible : {err}");
                             None
                         }
                     }
                 }
                 gltf::image::Source::Uri { .. } => None,
-            });
+            };
+            cache.insert(source.index(), slot);
+            slot
+        }
+
+        let mut images: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        let mut image_cache = std::collections::HashMap::new();
+        let mut materials: Vec<Material> = Vec::new();
+        // Matériau glTF (par indice, None = matériau par défaut) → slot.
+        let mut material_slots: std::collections::HashMap<Option<usize>, usize> =
+            std::collections::HashMap::new();
 
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
-        for primitive in mesh.primitives() {
-            let reader = primitive.reader(get_buffer);
-            let base = vertices.len() as u32;
-            let positions = reader.read_positions().context("positions")?;
-            let normals: Vec<[f32; 3]> = reader.read_normals().context("normales")?.collect();
-            let uvs: Option<Vec<[f32; 2]>> = reader
-                .read_tex_coords(0)
-                .map(|t| t.into_f32().collect());
-            if uvs.is_none() {
-                log::warn!("pas de TEXCOORD_0 sur ce maillage — texture ignorée");
+        let mut tri_material: Vec<u32> = Vec::new();
+        for node in &mesh_nodes {
+            if node.skin().unwrap().index() != skin.index() {
+                log::warn!("maillage sur un autre squelette — ignoré");
+                continue;
             }
-            let joints_v: Vec<[u16; 4]> = reader
-                .read_joints(0)
-                .context("influences (joints)")?
-                .into_u16()
-                .collect();
-            let weights: Vec<[f32; 4]> = reader
-                .read_weights(0)
-                .context("poids")?
-                .into_f32()
-                .collect();
-            for (i, p) in positions.enumerate() {
-                vertices.push(SkinVertex {
-                    position: Vec3::from(p),
-                    normal: Vec3::from(normals[i]),
-                    uv: uvs.as_ref().map_or([0.0; 2], |u| u[i]),
-                    joints: joints_v[i],
-                    weights: weights[i],
-                });
+            for primitive in node.mesh().unwrap().primitives() {
+                let gmat = primitive.material();
+                if gmat.alpha_mode() != gltf::material::AlphaMode::Opaque {
+                    // Le path tracer ne sait pas (encore) percer une
+                    // surface : une mèche de cheveux à découpe alpha
+                    // deviendrait un carton opaque.
+                    log::warn!(
+                        "primitive transparente ({:?}) — ignorée pour l'instant",
+                        gmat.name()
+                    );
+                    continue;
+                }
+                let mat_index = match material_slots.get(&gmat.index()) {
+                    Some(&slot) => slot,
+                    None => {
+                        let pbr = gmat.pbr_metallic_roughness();
+                        let base_image = pbr.base_color_texture().and_then(|info| {
+                            decode_image(info.texture(), &blob, &mut images, &mut image_cache)
+                        });
+                        // L'émissif ne compte que si son facteur est non nul.
+                        let emissive_image = if gmat.emissive_factor() != [0.0; 3] {
+                            gmat.emissive_texture().and_then(|info| {
+                                decode_image(info.texture(), &blob, &mut images, &mut image_cache)
+                            })
+                        } else {
+                            None
+                        };
+                        let f = pbr.base_color_factor();
+                        // Matériau par défaut (aucun dans le fichier) :
+                        // c'est l'albedo choisi par la scène qui parle.
+                        let factor = if gmat.index().is_none() {
+                            albedo
+                        } else {
+                            [f[0], f[1], f[2]]
+                        };
+                        materials.push(Material {
+                            base_image,
+                            emissive_image,
+                            factor,
+                            roughness: pbr.roughness_factor(),
+                        });
+                        material_slots.insert(gmat.index(), materials.len() - 1);
+                        materials.len() - 1
+                    }
+                };
+
+                let reader = primitive.reader(get_buffer);
+                let base = vertices.len() as u32;
+                let positions = reader.read_positions().context("positions")?;
+                let normals: Vec<[f32; 3]> =
+                    reader.read_normals().context("normales")?.collect();
+                let uvs: Option<Vec<[f32; 2]>> = reader
+                    .read_tex_coords(0)
+                    .map(|t| t.into_f32().collect());
+                if uvs.is_none() {
+                    log::warn!("pas de TEXCOORD_0 sur ce maillage — texture ignorée");
+                }
+                let joints_v: Vec<[u16; 4]> = reader
+                    .read_joints(0)
+                    .context("influences (joints)")?
+                    .into_u16()
+                    .collect();
+                let weights: Vec<[f32; 4]> = reader
+                    .read_weights(0)
+                    .context("poids")?
+                    .into_f32()
+                    .collect();
+                for (i, p) in positions.enumerate() {
+                    vertices.push(SkinVertex {
+                        position: Vec3::from(p),
+                        normal: Vec3::from(normals[i]),
+                        uv: uvs.as_ref().map_or([0.0; 2], |u| u[i]),
+                        joints: joints_v[i],
+                        weights: weights[i],
+                    });
+                }
+                let start = indices.len();
+                indices.extend(
+                    reader
+                        .read_indices()
+                        .context("indices")?
+                        .into_u32()
+                        .map(|i| base + i),
+                );
+                tri_material
+                    .extend(std::iter::repeat(mat_index as u32).take((indices.len() - start) / 3));
             }
-            indices.extend(
-                reader
-                    .read_indices()
-                    .context("indices")?
-                    .into_u32()
-                    .map(|i| base + i),
-            );
         }
 
         let node_count = nodes.len();
@@ -260,9 +339,10 @@ impl SkinnedModel {
             vertices,
             indices,
             placement: Mat4::IDENTITY,
-            albedo,
-            base_color,
-            texture_slot: 1.0,
+            images,
+            material_layers: vec![(0.0, 0.0); materials.len()],
+            materials,
+            tri_material,
             locals: vec![Mat4::IDENTITY; node_count],
             globals: vec![Mat4::IDENTITY; node_count],
             joint_matrices: vec![Mat4::IDENTITY; joint_count],
@@ -385,24 +465,27 @@ impl SkinnedModel {
             self.skinned.push((position, normal));
         }
 
-        // Avec une texture, l'albedo uni s'efface (blanc) : la couleur
-        // vient des UV, échantillonnés par le shader à chaque impact.
-        let textured = self.base_color.is_some();
-        let albedo = if textured { [1.0; 3] } else { self.albedo };
-        for tri in self.indices.chunks_exact(3) {
+        // Chaque triangle porte SON matériau : couleur de base (facteur ×
+        // texture, aux UV interpolés par le shader), rugosité du fichier,
+        // et couche émissive éventuelle (les rayures qui brillent).
+        for (ti, tri) in self.indices.chunks_exact(3).enumerate() {
+            let mat = &self.materials[self.tri_material[ti] as usize];
+            let (base_layer, emissive_layer) = self.material_layers
+                [self.tri_material[ti] as usize];
             let (p0, n0) = self.skinned[tri[0] as usize];
             let (p1, n1) = self.skinned[tri[1] as usize];
             let (p2, n2) = self.skinned[tri[2] as usize];
-            let mut t = Triangle::smooth(p0, p1, p2, n0, n1, n2, albedo, 0.03, false)
-                .with_roughness(0.55);
-            if textured {
+            let mut t = Triangle::smooth(p0, p1, p2, n0, n1, n2, mat.factor, 0.03, false)
+                .with_roughness(mat.roughness);
+            if base_layer > 0.0 || emissive_layer > 0.0 {
                 t = t.with_uvs(
                     self.vertices[tri[0] as usize].uv,
                     self.vertices[tri[1] as usize].uv,
                     self.vertices[tri[2] as usize].uv,
                 );
-                t.textured = self.texture_slot;
             }
+            t.textured = base_layer;
+            t.emissive_tex = emissive_layer;
             out.push(t);
         }
     }
