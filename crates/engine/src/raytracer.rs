@@ -184,7 +184,10 @@ impl From<&Triangle> for TrianglePos {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct QuadLight {
     pub corner: [f32; 3],
-    _pad0: f32,
+    /// L'aire du panneau, précalculée : la sélection pondérée la lit pour
+    /// CHAQUE lampe à CHAQUE rebond — pas question de refaire un produit
+    /// vectoriel à chaque fois. Logée dans le rembourrage du vec3.
+    pub area: f32,
     pub edge1: [f32; 3],
     _pad1: f32,
     pub edge2: [f32; 3],
@@ -197,7 +200,7 @@ impl QuadLight {
     pub fn new(corner: Vec3, edge1: Vec3, edge2: Vec3, emission: [f32; 3]) -> Self {
         Self {
             corner: corner.to_array(),
-            _pad0: 0.0,
+            area: edge1.cross(edge2).length(),
             edge1: edge1.to_array(),
             _pad1: 0.0,
             edge2: edge2.to_array(),
@@ -210,48 +213,88 @@ impl QuadLight {
     /// Les deux triangles visibles de la lampe (pour qu'elle brille quand
     /// on la regarde — l'éclairage, lui, passe par l'échantillonnage).
     ///
-    /// Chacun porte l'AIRE du panneau entier dans son champ `roughness`
-    /// (inutilisé pour une lampe : le chemin s'y arrête). Le shader en a
-    /// besoin pour le MIS — au moment où un rayon BRDF touche la lampe,
-    /// il doit reconstruire la probabilité que l'échantillonnage direct
-    /// aurait eue de viser ce même point : 1 / (aire × nb de lampes).
-    fn as_triangles(&self) -> [Triangle; 2] {
+    /// Chacun transporte deux méta-données dans des champs inutilisés
+    /// pour une lampe (le chemin s'y arrête) : l'AIRE du panneau dans
+    /// `roughness`, et l'INDEX de la lampe dans `reflectivity`. Le MIS en
+    /// a besoin au moment où un rayon BRDF touche la lampe : reconstruire
+    /// la probabilité que la sélection pondérée avait de viser ce même
+    /// point exige de savoir QUELLE lampe c'est.
+    fn as_triangles(&self, index: usize) -> [Triangle; 2] {
         let c = Vec3::from(self.corner);
         let e1 = Vec3::from(self.edge1);
         let e2 = Vec3::from(self.edge2);
-        let area = e1.cross(e2).length();
         let (a, b, d, e) = (c, c + e1, c + e1 + e2, c + e2);
         [
-            Triangle::flat(a, b, d, [0.0; 3], 0.0)
+            Triangle::flat(a, b, d, [0.0; 3], index as f32)
                 .with_emission(self.emission)
-                .with_roughness(area),
-            Triangle::flat(a, d, e, [0.0; 3], 0.0)
+                .with_roughness(self.area),
+            Triangle::flat(a, d, e, [0.0; 3], index as f32)
                 .with_emission(self.emission)
-                .with_roughness(area),
+                .with_roughness(self.area),
         ]
     }
 }
 
-
-/// Les lampes de la scène : un grand panneau chaud au plafond, un panneau
-/// d'accent froid sur le mur du fond.
+/// Les lampes de la scène — VOLONTAIREMENT nombreuses : c'est la scène de
+/// torture de l'échantillonnage. Avec un tirage uniforme, le bruit croît
+/// linéairement avec le nombre de sources (chaque rebond n'a qu'une
+/// chance sur N de viser la lampe qui compte) ; la sélection pondérée
+/// doit ramener ce coût près de celui d'une scène à deux lampes.
+///
+/// Une grille de panneaux au plafond, teintes et puissances variées, plus
+/// deux bandeaux d'accent sur le mur du fond.
 pub fn demo_lights() -> Vec<QuadLight> {
-    vec![
-        // Panneau plafonnier, tourné vers le bas.
-        QuadLight::new(
-            Vec3::new(-0.9, 3.05, -0.6),
-            Vec3::new(0.0, 0.0, 1.6),
-            Vec3::new(1.8, 0.0, 0.0),
-            [9.0, 8.2, 6.6],
-        ),
-        // Lampe d'accent bleutée sur le mur du fond, tournée vers la pièce.
-        QuadLight::new(
-            Vec3::new(-2.6, 0.2, -2.44),
-            Vec3::new(0.9, 0.0, 0.0),
-            Vec3::new(0.0, 1.6, 0.0),
-            [1.6, 2.8, 7.5],
-        ),
-    ]
+    let mut lights = Vec::new();
+    // La grille plafonnière : 7 × 4 petits panneaux. Les teintes tournent
+    // autour de la roue chromatique, les puissances alternent fort/faible
+    // — le pire cas pour un tirage uniforme, le cas nominal du pondéré.
+    let (cols, rows) = (7u32, 4u32);
+    for row in 0..rows {
+        for col in 0..cols {
+            let i = row * cols + col;
+            let x = -2.55 + col as f32 * 0.78;
+            let z = -2.0 + row as f32 * 1.05;
+            // Une teinte par lampe, saturée mais pas pure (jolie ET utile :
+            // une lampe monochrome pure rendrait un canal invisible).
+            let hue = i as f32 * 0.618_034; // le nombre d'or brasse la roue
+            let (r, g, b) = hue_to_rgb(hue.fract());
+            // Puissances alternées : quelques phares, beaucoup de veilleuses.
+            let power = if i % 5 == 0 { 60.0 } else { 9.0 };
+            lights.push(QuadLight::new(
+                Vec3::new(x, 3.12, z),
+                Vec3::new(0.0, 0.0, 0.30),
+                Vec3::new(0.30, 0.0, 0.0),
+                [
+                    power * (0.35 + 0.65 * r),
+                    power * (0.35 + 0.65 * g),
+                    power * (0.35 + 0.65 * b),
+                ],
+            ));
+        }
+    }
+    // Deux bandeaux d'accent sur le mur du fond, comme avant.
+    lights.push(QuadLight::new(
+        Vec3::new(-2.6, 0.2, -2.44),
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(0.0, 1.6, 0.0),
+        [1.6, 2.8, 7.5],
+    ));
+    lights.push(QuadLight::new(
+        Vec3::new(2.1, 0.2, -2.44),
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(0.0, 1.6, 0.0),
+        [7.5, 2.2, 1.2],
+    ));
+    lights
+}
+
+/// Une teinte [0,1) → RGB (roue chromatique, saturation pleine).
+fn hue_to_rgb(h: f32) -> (f32, f32, f32) {
+    let k = |n: f32| {
+        let x = (n + h * 6.0) % 6.0;
+        (4.0 - x).min(x).clamp(0.0, 1.0)
+    };
+    (k(5.0), k(3.0), k(1.0))
 }
 
 /// La partie STATIQUE de la scène : une pièce à la Cornell Box — sol en
@@ -450,8 +493,8 @@ pub fn demo_triangles(brick: BrickMaps, height: &crate::displace::HeightMap) -> 
 
     // La géométrie visible des lampes (l'éclairage, lui, passe par
     // l'échantillonnage direct — voir raytrace.wgsl).
-    for light in demo_lights() {
-        triangles.extend_from_slice(&light.as_triangles());
+    for (i, light) in demo_lights().iter().enumerate() {
+        triangles.extend_from_slice(&light.as_triangles(i));
     }
 
     triangles

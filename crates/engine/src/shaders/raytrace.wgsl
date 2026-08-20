@@ -153,9 +153,14 @@ struct BvhNode {
 // Les lampes rectangulaires, pour l'échantillonnage direct des sources.
 struct QuadLight {
     corner: vec3f,
+    // L'aire du panneau, précalculée côté CPU (lue N fois par rebond).
+    area: f32,
     edge1: vec3f,
+    _p1: f32,
     edge2: vec3f,
+    _p2: f32,
     emission: vec3f,
+    _p3: f32,
 };
 @group(0) @binding(14) var<storage, read> lights: array<QuadLight>;
 
@@ -395,6 +400,34 @@ fn sample_ggx_vndf(ve: vec3f, alpha: f32, u1: f32, u2: f32) -> vec3f {
     // 4. Relevé sur l'hémisphère, puis retour à la surface d'origine.
     let nh = p1 * t1 + p2 * t2 + sqrt(max(0.0, 1.0 - p1 * p1 - p2 * p2)) * vh;
     return normalize(vec3f(alpha * nh.x, alpha * nh.y, max(1e-6, nh.z)));
+}
+
+// ------------------------------------- sélection pondérée des lampes ----
+//
+// Avec un tirage UNIFORME, le bruit croît linéairement avec le nombre de
+// lampes : chaque rebond n'a qu'une chance sur N de viser celle qui
+// compte, et la division par 1/N gonfle d'autant l'échantillon quand il
+// tombe juste. On tire donc chaque lampe proportionnellement à sa
+// contribution ESTIMÉE depuis le point : puissance × aire / distance².
+// L'estimation ignore l'occlusion et l'orientation — elle n'a pas besoin
+// d'être juste, seulement d'être la MÊME partout (l'estimateur divise
+// par elle : toute estimation strictement positive reste sans biais).
+
+// Le poids de sélection de la lampe `i` vue du point `p`.
+fn light_weight(p: vec3f, i: u32) -> f32 {
+    let l = lights[i];
+    let center = l.corner + 0.5 * (l.edge1 + l.edge2);
+    let d2 = max(dot(center - p, center - p), 1e-2);
+    return luminance(l.emission) * l.area / d2;
+}
+
+// La somme des poids — le dénominateur de la probabilité de sélection.
+fn light_total_weight(p: vec3f) -> f32 {
+    var total = 0.0;
+    for (var i = 0u; i < u.light_count; i++) {
+        total += light_weight(p, i);
+    }
+    return total;
 }
 
 // Une direction tirée dans le disque solaire (ombres douces).
@@ -910,8 +943,14 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
                 // (L'aire du panneau voyage dans le champ `roughness` de
                 // ses triangles — inutilisé pour une lampe.)
                 let cos_l = max(abs(dot(hit.normal, rd)), 1e-4);
-                let pdf_light = hit.t * hit.t
-                    / (cos_l * max(hit.roughness, 1e-4) * f32(u.light_count));
+                // La probabilité que la sélection pondérée avait, DEPUIS
+                // LE REBOND PRÉCÉDENT (`ro`), de viser cette lampe : son
+                // index voyage dans `reflectivity`, son aire dans
+                // `roughness` — deux champs qu'une lampe n'utilise pas.
+                let li = u32(hit.reflectivity + 0.5);
+                let p_sel = light_weight(ro, li) / max(light_total_weight(ro), 1e-8);
+                let pdf_light = p_sel * hit.t * hit.t
+                    / (cos_l * max(hit.roughness, 1e-4));
                 // Power heuristic (β = 2) : écrase le poids de la
                 // stratégie minoritaire, donc les échantillons rares et
                 // violents — les fireflies.
@@ -1021,8 +1060,25 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
             //    sur sa surface, et un rayon d'ombre vers ce point.
             //    Contribution = émission × BRDF × cos / pdf, pondérée par
             //    le poids MIS de cette stratégie.
-            if u.light_count > 0u {
-                let li = min(u32(rand(state) * f32(u.light_count)), u.light_count - 1u);
+            let total_w = light_total_weight(p);
+            if u.light_count > 0u && total_w > 1e-8 {
+                // Sélection par la CDF : on avance dans la liste jusqu'à
+                // épuiser le tirage. Deux passes O(N) par rebond — pour
+                // quelques dizaines de lampes, des additions coûtent
+                // moins cher qu'un seul rayon d'ombre gâché.
+                var pick = rand(state) * total_w;
+                var li = u.light_count - 1u;
+                var w_sel = light_weight(p, li);
+                for (var i = 0u; i < u.light_count; i++) {
+                    let wi = light_weight(p, i);
+                    if pick < wi {
+                        li = i;
+                        w_sel = wi;
+                        break;
+                    }
+                    pick -= wi;
+                }
+                let p_sel = w_sel / total_w;
                 let light = lights[li];
                 let lp = light.corner + light.edge1 * rand(state) + light.edge2 * rand(state);
                 let cross_e = cross(light.edge1, light.edge2);
@@ -1051,8 +1107,10 @@ fn trace_path(ro_in: vec3f, rd_in: vec3f, state: ptr<function, u32>) -> vec3f {
 
                         // Les deux probabilités d'avoir produit ce rayon,
                         // en angle solide : viser la lampe, ou rebondir.
-                        let pdf_light = dist * dist
-                            / max(cos_light * area * f32(u.light_count), 1e-6);
+                        // En angle solide : sélection pondérée × point
+                        // uniforme sur l'aire, convertie par dist²/cos.
+                        let pdf_light = p_sel * dist * dist
+                            / max(cos_light * area, 1e-6);
                         // Le poids MIS du terme SPÉCULAIRE seul : sa
                         // stratégie concurrente est le lobe GGX (pdf du
                         // tirage : p_spec × pdf_vndf). Le terme diffus,
