@@ -677,6 +677,185 @@ fn dump_restir_ab() {
 
 #[test]
 #[ignore]
+fn dump_restir_dlss() {
+    // LA SONDE QUI VOIT CE QUE L'ŒIL VOIT : le rendu à travers DLSS Ray
+    // Reconstruction, ReSTIR éteint puis allumé, caméra posée, 60
+    // frames de régime établi. Tous les autres instruments mesurent le
+    // signal BRUT — ils juraient « sain » pendant que l'écran montrait
+    // du grain : le débruiteur est une boîte noire, on ne juge sa
+    // sortie qu'en la mesurant. Métrique : l'énergie haute fréquence de
+    // la SORTIE débruitée, sur le sol éclairé — le grain résiduel — et
+    // le PAPILLOTEMENT (la différence entre deux sorties consécutives).
+    // `cargo test -p engine --test golden -- --ignored dump_restir_dlss --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU DLSS");
+    // La caméra du TÉMOIN : posée au pied d'une lanterne, regardant sa
+    // flaque de lumière en angle rasant — le cadrage exact des captures
+    // où le grain est apparu. La caméra par défaut (esplanade au loin)
+    // le manquait : ses sorties étaient propres dans les deux modes. Les
+    // lampes sont hachées des coordonnées : on demande au monde.
+    let world = engine::world::World::new(
+        engine::raytracer::BrickMaps::default(),
+        &engine::displace::HeightMap::flat(),
+    );
+    let mut lamp = glam::Vec3::new(6.0, 0.5, 6.0);
+    'chunks: for cz in 0..4 {
+        for cx in 0..4 {
+            let c = world.generate(cx, cz);
+            if let Some(l) = c.lights.first() {
+                lamp = glam::Vec3::from(l.corner)
+                    + 0.5 * (glam::Vec3::from(l.edge1) + glam::Vec3::from(l.edge2));
+                break 'chunks;
+            }
+        }
+    }
+    let pool = glam::Vec3::new(lamp.x, -1.0, lamp.z);
+    let camera = Camera {
+        eye: pool + glam::Vec3::new(2.4, 0.9, 2.4),
+        target: pool + glam::Vec3::new(-1.2, 0.0, -1.2),
+        ..Camera::default_orbit()
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    // La résolution du VIEWER (fenêtre 1280×720 → DLSS reçoit du
+    // 640×360) : à 640×360 de sonde, DLSS ne recevait que du 320×180 et
+    // lissait tout autrement.
+    const PW: u32 = 1280;
+    const PH: u32 = 720;
+    let mut render = |name: &str, restir: u32, warmup: u32, drift: [f32; 3]| -> Vec<f64> {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            PW,
+            PH,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: restir,
+                warmup_frames: warmup,
+                dlss: true,
+                drift,
+                ..Default::default()
+            },
+        )
+        .expect("rendu DLSS hors écran");
+        image::RgbaImage::from_raw(PW, PH, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    let off_a = render("dlss-off", 0, 60, [0.0; 3]);
+    let off_b = render("dlss-off-next", 0, 61, [0.0; 3]);
+    let on_a = render("dlss-on", 60, 0, [0.0; 3]);
+    let on_b = render("dlss-on-next", 61, 0, [0.0; 3]);
+    // Le régime EN MOUVEMENT : la caméra marche (≈1,8 m/s à 60 Hz),
+    // comme le joueur quand le grain apparaît — reprojection, rejets de
+    // similarité et historique DLSS travaillent VRAIMENT.
+    const WALK: [f32; 3] = [-0.021, 0.0, -0.021];
+    let m_off = render("dlss-move-off", 0, 60, WALK);
+    let m_on = render("dlss-move-on", 60, 0, WALK);
+
+    // Le masque « sol éclairé » depuis la sortie propre (OFF).
+    let mask: Vec<bool> = off_a.iter().map(|&l| l > 0.01).collect();
+    let masked = mask.iter().filter(|&&m| m).count().max(1);
+    // Le GRAIN : l'énergie haute fréquence de la sortie débruitée —
+    // absolue, et RELATIVE à la luminance locale (le grain des zones
+    // sombres pèse peu en absolu mais saute aux yeux ; l'œil voit du
+    // contraste, pas des watts).
+    let hf = |v: &[f64]| {
+        let mut sum = 0.0;
+        let mut rel = 0.0;
+        let mut count = 0usize;
+        for y in 0..PH as usize {
+            for x in 1..PW as usize {
+                let i = y * PW as usize + x;
+                if mask[i] && mask[i - 1] {
+                    let d = (v[i] - v[i - 1]).abs();
+                    sum += d;
+                    rel += d / (0.5 * (v[i] + v[i - 1]) + 1e-3);
+                    count += 1;
+                }
+            }
+        }
+        (sum / count.max(1) as f64, rel / count.max(1) as f64)
+    };
+    // Le PAPILLOTEMENT : ce qui change d'une sortie à la suivante.
+    let flicker = |a: &[f64], b: &[f64]| {
+        a.iter()
+            .zip(b.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((x, y), _)| (x - y).abs())
+            .sum::<f64>()
+            / masked as f64
+    };
+    let (off_abs, off_rel) = hf(&off_a);
+    let (on_abs, on_rel) = hf(&on_a);
+    eprintln!(
+        "SORTIE DLSS-RR (masque {} %) — GRAIN : absolu sans {:.5} avec {:.5} \
+         ({:.0} %) — RELATIF sans {:.4} avec {:.4} ({:.0} %)",
+        100 * masked / off_a.len(),
+        off_abs,
+        on_abs,
+        100.0 * on_abs / off_abs.max(1e-12),
+        off_rel,
+        on_rel,
+        100.0 * on_rel / off_rel.max(1e-12)
+    );
+    eprintln!(
+        "PAPILLOTEMENT : sans ReSTIR {:.5}, avec {:.5} ({:.0} %)",
+        flicker(&off_a, &off_b),
+        flicker(&on_a, &on_b),
+        100.0 * flicker(&on_a, &on_b) / flicker(&off_a, &off_b).max(1e-12)
+    );
+    // En mouvement : le masque vient de l'image OFF en mouvement (les
+    // deux séquences finissent à la même caméra).
+    let mask_m: Vec<bool> = m_off.iter().map(|&l| l > 0.01).collect();
+    let hf_m = |v: &[f64]| {
+        let mut sum = 0.0;
+        let mut rel = 0.0;
+        let mut count = 0usize;
+        for y in 0..PH as usize {
+            for x in 1..PW as usize {
+                let i = y * PW as usize + x;
+                if mask_m[i] && mask_m[i - 1] {
+                    let d = (v[i] - v[i - 1]).abs();
+                    sum += d;
+                    rel += d / (0.5 * (v[i] + v[i - 1]) + 1e-3);
+                    count += 1;
+                }
+            }
+        }
+        (sum / count.max(1) as f64, rel / count.max(1) as f64)
+    };
+    let (moff_abs, moff_rel) = hf_m(&m_off);
+    let (mon_abs, mon_rel) = hf_m(&m_on);
+    eprintln!(
+        "EN MOUVEMENT — GRAIN : absolu sans {:.5} avec {:.5} ({:.0} %) — \
+         RELATIF sans {:.4} avec {:.4} ({:.0} %)",
+        moff_abs,
+        mon_abs,
+        100.0 * mon_abs / moff_abs.max(1e-12),
+        moff_rel,
+        mon_rel,
+        100.0 * mon_rel / moff_rel.max(1e-12)
+    );
+}
+
+#[test]
+#[ignore]
 fn dump_hw_sw_pair() {
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();

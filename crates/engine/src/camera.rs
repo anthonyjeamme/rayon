@@ -16,6 +16,7 @@
 
 use glam::{Mat4, Vec3};
 
+#[derive(Clone, Copy)]
 pub struct Camera {
     /// Position de la caméra dans le monde.
     pub eye: Vec3,

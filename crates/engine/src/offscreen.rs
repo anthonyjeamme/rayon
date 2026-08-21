@@ -69,6 +69,17 @@ pub struct OffscreenConfig {
     /// n et n + 1 donnent deux frames CONSÉCUTIVES de la même séquence
     /// déterministe — la matière première de l'autocorrélation du bruit.
     pub warmup_frames: u32,
+    /// Rendre À TRAVERS DLSS Ray Reconstruction : la sonde qui voit ce
+    /// que l'œil voit. Tous les autres instruments mesurent le signal
+    /// BRUT — sains, pendant que l'écran montrait du grain : le
+    /// débruiteur est une boîte noire, on ne peut le juger qu'en
+    /// mesurant sa sortie. Exige un GpuContext créé avec DLSS.
+    pub dlss: bool,
+    /// DÉRIVE de caméra par frame (translation œil + cible) : le régime
+    /// EN MOUVEMENT — reprojection, rejets de similarité, historique
+    /// DLSS — n'a rien à voir avec la caméra posée, et c'est en marchant
+    /// que le grain se montre. [0,0,0] = statique.
+    pub drift: [f32; 3],
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -189,20 +200,41 @@ pub fn render_to_rgba_configured(
             if let Some(sky) = config.sky_intensity {
                 raytracer.sky_intensity = sky;
             }
-            // La chauffe : mêmes scène et caméra, seule la graine
-            // (frame_index) avance — exactement le régime établi d'une
-            // caméra posée dans le viewer. Avec réservoirs
-            // (restir_frames) ou sans (warmup_frames).
+            if config.dlss {
+                let mode = raytracer.set_dlss_mode(
+                    &gpu.device,
+                    &gpu.queue,
+                    gpu.dlss.as_ref(),
+                    crate::raytracer::DlssMode::RayReconstruction,
+                );
+                anyhow::ensure!(
+                    mode == crate::raytracer::DlssMode::RayReconstruction,
+                    "DLSS Ray Reconstruction indisponible pour la sonde"
+                );
+            }
+            // La chauffe : même scène, seule la graine (frame_index)
+            // avance — et la caméra DÉRIVE si la sonde le demande (le
+            // régime en mouvement). Avec réservoirs (restir_frames) ou
+            // sans (warmup_frames).
             raytracer.restir_temporal = config.restir_frames > 1;
+            let drift = glam::Vec3::from(config.drift);
+            let cam_at = |i: u32| -> Camera {
+                let mut c = *camera;
+                c.eye += drift * i as f32;
+                c.target += drift * i as f32;
+                c
+            };
             let warmup = config.restir_frames.max(config.warmup_frames);
+            let mut frame = 0u32;
             for _ in 1..warmup {
                 let mut warm = gpu.device.create_command_encoder(
                     &wgpu::CommandEncoderDescriptor {
                         label: Some("chauffe"),
                     },
                 );
-                raytracer.render(gpu, &mut warm, &view, camera, time_secs, false);
+                raytracer.render(gpu, &mut warm, &view, &cam_at(frame), time_secs, false);
                 gpu.queue.submit([warm.finish()]);
+                frame += 1;
             }
             // La moyenne : la première frame remet l'accumulateur à zéro,
             // les suivantes s'y additionnent ; la dernière part dans
@@ -214,10 +246,11 @@ pub fn render_to_rgba_configured(
                         label: Some("frame moyennée"),
                     },
                 );
-                raytracer.render(gpu, &mut pass, &view, camera, time_secs, i > 0);
+                raytracer.render(gpu, &mut pass, &view, &cam_at(frame), time_secs, i > 0);
                 gpu.queue.submit([pass.finish()]);
+                frame += 1;
             }
-            raytracer.render(gpu, &mut encoder, &view, camera, time_secs, avg > 1);
+            raytracer.render(gpu, &mut encoder, &view, &cam_at(frame), time_secs, avg > 1);
         }
     }
 
