@@ -102,11 +102,8 @@ struct State {
     gpu: GpuContext,
     raytracer: RayTracer,
     camera: Camera,
-    /// Le temps de la scène. Il n'avance que hors pause : en pause, la
-    /// scène est figée et l'image ACCUMULE ses échantillons — le bruit
-    /// fond, l'image converge vers l'étalon.
+    /// Le temps de la scène.
     anim_time: f32,
-    paused: bool,
     /// Mode DLSS demandé (touche D pour cycler Off → SR → RR).
     dlss_wanted: DlssMode,
     // Le PERSONNAGE contrôlé : ZQSD le pousse dans le plan de la caméra,
@@ -118,6 +115,10 @@ struct State {
     pitch: f32,
     char_pos: glam::Vec3,
     char_yaw: f32,
+    /// La vitesse verticale du saut ; la gravité la ronge.
+    char_vel_y: f32,
+    /// En l'air (Espace) : falling_idle, jusqu'au sol.
+    airborne: bool,
     cam_dist: f32,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
@@ -148,7 +149,7 @@ impl ApplicationHandler for App {
         // Le regard : les deltas BRUTS de la souris (indépendants du
         // curseur), tant que le bouton droit est maintenu.
         if let (Some(state), DeviceEvent::MouseMotion { delta }) = (self.state.as_mut(), event) {
-            if state.looking && !state.paused {
+            if state.looking {
                 state.yaw += delta.0 as f32 * 0.0032;
                 state.pitch = (state.pitch - delta.1 as f32 * 0.0032).clamp(-1.5, 1.5);
             }
@@ -207,8 +208,17 @@ impl ApplicationHandler for App {
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 match &event.logical_key {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
-                    // Espace : pause. La scène se fige, l'image converge.
-                    Key::Named(NamedKey::Space) => state.paused = !state.paused,
+                    // Espace : SAUTER — une impulsion, la gravité fait le
+                    // reste. (Maintenir la touche répète l'événement :
+                    // le garde-fou, c'est d'avoir les pieds au sol.)
+                    Key::Named(NamedKey::Space) => {
+                        if !state.airborne {
+                            state.airborne = true;
+                            // La hauteur d'un saut vaut v²/2g : ×√2 sur
+                            // l'impulsion double la hauteur (~2 m).
+                            state.char_vel_y = 8.5;
+                        }
+                    }
                     // Tab : cycle les vues de diagnostic (maillage,
                     // densité de triangles, groupes, normales, UV…).
                     Key::Named(NamedKey::Tab) => {
@@ -312,7 +322,6 @@ impl State {
             raytracer,
             camera,
             anim_time: 0.0,
-            paused: false,
             dlss_wanted,
             pressed: HashSet::new(),
             looking: false,
@@ -320,6 +329,8 @@ impl State {
             pitch,
             char_pos: glam::Vec3::from(engine::raytracer::CHARACTER_SPAWN),
             char_yaw: 0.0,
+            char_vel_y: 0.0,
+            airborne: false,
             cam_dist: 4.5,
             last_frame: std::time::Instant::now(),
             frames: 0,
@@ -376,7 +387,7 @@ impl State {
             });
         let dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = std::time::Instant::now();
-        if !self.paused {
+        {
             self.anim_time += dt;
 
             // LE PERSONNAGE : les touches le poussent dans le plan de la
@@ -400,7 +411,9 @@ impl State {
             let dir = movement.normalize_or_zero();
             let running = self.pressed.contains(&KeyCode::ShiftLeft)
                 || self.pressed.contains(&KeyCode::ShiftRight);
-            let gait = if dir == glam::Vec3::ZERO {
+            let gait = if self.airborne {
+                Gait::Fall
+            } else if dir == glam::Vec3::ZERO {
                 Gait::Idle
             } else if running {
                 Gait::Run
@@ -409,10 +422,29 @@ impl State {
             };
             let speed = match gait {
                 Gait::Idle => 0.0,
-                Gait::Walk => 1.5,
+                // Calée sur la CADENCE du clip de marche : plus lent, les
+                // pieds patinaient (la course, elle, tombait juste).
+                Gait::Walk => 1.8,
                 Gait::Run => 4.5,
+                // En l'air : on garde un peu de contrôle.
+                Gait::Fall => 2.5,
             };
             self.char_pos += dir * speed * dt;
+
+            // La GRAVITÉ : elle ronge l'impulsion du saut, le sol
+            // (y = −1) arrête tout. Un peu plus lourde que la Terre —
+            // les sauts de jeu qui flottent ont l'air cassés.
+            if self.airborne {
+                const GRAVITY: f32 = -18.0;
+                const GROUND: f32 = engine::raytracer::CHARACTER_SPAWN[1];
+                self.char_vel_y += GRAVITY * dt;
+                self.char_pos.y += self.char_vel_y * dt;
+                if self.char_pos.y <= GROUND {
+                    self.char_pos.y = GROUND;
+                    self.char_vel_y = 0.0;
+                    self.airborne = false;
+                }
+            }
             if dir != glam::Vec3::ZERO {
                 // Le cap le plus court, lissé (≈ 90 % du chemin en 0,2 s).
                 let target = dir.x.atan2(dir.z);
@@ -451,7 +483,7 @@ impl State {
             &view,
             &self.camera,
             self.anim_time,
-            self.paused, // en pause : accumuler au lieu de repartir de zéro
+            false, // pas d'accumulation : la scène vit en continu
         );
         self.gpu.queue.submit([encoder.finish()]);
 
@@ -463,12 +495,8 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
-            let mode = if self.paused {
-                " — PAUSE, l'image converge (Espace pour reprendre)"
-            } else {
-                " (ZQSD : marcher, Maj : courir, clic droit : caméra, molette : zoom, \
-                 Espace : pause, Tab : vue, F1 : DLSS)"
-            };
+            let mode = " (ZQSD : marcher, Maj : courir, Espace : sauter, \
+                 clic droit : caméra, molette : zoom, Tab : vue, F1 : DLSS)";
             let view = match self.raytracer.debug_view {
                 DebugView::Off => String::new(),
                 v => format!(" — VUE {}", v.label()),

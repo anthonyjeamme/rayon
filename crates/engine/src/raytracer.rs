@@ -462,6 +462,8 @@ pub enum Gait {
     Idle,
     Walk,
     Run,
+    /// En l'air (saut, chute) : le clip falling_idle.
+    Fall,
 }
 
 /// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
@@ -599,8 +601,8 @@ pub struct RayTracer {
     /// Les transformations de la frame PRÉCÉDENTE — les motion vectors
     /// d'une instance qui bouge en dépendent.
     instances_prev: Vec<(u32, glam::Mat4)>,
-    /// Les clips du personnage contrôlé : [repos, marche, course].
-    character_clips: Option<[usize; 3]>,
+    /// Les clips du personnage contrôlé : [repos, marche, course, chute].
+    character_clips: Option<[usize; 4]>,
     /// Le nombre d'emplacements du TLAS occupés par les CHUNKS — les
     /// instances de personnages commencent juste après.
     tlas_chunk_slots: usize,
@@ -728,9 +730,8 @@ impl RayTracer {
             // par le nom des os. La playlist repos → marche → course
             // reste le défaut DÉTERMINISTE (tests, captures) ; le
             // contrôleur du viewer la remplace au premier drive_character.
-            // La chute (le 4e fichier) attendra la gravité.
             let mut clips = Vec::new();
-            for file in ["idle.glb", "walking.glb", "running.glb"] {
+            for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
                 match std::fs::read(format!("{root}character/{file}")) {
                     Ok(bytes) => match m.add_clip_from_glb(&bytes) {
                         Ok(id) => clips.push(id),
@@ -739,9 +740,9 @@ impl RayTracer {
                     Err(_) => log::warn!("assets/character/{file} absent"),
                 }
             }
-            if let [idle, walk, run] = clips[..] {
+            if let [idle, walk, run, fall] = clips[..] {
                 m.set_playlist(vec![(idle, 5.0), (walk, 4.0), (run, 3.0)], 0.4);
-                character_clips = Some([idle, walk, run]);
+                character_clips = Some([idle, walk, run, fall]);
             }
             models.push(m);
         }
@@ -1968,19 +1969,21 @@ impl RayTracer {
     /// frame depuis le contrôleur ; sans effet si le personnage ou ses
     /// clips manquent sur le disque.
     pub fn drive_character(&mut self, transform: glam::Mat4, gait: Gait) {
-        let Some([idle, walk, run]) = self.character_clips else {
+        let Some([idle, walk, run, fall]) = self.character_clips else {
             return;
         };
         if let Some(inst) = self.instances.first_mut() {
             inst.1 = transform;
         }
         if let Some(slot) = self.slots.first_mut() {
-            let clip = match gait {
-                Gait::Idle => idle,
-                Gait::Walk => walk,
-                Gait::Run => run,
+            let (clip, fade) = match gait {
+                Gait::Idle => (idle, 0.25),
+                Gait::Walk => (walk, 0.25),
+                Gait::Run => (run, 0.25),
+                // Décoller et atterrir se voient : le fondu est plus sec.
+                Gait::Fall => (fall, 0.12),
             };
-            slot.model.drive(clip, 0.25);
+            slot.model.drive(clip, fade);
         }
     }
 
