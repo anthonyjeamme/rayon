@@ -471,6 +471,11 @@ fn sample_ggx_vndf(ve: vec3f, alpha: f32, u1: f32, u2: f32) -> vec3f {
 // par elle : toute estimation strictement positive reste sans biais).
 
 // Le poids de sélection de la lampe `i` vue du point `p`.
+// Le nombre de candidats RIS au premier impact (voir la lumière directe
+// dans trace_path) : chacun coûte une évaluation de BRDF mais AUCUN
+// rayon — seul le survivant du réservoir paie son rayon d'ombre.
+const MAX_RIS_CANDIDATES: u32 = 6u;
+
 fn light_weight(p: vec3f, i: u32) -> f32 {
     let l = lights[i];
     let center = l.corner + 0.5 * (l.edge1 + l.edge2);
@@ -1267,74 +1272,127 @@ fn trace_path(
                 }
             }
 
-            // 2. Les lampes : on en tire UNE au sort, un point au hasard
-            //    sur sa surface, et un rayon d'ombre vers ce point.
-            //    Contribution = émission × BRDF × cos / pdf, pondérée par
-            //    le poids MIS de cette stratégie.
+            // 2. Les lampes, par RIS (Resampled Importance Sampling — le
+            //    rez-de-chaussée de ReSTIR). Au premier impact, M
+            //    candidats (une lampe par la CDF pondérée + un point sur
+            //    sa surface) sont évalués SANS rayon d'ombre : BRDF
+            //    complet, cosinus, émission, poids MIS — tout sauf la
+            //    visibilité. Un réservoir n'en garde qu'UN, proportionnel
+            //    à sa contribution, et le seul rayon d'ombre du rebond
+            //    part vers lui. Même budget de rayons qu'avant, mais ils
+            //    partent vers les lampes qui comptent VRAIMENT (le BRDF
+            //    et l'orientation, que la sélection lum·aire/d² ignore).
+            //    Aux rebonds suivants, moins visibles, M = 1 : le vieil
+            //    estimateur, à l'arrondi près. L'étage suivant de ReSTIR
+            //    — réutiliser les réservoirs des voisins et de la frame
+            //    d'avant — se branchera ici.
             let total_w = light_total_weight(p);
             if u.light_count > 0u && total_w > 1e-8 {
-                // Sélection par la CDF : on avance dans la liste jusqu'à
-                // épuiser le tirage. Deux passes O(N) par rebond — pour
-                // quelques dizaines de lampes, des additions coûtent
-                // moins cher qu'un seul rayon d'ombre gâché.
-                var pick = rand(state) * total_w;
-                var li = u.light_count - 1u;
-                var w_sel = light_weight(p, li);
-                for (var i = 0u; i < u.light_count; i++) {
-                    let wi = light_weight(p, i);
-                    if pick < wi {
-                        li = i;
-                        w_sel = wi;
-                        break;
+                let m_candidates = select(1u, MAX_RIS_CANDIDATES, bounce == 0u);
+                // DEUX familles de candidats, mariées par MIS-RIS :
+                //  - le candidat 0 vient de la sélection PONDÉRÉE (une
+                //    marche de CDF — le filet de sécurité : la lampe
+                //    dominante est presque toujours proposée) ;
+                //  - les suivants sont tirés UNIFORMÉMENT (O(1) chacun —
+                //    six marches de CDF coûtaient +33 % de frame, mesuré).
+                // Chaque poids se divise par le MÉLANGE des deux
+                // stratégies (heuristique d'équilibre, MIS-RIS de
+                // Talbot) : c'est ce dénominateur partagé qui garde
+                // l'estimateur sans biais malgré les provenances mixtes.
+                let n_lights = f32(u.light_count);
+                // Le réservoir : la contribution retenue, sa cible p̂
+                // (sa luminance) et la somme des poids RIS.
+                var r_contrib = vec3f(0.0);
+                var r_dir = vec3f(0.0);
+                var r_dist = 0.0;
+                var r_target = 0.0;
+                var w_sum = 0.0;
+                for (var c = 0u; c < m_candidates; c++) {
+                    var li = 0u;
+                    if c == 0u {
+                        // La marche de CDF pondérée (comme avant).
+                        var pick = rand(state) * total_w;
+                        li = u.light_count - 1u;
+                        for (var i = 0u; i < u.light_count; i++) {
+                            let wi = light_weight(p, i);
+                            if pick < wi {
+                                li = i;
+                                break;
+                            }
+                            pick -= wi;
+                        }
+                    } else {
+                        li = min(u32(rand(state) * n_lights), u.light_count - 1u);
                     }
-                    pick -= wi;
+                    // La probabilité de sélection de CHAQUE stratégie
+                    // pour cette lampe — les deux entrent au dénominateur.
+                    let sel_w = light_weight(p, li) / total_w;
+                    let light = lights[li];
+                    let lp = light.corner + light.edge1 * rand(state)
+                        + light.edge2 * rand(state);
+                    let cross_e = cross(light.edge1, light.edge2);
+                    let area = length(cross_e);
+                    let light_n = cross_e / max(area, 1e-6);
+
+                    let to_light = lp - p;
+                    let dist = length(to_light);
+                    let ldir = to_light / max(dist, 1e-6);
+                    let cos_surface = dot(n, ldir);
+                    // La lampe éclaire des deux côtés (abs) — panneau.
+                    let cos_light = abs(dot(light_n, ldir));
+                    if cos_surface <= 0.0 || cos_light <= 0.0 {
+                        continue; // poids RIS nul : le réservoir n'en veut pas
+                    }
+                    let ll_nee = vec3f(dot(ldir, tang), dot(ldir, bitan), cos_surface);
+                    // Le BRDF complet dans cette direction.
+                    let hl_nee = normalize(vl + ll_nee);
+                    let f_h = fresnel_schlick(f0, max(dot(vl, hl_nee), 0.0));
+                    let g2 = 1.0
+                        / (1.0 + smith_lambda(vl, alpha) + smith_lambda(ll_nee, alpha));
+                    let f_s = f_h * ggx_d(hl_nee.z, alpha) * g2
+                        / max(4.0 * vl.z * ll_nee.z, 1e-6)
+                        * ms_compensation(f_h, vl.z, hit.roughness);
+                    let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
+
+                    // La conversion géométrique surface → angle solide,
+                    // partagée par toutes les probabilités de ce rayon.
+                    let geom = dist * dist / max(cos_light * area, 1e-6);
+                    // Le poids MIS spéculaire (contre le lobe GGX) : il
+                    // utilise la pdf de la SÉLECTION PONDÉRÉE — la même
+                    // formule que le site jumeau, l'impact direct d'une
+                    // lampe après rebond, pour que les deux poids d'un
+                    // même point somment exactement à 1. Le diffus garde
+                    // le poids 1, sa contrepartie vaut zéro.
+                    let pdf_light = sel_w * geom;
+                    let pdf_spec = p_spec * ggx_vndf_pdf(vl, ll_nee, alpha);
+                    let w_s = pdf_light * pdf_light
+                        / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
+
+                    let contrib = (f_d + f_s * w_s) * cos_surface * light.emission;
+                    let p_hat = luminance(contrib);
+                    // Le poids RIS : p̂ sur le MÉLANGE des stratégies de
+                    // proposition — 1 tirage pondéré + (M−1) uniformes.
+                    // Avec M = 1 le mélange se réduit à la pondérée seule
+                    // et tout l'estimateur redevient l'ancien, exactement.
+                    let q_mix = (sel_w + f32(m_candidates - 1u) / n_lights) * geom;
+                    let w_ris = p_hat / max(q_mix, 1e-8);
+                    w_sum += w_ris;
+                    // Le réservoir garde ce candidat avec la probabilité
+                    // w/somme — un seul survivant, sans stocker les autres.
+                    if w_ris > 0.0 && rand(state) * w_sum < w_ris {
+                        r_contrib = contrib;
+                        r_dir = ldir;
+                        r_dist = dist;
+                        r_target = p_hat;
+                    }
                 }
-                let p_sel = w_sel / total_w;
-                let light = lights[li];
-                let lp = light.corner + light.edge1 * rand(state) + light.edge2 * rand(state);
-                let cross_e = cross(light.edge1, light.edge2);
-                let area = length(cross_e);
-                let light_n = cross_e / max(area, 1e-6);
-
-                let to_light = lp - p;
-                let dist = length(to_light);
-                let ldir = to_light / max(dist, 1e-6);
-                let cos_surface = dot(n, ldir);
-                // La lampe éclaire des deux côtés (abs) — panneau lumineux.
-                let cos_light = abs(dot(light_n, ldir));
-                if cos_surface > 0.0 && cos_light > 0.0 {
-                    // Visible si rien AVANT la lampe (le quad de la lampe
-                    // est à t = dist, exclu par la marge).
-                    if !occluded_within(p + n * SHADOW_BIAS, ldir, dist - 2.0 * SHADOW_BIAS) {
-                        let ll_nee = vec3f(dot(ldir, tang), dot(ldir, bitan), cos_surface);
-                        // Le BRDF complet dans cette direction.
-                        let hl_nee = normalize(vl + ll_nee);
-                        let f_h = fresnel_schlick(f0, max(dot(vl, hl_nee), 0.0));
-                        let g2 = 1.0
-                            / (1.0 + smith_lambda(vl, alpha) + smith_lambda(ll_nee, alpha));
-                        let f_s = f_h * ggx_d(hl_nee.z, alpha) * g2
-                            / max(4.0 * vl.z * ll_nee.z, 1e-6)
-                            * ms_compensation(f_h, vl.z, hit.roughness);
-                        let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
-
-                        // Les deux probabilités d'avoir produit ce rayon,
-                        // en angle solide : viser la lampe, ou rebondir.
-                        // En angle solide : sélection pondérée × point
-                        // uniforme sur l'aire, convertie par dist²/cos.
-                        let pdf_light = p_sel * dist * dist
-                            / max(cos_light * area, 1e-6);
-                        // Le poids MIS du terme SPÉCULAIRE seul : sa
-                        // stratégie concurrente est le lobe GGX (pdf du
-                        // tirage : p_spec × pdf_vndf). Le terme diffus,
-                        // lui, garde le poids 1 — sa contrepartie (l'impact
-                        // direct après rebond diffus) vaut zéro.
-                        let pdf_spec = p_spec * ggx_vndf_pdf(vl, ll_nee, alpha);
-                        let w_s = pdf_light * pdf_light
-                            / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
-
-                        radiance += throughput * (f_d + f_s * w_s) * cos_surface
-                            * light.emission / pdf_light;
-                    }
+                // Le rayon d'ombre, pour le seul survivant. Estimateur
+                // MIS-RIS : contribution × (somme des poids) / p̂ — le
+                // « ÷ M » vit déjà dans le dénominateur de chaque poids.
+                if r_target > 0.0
+                    && !occluded_within(p + n * SHADOW_BIAS, r_dir, r_dist - 2.0 * SHADOW_BIAS)
+                {
+                    radiance += throughput * r_contrib * (w_sum / r_target);
                 }
             }
         }
