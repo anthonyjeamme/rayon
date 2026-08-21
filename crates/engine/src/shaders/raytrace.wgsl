@@ -203,6 +203,19 @@ const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 0x4u;
 
 const GROUND_Y: f32 = -1.0;
 const SHADOW_BIAS: f32 = 4e-3;
+
+// Distance minimale d'un impact le long d'un rayon. QUASI nulle, et
+// c'est voulu : l'auto-intersection est déjà écartée par SHADOW_BIAS
+// (l'origine est posée à 4 mm de sa surface, et la NEE vérifie que la
+// direction s'en éloigne). Un t_min « de confort » à 1e-3 creusait une
+// ZONE MORTE d'un millimètre : au coin de deux murs, tout rayon qui
+// croisait le mur voisin dans ce millimètre passait À TRAVERS — la
+// pièce noire dessinait ses propres arêtes en pointillés de lumière.
+// Et il n'y a RIEN à protéger : l'origine n'est jamais posée sur une
+// surface (toujours à 4 mm), et la NEE vérifie que sa direction quitte
+// la sienne. Zéro strict — chaque réduction (1e-3 → 1e-4 → 1e-5 → 0)
+// a divisé les fuites d'autant : 458 → 39 → 4 → 0 pixels.
+const RAY_T_MIN: f32 = 0.0;
 // L'énergie du soleil (radiance × angle solide, prête à multiplier par
 // cos θ). Réglée à l'œil — le four blanc ne teste pas le soleil, il est
 // éteint dans ce mode.
@@ -584,7 +597,7 @@ fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
 // l'impact retenu sont résolus une fois la traversée terminée.
 fn test_triangle(ro: vec3f, rd: vec3f, index: u32, best: ptr<function, Hit>) {
     let h = hit_triangle(ro, rd, tri_pos[index]);
-    if h.t > 1e-3 && h.t < (*best).t {
+    if h.t > RAY_T_MIN && h.t < (*best).t {
         (*best).ok = true;
         (*best).t = h.t;
         (*best).tri = i32(index);
@@ -634,7 +647,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         rayQueryInitialize(
             &rq,
             acc_struct,
-            RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 1e-3, best.t, ro, rd),
+            RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, RAY_T_MIN, best.t, ro, rd),
         );
         rayQueryProceed(&rq);
         let hit = rayQueryGetCommittedIntersection(&rq);
@@ -784,7 +797,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     }
 
     let t = hit_ground(ro, rd);
-    if t > 1e-3 && t < best.t {
+    if t > RAY_T_MIN && t < best.t {
         let p = ro + rd * t;
         best.ok = true;
         best.t = t;
@@ -871,7 +884,7 @@ fn intersect_scene_alpha(ro: vec3f, rd: vec3f) -> Hit {
 // majoritaires dans une scène éclairée par des lampes.
 fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
     let tg = hit_ground(ro, rd);
-    if tg > 1e-3 && tg < t_max {
+    if tg > RAY_T_MIN && tg < t_max {
         return true;
     }
 
@@ -884,7 +897,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
             RayDesc(
                 RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT,
                 0xFFu,
-                1e-3,
+                RAY_T_MIN,
                 t_max,
                 ro,
                 rd,
@@ -914,7 +927,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
                 rayQueryInitialize(
                     &rq2,
                     acc_struct,
-                    RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, 1e-3, remaining, o, rd),
+                    RayDesc(RAY_FLAG_FORCE_OPAQUE, 0xFFu, RAY_T_MIN, remaining, o, rd),
                 );
                 rayQueryProceed(&rq2);
                 let hit = rayQueryGetCommittedIntersection(&rq2);
@@ -955,7 +968,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
                         // Un trou de découpe alpha ne bouche pas : on
                         // l'ignore et on continue — pas besoin d'ordre,
                         // n'importe quel impact SOLIDE suffit.
-                        if h.t > 1e-3 && h.t < t_max && !masked_transparent(idx, h.u, h.v) {
+                        if h.t > RAY_T_MIN && h.t < t_max && !masked_transparent(idx, h.u, h.v) {
                             return true; // bouché — inutile de chercher mieux
                         }
                     }
@@ -979,7 +992,7 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
     } else {
         for (var i = 0u; i < u.triangle_count; i++) {
             let h = hit_triangle(ro, rd, tri_pos[i]);
-            if h.t > 1e-3 && h.t < t_max && !masked_transparent(i, h.u, h.v) {
+            if h.t > RAY_T_MIN && h.t < t_max && !masked_transparent(i, h.u, h.v) {
                 return true;
             }
         }

@@ -25,6 +25,16 @@ pub const CHUNK_SIZE: f32 = 12.0;
 /// caméra, soit 60 m de monde éclairé. Le reste n'existe pas (encore).
 pub const RESIDENT_RADIUS: i32 = 2;
 
+/// Le BUNKER de la pièce noire : un chunk réservé qui ne contient
+/// qu'une boîte de pierre TOTALEMENT close. Dehors : plein soleil et
+/// ciel de jour (réglés par le test). Dedans : le noir absolu — chaque
+/// pixel non noir est une FUITE de lumière : fissure d'epsilon entre
+/// triangles, rayon d'ombre qui transperce, trou de maillage.
+/// Coordonnées publiques : le test place sa caméra à l'intérieur.
+pub const BUNKER_CHUNK: (i32, i32) = (7, 7);
+/// Le centre de la boîte (l'intérieur fait ~5,2 × 4 × 5,2 m).
+pub const BUNKER_CENTER: [f32; 3] = [90.0, 1.0, 90.0];
+
 /// Un chunk généré : la matière et les lampes.
 pub struct Chunk {
     /// Géométrie solide, en espace MONDE (le TLAS place à l'identité).
@@ -161,6 +171,32 @@ impl World {
         let mut solid = Vec::new();
         let mut lights = Vec::new();
         let (cube_verts, cube_idx) = crate::mesh::cube();
+
+        // Le chunk du BUNKER : rien d'autre que la boîte close. Un cube
+        // fermé (maillage étanche, sommets partagés) — pas six murs
+        // assemblés, dont les coutures seraient autant de fissures
+        // possibles. C'est le test qui doit trouver les fuites, pas la
+        // géométrie qui doit les offrir.
+        if (cx, cz) == BUNKER_CHUNK {
+            let center = Vec3::from(BUNKER_CENTER);
+            // Des murs ÉPAIS : deux coques emboîtées. Une feuille simple
+            // fuit à l'échelle de l'ulp — un rayon sur ~10⁷ passe par la
+            // couture entre deux triangles (mesuré : 2-3 pixels par
+            // rendu, identiques dans les DEUX traversées). Avec 20 cm
+            // d'épaisseur, la couture d'une coque donne sur la face
+            // pleine de l'autre : le zéro strict redevient exigible.
+            for half in [Vec3::new(2.8, 2.2, 2.8), Vec3::new(2.6, 2.0, 2.6)] {
+                for tri in cube_idx.chunks(3) {
+                    let p =
+                        |i: u16| center + Vec3::from(cube_verts[i as usize].position) * half;
+                    solid.push(
+                        Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), [0.35, 0.34, 0.33], 0.04)
+                            .with_roughness(0.8),
+                    );
+                }
+            }
+            return Chunk { solid, lights };
+        }
 
         // Une boîte posée au sol : le legos de tout le chunk.
         let push_box = |center: Vec3, half: Vec3, yaw: f32, albedo: [f32; 3],

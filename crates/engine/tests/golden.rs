@@ -148,6 +148,77 @@ fn blackout() {
     );
 }
 
+/// La PIÈCE NOIRE : l'inverse exact du four noir. Toutes les sources à
+/// FOND — plein soleil, ciel de jour — mais la caméra est enfermée dans
+/// le bunker du monde, une boîte de pierre close. L'image doit être un
+/// noir exact : par où passerait la lumière ? Chaque pixel non noir est
+/// une FUITE — fissure d'epsilon entre deux triangles, rayon d'ombre
+/// qui transperce un mur, trou de maillage. Le four noir vérifie qu'on
+/// n'invente pas d'énergie ; la pièce noire vérifie qu'on n'en laisse
+/// pas passer À TRAVERS la matière.
+#[test]
+fn piece_noire() {
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let center = glam::Vec3::from(engine::world::BUNKER_CENTER);
+    let camera = Camera {
+        eye: center + glam::Vec3::new(-1.4, -0.6, -1.1),
+        target: center,
+        ..Camera::default_orbit()
+    };
+    let pixels = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+        64,
+        engine::offscreen::OffscreenConfig {
+            sun: true,
+            sky_intensity: Some(1.2), // plein jour dehors
+            ..Default::default()
+        },
+    )
+    .expect("rendu pièce noire");
+    let lit = pixels
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count();
+    if lit != 0 {
+        for (i, px) in pixels.chunks_exact(4).enumerate() {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                eprintln!(
+                    "  fuite en ({}, {}) : rgb({}, {}, {})",
+                    i as u32 % WIDTH,
+                    i as u32 / WIDTH,
+                    px[0],
+                    px[1],
+                    px[2]
+                );
+            }
+        }
+        // L'image de la fuite : là où c'est noir, rien ; ailleurs, la
+        // lumière qui n'aurait jamais dû entrer — amplifiée pour la voir.
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels.clone()).unwrap();
+        for px in img.pixels_mut() {
+            px.0 = [
+                px.0[0].saturating_mul(16),
+                px.0[1].saturating_mul(16),
+                px.0[2].saturating_mul(16),
+                255,
+            ];
+        }
+        img.save(dir.join("piece-noire.png")).unwrap();
+    }
+    assert_eq!(
+        lit, 0,
+        "pièce noire : {lit} pixels non noirs — la lumière fuit à travers les murs \
+         (voir target/golden-failures/piece-noire.png, amplifiée ×16)"
+    );
+}
+
 // Très petite image, 1 échantillon : le brute force teste TOUS les
 // triangles (~430k avec la horde cuite) pour CHAQUE rayon — au-delà,
 // Windows tue le GPU (TDR, ~2 s par commande).
@@ -175,11 +246,10 @@ fn bvh_matches_brute_force() {
             1,
             engine::offscreen::OffscreenConfig {
                 traversal: Some(traversal),
-                furnace: Default::default(),
                 // 2 instances : une de CHAQUE espèce (la grille alterne) —
                 // le cuisson multi-espèces est couverte par l'oracle.
                 instance_limit: Some(2),
-                debug_view: None,
+                ..Default::default()
             },
         )
         .expect("rendu hors écran");

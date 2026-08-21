@@ -49,6 +49,11 @@ pub struct OffscreenConfig {
     /// sont déterministes : une capture en fait une référence utilisable
     /// dans un test.
     pub debug_view: Option<crate::raytracer::DebugView>,
+    /// Allumer le SOLEIL (éteint par défaut : la scène est nocturne).
+    /// Le test de la pièce noire s'en sert : plein jour dehors.
+    pub sun: bool,
+    /// Intensité du ciel imposée (None = celle de la scène, nocturne).
+    pub sky_intensity: Option<f32>,
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -164,6 +169,10 @@ pub fn render_to_rgba_configured(
             }
             if let Some(view) = config.debug_view {
                 raytracer.debug_view = view;
+            }
+            raytracer.sun_enabled = config.sun;
+            if let Some(sky) = config.sky_intensity {
+                raytracer.sky_intensity = sky;
             }
             raytracer.render(gpu, &mut encoder, &view, camera, time_secs, false);
         }
