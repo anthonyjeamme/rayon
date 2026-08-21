@@ -165,8 +165,10 @@ impl World {
         c
     }
 
-    /// La recette d'un chunk. Tout vient du hachage des coordonnées.
-    fn generate(&self, cx: i32, cz: i32) -> Chunk {
+    /// La recette d'un chunk. Tout vient du hachage des coordonnées —
+    /// `&self` seulement : la même recette peut cuire sur n'importe quel
+    /// thread, et deux cuissons du même chunk sont identiques au bit près.
+    pub fn generate(&self, cx: i32, cz: i32) -> Chunk {
         let origin = Vec3::new(cx as f32 * CHUNK_SIZE, -1.0, cz as f32 * CHUNK_SIZE);
         let mut solid = Vec::new();
         let mut lights = Vec::new();
@@ -357,6 +359,92 @@ impl World {
     }
 }
 
+/// Le CHARGEUR : la même recette, cuite sur un thread d'arrière-plan.
+///
+/// Au passage d'une frontière, cinq chunks naissent d'un coup ; les
+/// générer dans la frame, c'est un à-coup senti à la manette. Le chargeur
+/// reçoit les demandes, cuit ailleurs, et livre quand c'est prêt — la
+/// frame assemble ce qu'elle A, l'horizon se remplit une frame plus tard.
+///
+/// Le déterminisme du monde rend le chemin BLOQUANT trivial : `get_now`
+/// cuit sur place, et si le thread livre plus tard le même chunk, les
+/// deux copies sont identiques au bit près — aucune course possible.
+pub struct ChunkLoader {
+    gen: Arc<World>,
+    req_tx: std::sync::mpsc::Sender<(i32, i32)>,
+    res_rx: std::sync::mpsc::Receiver<((i32, i32), Arc<Chunk>)>,
+    /// Les demandes en vol (envoyées, pas encore livrées).
+    pending: std::collections::HashSet<(i32, i32)>,
+    /// Les chunks livrés — la mémoïse que `World.cache` tenait avant.
+    ready: HashMap<(i32, i32), Arc<Chunk>>,
+}
+
+impl ChunkLoader {
+    pub fn new(gen: World) -> Self {
+        let gen = Arc::new(gen);
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<(i32, i32)>();
+        let (res_tx, res_rx) = std::sync::mpsc::channel();
+        let worker = gen.clone();
+        std::thread::Builder::new()
+            .name("chunk-loader".into())
+            .spawn(move || {
+                while let Ok((cx, cz)) = req_rx.recv() {
+                    let chunk = Arc::new(worker.generate(cx, cz));
+                    if res_tx.send(((cx, cz), chunk)).is_err() {
+                        break; // le raytracer est parti : plus personne à livrer
+                    }
+                }
+            })
+            .expect("thread chunk-loader");
+        Self {
+            gen,
+            req_tx,
+            res_rx,
+            pending: std::collections::HashSet::new(),
+            ready: HashMap::new(),
+        }
+    }
+
+    /// Récolte les livraisons du thread. À appeler chaque frame.
+    pub fn drain(&mut self) {
+        while let Ok((key, chunk)) = self.res_rx.try_recv() {
+            self.pending.remove(&key);
+            self.ready.insert(key, chunk);
+        }
+    }
+
+    /// Demande une cuisson en arrière-plan — sans effet si le chunk est
+    /// déjà prêt ou déjà en vol.
+    pub fn request(&mut self, key: (i32, i32)) {
+        if self.ready.contains_key(&key) || self.pending.contains(&key) {
+            return;
+        }
+        self.pending.insert(key);
+        let _ = self.req_tx.send(key);
+    }
+
+    /// Le chunk, s'il est livré.
+    pub fn get(&self, key: (i32, i32)) -> Option<&Arc<Chunk>> {
+        self.ready.get(&key)
+    }
+
+    /// Le chemin BLOQUANT (tests, captures, toute première frame) :
+    /// cuit sur place si absent. Voir l'en-tête pour l'absence de course.
+    pub fn get_now(&mut self, key: (i32, i32)) -> Arc<Chunk> {
+        if let Some(c) = self.ready.get(&key) {
+            return c.clone();
+        }
+        let c = Arc::new(self.gen.generate(key.0, key.1));
+        self.ready.insert(key, c.clone());
+        c
+    }
+
+    /// Les couches de texture des briques (relais vers le générateur).
+    pub fn brick(&self) -> BrickMaps {
+        self.gen.brick()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +496,39 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Le chargeur livre exactement ce que la cuisson sur place produit :
+    /// le thread d'arrière-plan n'a pas de recette à lui.
+    #[test]
+    fn le_chargeur_livre_le_meme_monde() {
+        let mut loader = ChunkLoader::new(flat_world());
+        let keys = [(0, 0), (-3, 7), (12, -5)];
+        for &k in &keys {
+            loader.request(k);
+        }
+        let reference = flat_world();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        for &k in &keys {
+            let delivered = loop {
+                loader.drain();
+                if let Some(c) = loader.get(k) {
+                    break c.clone();
+                }
+                assert!(std::time::Instant::now() < deadline, "chunk {k:?} jamais livré");
+                std::thread::yield_now();
+            };
+            let baked = reference.generate(k.0, k.1);
+            assert_eq!(delivered.solid.len(), baked.solid.len());
+            assert_eq!(delivered.lights.len(), baked.lights.len());
+            for (ta, tb) in delivered.solid.iter().zip(baked.solid.iter()) {
+                assert_eq!(ta.v0, tb.v0);
+                assert_eq!(ta.albedo, tb.albedo);
+            }
+        }
+        // Et le chemin bloquant rend la MÊME copie que la livraison.
+        let now = loader.get_now(keys[0]);
+        assert!(Arc::ptr_eq(&now, loader.get(keys[0]).unwrap()));
     }
 
     /// L'ensemble résident : 5 × 5 centré sur la case de l'œil, dans un

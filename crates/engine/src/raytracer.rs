@@ -565,9 +565,15 @@ pub struct RayTracer {
     /// ordre) — de simples bouchons tant qu'aucune voie logicielle n'a
     /// tourné.
     oracle_capacity: usize,
-    /// Le générateur de monde et sa mémoïse de chunks.
-    world: crate::world::World,
-    /// Les chunks résidents, dans l'ordre d'assemblage (déterministe).
+    /// Le chargeur de chunks : la recette du monde + son thread de
+    /// cuisson + la mémoïse des chunks livrés.
+    loader: crate::world::ChunkLoader,
+    /// Cuisson des chunks en ARRIÈRE-PLAN (le viewer l'active) : la
+    /// frame assemble les chunks prêts, les manquants arrivent plus
+    /// tard. Éteint (défaut : tests, captures), tout se cuit sur place —
+    /// une image = le monde complet, déterministe.
+    pub async_chunks: bool,
+    /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
     chunks_gpu: std::collections::HashMap<(i32, i32), ChunkGpu>,
@@ -828,7 +834,8 @@ impl RayTracer {
 
         // Le générateur de monde : la ruine se déplace UNE fois ici, les
         // chunks viendront à la demande (update_residency, dans render).
-        let world = crate::world::World::new(brick, &brick_height);
+        let loader =
+            crate::world::ChunkLoader::new(crate::world::World::new(brick, &brick_height));
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
         // [statique | espèces locales], où la horde ne coûte qu'une fois
@@ -1502,7 +1509,8 @@ impl RayTracer {
             oracle_capacity: ORACLE_MIN_CAPACITY,
             triangle_count: grouped_count as u32,
             tlas,
-            world,
+            loader,
+            async_chunks: false,
             resident: Vec::new(),
             chunks_gpu: std::collections::HashMap::new(),
             static_region: Vec::new(),
@@ -1752,6 +1760,12 @@ impl RayTracer {
     /// Fait suivre la résidence des chunks à l'œil. Retourne vrai si
     /// elle a changé — attributs, lampes et instances du TLAS ont alors
     /// été refaits, et l'appelant doit reconstruire la scène de frame.
+    ///
+    /// En mode asynchrone, la résidence effective est « désirés ∩
+    /// prêts » : la frontière ne fige plus la frame, les chunks
+    /// manquants se demandent au chargeur et l'assemblage se refait à
+    /// chaque livraison. La toute première résidence reste bloquante
+    /// même en asynchrone : on n'ouvre pas le viewer sur un monde vide.
     fn update_residency(
         &mut self,
         gpu: &crate::gpu::GpuContext,
@@ -1759,19 +1773,33 @@ impl RayTracer {
         eye: Vec3,
     ) -> bool {
         let desired = crate::world::World::resident_around(eye);
-        if desired == self.resident {
+        self.loader.drain();
+        let blocking = !self.async_chunks || self.chunks_gpu.is_empty();
+        for &key in &desired {
+            if blocking {
+                self.loader.get_now(key);
+            } else {
+                self.loader.request(key);
+            }
+        }
+        let ready: Vec<(i32, i32)> = desired
+            .iter()
+            .copied()
+            .filter(|&k| self.loader.get(k).is_some())
+            .collect();
+        if ready == self.resident {
             return false;
         }
 
         // Les chunks partis rendent leur GPU (BLAS compris) ; les
-        // arrivés génèrent leur géométrie et construisent le leur.
+        // livrés construisent le leur.
         self.chunks_gpu.retain(|k, _| desired.contains(k));
         let mut fresh: Vec<(i32, i32)> = Vec::new();
-        for &key in &desired {
+        for &key in &ready {
             if self.chunks_gpu.contains_key(&key) {
                 continue;
             }
-            let chunk = self.world.chunk(key.0, key.1);
+            let chunk = self.loader.get(key).expect("chunk prêt").clone();
             let tri_count = chunk.triangle_count();
             let (vertex_buffer, index_buffer, size, blas) =
                 make_blas_raw(&gpu.device, "BLAS chunk", tri_count.max(1), false);
@@ -1833,7 +1861,7 @@ impl RayTracer {
         self.static_region.clear();
         let mut lights: Vec<QuadLight> = Vec::new();
         let mut bases: Vec<(usize, (i32, i32))> = Vec::new();
-        for &key in &desired {
+        for &key in &ready {
             let slot = &self.chunks_gpu[&key];
             bases.push((self.static_region.len(), key));
             let light_base = lights.len();
@@ -1892,7 +1920,7 @@ impl RayTracer {
         for i in idx..MAX_TLAS_INSTANCES as usize {
             tlas[i] = None;
         }
-        self.resident = desired;
+        self.resident = ready;
         true
     }
 

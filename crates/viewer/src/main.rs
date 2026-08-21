@@ -268,6 +268,9 @@ impl State {
 
         let mut raytracer =
             RayTracer::new(&gpu.device, &gpu.queue, format, config.width, config.height);
+        // Les chunks se cuisent en arrière-plan : la frontière de chunk
+        // ne fige plus la frame (les tests, eux, restent bloquants).
+        raytracer.async_chunks = true;
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(
