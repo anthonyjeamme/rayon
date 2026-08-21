@@ -315,6 +315,11 @@ impl State {
         // pile-ou-face que l'échantillonnage de lampes ne peut pas
         // aider, avec ou sans ReSTIR) : un chantier distinct.
         raytracer.restir_temporal = true;
+        // L'étage SPATIAL (paires réciproques + visibilité + carte de
+        // duplication + mémoire 5 frames) : biais +0,79 %, grain DLSS
+        // 99 % du sans-ReSTIR, et il éteint la plaque granuleuse des
+        // zones presque entièrement masquées (bas-droite du spawn).
+        raytracer.restir_spatial = true;
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(

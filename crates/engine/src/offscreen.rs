@@ -59,6 +59,12 @@ pub struct OffscreenConfig {
     /// l'image mesurée. 0 = éteint (le défaut des tests dorés). Ne vaut
     /// qu'avec 1 échantillon par frame — comme le temps réel.
     pub restir_frames: u32,
+    /// L'étage SPATIAL en plus du temporel (paires réciproques) —
+    /// l'instrument d'A/B de l'étage, éteint par défaut comme au viewer.
+    pub restir_spatial: bool,
+    /// INSTRUMENT : jeter l'historique chaque frame (spatial seul,
+    /// entrées réellement indépendantes — l'oracle de la fusion).
+    pub restir_drop_history: bool,
     /// MOYENNER n frames dans l'accumulateur (linéaire, en float) avant
     /// la lecture : l'instrument à biais — une moyenne convergée ne
     /// souffre ni des étincelles écrêtées ni de la quantification 8
@@ -217,6 +223,8 @@ pub fn render_to_rgba_configured(
             // régime en mouvement). Avec réservoirs (restir_frames) ou
             // sans (warmup_frames).
             raytracer.restir_temporal = config.restir_frames > 1;
+            raytracer.restir_spatial = config.restir_spatial;
+            raytracer.restir_drop_history = config.restir_drop_history;
             let drift = glam::Vec3::from(config.drift);
             let cam_at = |i: u32| -> Camera {
                 let mut c = *camera;

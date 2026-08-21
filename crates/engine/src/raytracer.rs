@@ -560,6 +560,8 @@ pub struct RayTracer {
     /// La passe de duplication ReSTIR (avant le rendu, quand le
     /// temporel est actif).
     dedup_pipeline: wgpu::ComputePipeline,
+    /// L'étage spatial ReSTIR (après le rendu, paires réciproques).
+    spatial_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
     /// Blit avec tone mapping : pour la sortie HDR de DLSS.
     tonemap_blit_pipeline: wgpu::RenderPipeline,
@@ -598,6 +600,11 @@ pub struct RayTracer {
     /// de voisins (ReSTIR PT Enhanced §3). Le flag garde l'A/B à chaud
     /// pour l'instrument.
     pub restir_spatial: bool,
+    /// INSTRUMENT : forcer « jeter l'historique » chaque frame (bit 1).
+    /// Le mode « spatial seul » qui isole la fusion par paires des
+    /// corrélations héritées du temporel — deux réservoirs frais sont
+    /// réellement indépendants, la théorie GRIS s'applique sans excuse.
+    pub restir_drop_history: bool,
     /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
@@ -1461,6 +1468,16 @@ impl RayTracer {
             compilation_options: Default::default(),
             cache: None,
         });
+        // L'étage spatial : les paires réciproques sur la page du jour,
+        // après le rendu.
+        let spatial_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pipeline spatial ReSTIR"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("spatial_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
         // --- Le pipeline de recopie plein écran -------------------------
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1573,6 +1590,7 @@ impl RayTracer {
         Self {
             compute_pipeline,
             dedup_pipeline,
+            spatial_pipeline,
             blit_pipeline,
             tonemap_blit_pipeline,
             uniform_buffer,
@@ -1609,6 +1627,7 @@ impl RayTracer {
             sun_enabled: false,
             restir_temporal: false,
             restir_spatial: false,
+            restir_drop_history: false,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,
@@ -2617,7 +2636,8 @@ impl RayTracer {
             // a renuméroté les lampes — l'historique ment, qu'il soit
             // jeté.
             restir: if self.restir_temporal && self.samples_per_frame == 1 {
-                1 | ((residency_changed as u32) << 1) | ((self.restir_spatial as u32) << 2)
+                1 | (((residency_changed || self.restir_drop_history) as u32) << 1)
+                    | ((self.restir_spatial as u32) << 2)
             } else {
                 0
             },
@@ -2649,6 +2669,19 @@ impl RayTracer {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.compute_pipeline);
+            pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
+
+        // Passe 1 bis (étage spatial actif) : les paires réciproques
+        // corrigent la page du JOUR sur place — le résultat nourrit le
+        // tap temporel de la frame suivante, pas l'image de celle-ci.
+        if (uniforms.restir & 4) != 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("passe spatiale ReSTIR"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.spatial_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }

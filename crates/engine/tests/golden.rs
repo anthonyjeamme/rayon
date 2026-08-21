@@ -526,7 +526,7 @@ fn dump_restir_ab() {
             .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
             .collect()
     };
-    let mut render = |name: &str, restir: u32, warmup: u32, avg: u32| -> Vec<f64> {
+    let mut render = |name: &str, restir: u32, warmup: u32, avg: u32, spatial: u32| -> Vec<f64> {
         let pixels = engine::offscreen::render_to_rgba_configured(
             &gpu,
             OffscreenMode::RayTraced,
@@ -539,6 +539,13 @@ fn dump_restir_ab() {
                 restir_frames: restir,
                 warmup_frames: warmup,
                 average_frames: avg,
+                // 0 = temporel seul, 1 = + étage spatial, 2 = spatial
+                // SEUL (historique jeté chaque frame : l'ORACLE de la
+                // fusion par paires — deux réservoirs frais sont
+                // réellement indépendants, la théorie s'applique sans
+                // excuse, le biais doit être ~nul).
+                restir_spatial: spatial >= 1,
+                restir_drop_history: spatial == 2,
                 ..Default::default()
             },
         )
@@ -550,20 +557,27 @@ fn dump_restir_ab() {
         luminances(&pixels)
     };
 
-    let truth = render("restir-truth", 0, 0, 300);
+    let truth = render("restir-truth", 0, 0, 300, 0);
     // Le TÉMOIN du plancher Monte-Carlo : une seconde moyenne 300 frames
     // SANS réservoirs, sur des graines indépendantes (frames 300-599).
     // L'écart local |témoin − vérité| dit ce que 300 frames laissent de
     // bruit ; tout écart de la version ReSTIR AU-DELÀ est du biais LOCAL
     // — celui qu'une moyenne globale cache (les ± s'annulent).
-    let off_avg2 = render("restir-off-avg2", 0, 301, 300);
-    let on_avg = render("restir-on-avg", 30, 0, 300);
-    let off_a = render("restir-off", 0, 30, 1);
-    let off_b = render("restir-off-next", 0, 31, 1);
-    let off_d = render("restir-off-lag4", 0, 34, 1);
-    let on_a = render("restir-on", 30, 0, 1);
-    let on_b = render("restir-on-next", 31, 0, 1);
-    let on_d = render("restir-on-lag4", 34, 0, 1);
+    let off_avg2 = render("restir-off-avg2", 0, 301, 300, 0);
+    let on_avg = render("restir-on-avg", 30, 0, 300, 0);
+    let off_a = render("restir-off", 0, 30, 1, 0);
+    let off_b = render("restir-off-next", 0, 31, 1, 0);
+    let off_d = render("restir-off-lag4", 0, 34, 1, 0);
+    let on_a = render("restir-on", 30, 0, 1, 0);
+    let on_b = render("restir-on-next", 31, 0, 1, 0);
+    let on_d = render("restir-on-lag4", 34, 0, 1, 0);
+    // Les bras de l'ÉTAGE SPATIAL : complet, et « oracle » sans
+    // historique.
+    let spa_avg = render("restir-spa-avg", 30, 0, 300, 1);
+    let spa_a = render("restir-spa", 30, 0, 1, 1);
+    let spa_b = render("restir-spa-next", 31, 0, 1, 1);
+    let spa_d = render("restir-spa-lag4", 34, 0, 1, 1);
+    let solo_avg = render("restir-spa-solo-avg", 30, 0, 300, 2);
 
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
     let hf = |v: &[f64]| {
@@ -672,6 +686,27 @@ fn dump_restir_ab() {
         autocorr(&on_a, &on_b),
         autocorr(&off_a, &off_d),
         autocorr(&on_a, &on_d)
+    );
+    let (spa_mean, spa_p95) = local(&spa_avg);
+    eprintln!(
+        "ÉTAGE SPATIAL — biais : {:+.2} % — local {:.1} % (p95 {:.1} %) — \
+         RMS {:.5} ({:.1} % du sans) — collance lag-1 {:+.3}, lag-4 {:+.3}",
+        100.0 * (mean(&spa_avg) - mean(&truth)) / mean(&truth),
+        100.0 * spa_mean,
+        100.0 * spa_p95,
+        rms(&spa_a),
+        100.0 * rms(&spa_a) / rms(&off_a),
+        autocorr(&spa_a, &spa_b),
+        autocorr(&spa_a, &spa_d)
+    );
+    let (solo_mean, solo_p95) = local(&solo_avg);
+    eprintln!(
+        "ORACLE spatial seul (sans historique) — biais : {:+.2} % — \
+         local {:.1} % (p95 {:.1} %) — un écart ici est un BUG de la fusion, \
+         pas une corrélation",
+        100.0 * (mean(&solo_avg) - mean(&truth)) / mean(&truth),
+        100.0 * solo_mean,
+        100.0 * solo_p95
     );
 }
 
@@ -1045,7 +1080,7 @@ fn dump_restir_noir_dlss() {
             ((v + 0.055) / 1.055).powf(2.4)
         }
     };
-    let mut render = |name: &str, restir: u32, warmup: u32| -> Vec<f64> {
+    let mut render = |name: &str, restir: u32, warmup: u32, spatial: bool| -> Vec<f64> {
         let pixels = engine::offscreen::render_to_rgba_configured(
             &gpu,
             OffscreenMode::RayTraced,
@@ -1057,6 +1092,7 @@ fn dump_restir_noir_dlss() {
             engine::offscreen::OffscreenConfig {
                 restir_frames: restir,
                 warmup_frames: warmup,
+                restir_spatial: spatial,
                 dlss: true,
                 ..Default::default()
             },
@@ -1071,10 +1107,12 @@ fn dump_restir_noir_dlss() {
             .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
             .collect()
     };
-    let off_a = render("noir-dlss-off", 0, 60);
-    let off_b = render("noir-dlss-off-next", 0, 61);
-    let on_a = render("noir-dlss-on", 60, 0);
-    let on_b = render("noir-dlss-on-next", 61, 0);
+    let off_a = render("noir-dlss-off", 0, 60, false);
+    let off_b = render("noir-dlss-off-next", 0, 61, false);
+    let on_a = render("noir-dlss-on", 60, 0, false);
+    let on_b = render("noir-dlss-on-next", 61, 0, false);
+    let spa_a = render("noir-dlss-spa", 60, 0, true);
+    let spa_b = render("noir-dlss-spa-next", 61, 0, true);
     let mask: Vec<bool> = off_a.iter().map(|&l| l > 0.01).collect();
     let masked = mask.iter().filter(|&&m| m).count().max(1);
     let hf = |v: &[f64]| {
@@ -1121,6 +1159,17 @@ fn dump_restir_noir_dlss() {
         flicker(&on_a, &on_b),
         100.0 * flicker(&on_a, &on_b) / flicker(&off_a, &off_b).max(1e-12)
     );
+    let (spa_abs, spa_rel) = hf(&spa_a);
+    eprintln!(
+        "AVEC ÉTAGE SPATIAL — GRAIN : absolu {:.5} ({:.0} % du sans-ReSTIR) — \
+         RELATIF {:.4} ({:.0} %) — PAPILLOTEMENT {:.5} ({:.0} %)",
+        spa_abs,
+        100.0 * spa_abs / off_abs.max(1e-12),
+        spa_rel,
+        100.0 * spa_rel / off_rel.max(1e-12),
+        flicker(&spa_a, &spa_b),
+        100.0 * flicker(&spa_a, &spa_b) / flicker(&off_a, &off_b).max(1e-12)
+    );
     // La CARTE DE CHALEUR du grain : le gradient local RELATIF à la
     // luminance (l'œil voit du contraste), lissé 7×7 — rouge = grain de
     // la sortie AVEC ReSTIR, vert = SANS. Rouge vif = spécifique à
@@ -1164,6 +1213,20 @@ fn dump_restir_noir_dlss() {
         ]);
     }
     heat.save(dir.join("noir-dlss-heat.png")).unwrap();
+    // La même carte, étage spatial CONTRE temporel seul : rouge = le
+    // spatial fait pire, vert = il améliore, jaune = égalité.
+    let g_spa = grain_map(&spa_a);
+    let mut heat2 = image::RgbaImage::new(PW, PH);
+    for (i, px) in heat2.pixels_mut().enumerate() {
+        let scale = 255.0 / 0.4;
+        *px = image::Rgba([
+            (g_spa[i] * scale).min(255.0) as u8,
+            (g_on[i] * scale).min(255.0) as u8,
+            0,
+            255,
+        ]);
+    }
+    heat2.save(dir.join("noir-dlss-heat-spa.png")).unwrap();
 }
 
 #[test]

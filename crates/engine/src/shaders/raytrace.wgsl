@@ -1603,20 +1603,16 @@ fn trace_path(
                     in_uv[0] = vec2f(r_lu, r_lv);
                     in_w[0] = r_w;
                     var count = 1u;
-                    // Le tap SPATIAL (un voisin au hasard de la page
-                    // d'hier) est DÉBRAYABLE (bit 2) et ÉTEINT par
-                    // défaut. Nu : +10 % — les chaînes de voisins se
-                    // re-fusionnent, comptées indépendantes alors que
-                    // GRIS exige des entrées indépendantes. Avec la
-                    // carte de duplication (ReSTIR PT Enhanced §5,
-                    // plafond adaptatif ci-dessous) : +5,2 % encore, et
-                    // collance ×1,4 — l'amortisseur ne suffit pas à
-                    // notre architecture. Prochaine piste mesurable : la
-                    // sélection RÉCIPROQUE de voisins (§3 du papier), qui
-                    // symétrise les paires au lieu de laisser les chaînes
-                    // boucler.
-                    let ntaps = select(1u, 2u, (u.restir & 4u) != 0u);
-                    for (var tap = 0u; tap < ntaps; tap++) {
+                    // UN tap ici : le temporel. L'étage SPATIAL vit dans
+                    // sa propre passe (spatial_main, bit 2) qui apparie
+                    // les réservoirs de la page du JOUR après le rendu —
+                    // piocher un voisin dans la page d'HIER re-fusionnait
+                    // des chaînes trans-frames comptées indépendantes
+                    // (+10 % nu, +5,2 % avec la carte de duplication,
+                    // mesurés) alors que l'architecture du papier fait sa
+                    // réutilisation spatiale DANS la frame, par paires
+                    // réciproques (ReSTIR PT Enhanced, §3).
+                    for (var tap = 0u; tap < 1u; tap++) {
                         var px2 = prev_px;
                         if tap == 1u {
                             // Le tap SPATIAL : un voisin dans un disque
@@ -1643,9 +1639,15 @@ fn trace_path(
                         // D^0,1 : la réduction mord dès les premières
                         // copies (α = 0,1 du papier), plancher 1 frame.
                         // Sans tap spatial la carte n'est pas entretenue
-                        // (passe non lancée) : plafond plein.
+                        // (passe non lancée) : plafond plein. AVEC
+                        // l'étage spatial, la mémoire de base est plus
+                        // courte (10 frames) : chaque frame de mémoire
+                        // re-compose les corrélations que les paires
+                        // essaiment — chaîne plus courte, interaction
+                        // plus faible.
                         let dscore = select(0.0, dup_map[flat2], (u.restir & 4u) != 0u);
-                        let cap = mix(20.0, 1.0, pow(dscore, 0.1));
+                        let base_cap = select(20.0, 5.0, (u.restir & 4u) != 0u);
+                        let cap = mix(base_cap, 1.0, pow(dscore, 0.1));
                         let p_m = min(prev.d0.z, cap * f32(MAX_RIS_CANDIDATES));
                         let p_li = u32(prev.d0.w + 0.5);
                         if p_m <= 0.0 || p_w <= 0.0 || p_li >= u.light_count {
@@ -2258,4 +2260,172 @@ fn dedup_main(@builtin(global_invocation_id) gid: vec3u) {
         }
     }
     dup_map[pixel_index] = f32(copies) / 288.0;
+}
+
+// ------------------------------------------------- l'étage spatial ------
+//
+// La passe SPATIALE (après le rendu, bit 2) : la réutilisation entre
+// pixels de la MÊME frame, par paires RÉCIPROQUES — l'architecture de
+// ReSTIR PT Enhanced (§3), à l'opposé de notre ancien tap qui piochait
+// dans la page d'hier et re-fusionnait des chaînes trans-frames
+// (+10 % nu, +5,2 % amorti, mesurés).
+//
+// L'appariement : une INVOLUTION exacte. Un offset global o (entier,
+// re-tiré du numéro de frame) découpe l'écran en bandes le long de o ;
+// la bande n paire échange avec la bande n+1 — le partenaire de A est
+// A+o, et le partenaire de A+o est A (la projection avance d'exactement
+// |o|² : la parité bascule, sans cas limite). Chaque paire n'est
+// traitée que par UN thread (celui de la bande paire), qui écrit les
+// deux réservoirs : aucune course, la page se corrige sur place. C'est
+// la version dégénérée (une seule direction par frame) de leur texture
+// de réutilisation battue par mélanges 2×2 — à raffiner si des motifs
+// apparaissent à l'œil ou aux instruments.
+//
+// La fusion : MIS de Talbot par paire, avec la cible GÉOMÉTRIQUE p̃
+// seule (cosinus, émission, aire, 1/d² — pas de BRDF) : tout vient des
+// réservoirs (le point se reconstruit par le rayon caméra × la distance
+// stockée), aucune lecture de G-buffer. GRIS permet une cible propre à
+// chaque étage : W reste un poids de contribution sans biais, l'écart
+// BRDF ne coûte que de la variance. Le résultat n'éclaire pas la frame
+// courante : il nourrit le tap temporel de la SUIVANTE.
+@compute @workgroup_size(8, 8)
+fn spatial_main(@builtin(global_invocation_id) gid: vec3u) {
+    if gid.x >= u.size.x || gid.y >= u.size.y {
+        return;
+    }
+    if (u.restir & 4u) == 0u {
+        return;
+    }
+    // L'offset du jour : direction et longueur (1..8 px, sous le rayon
+    // couvert par la carte de duplication) hachées du numéro de frame.
+    var h = u.frame_index * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    let ang = 6.2831853 * f32(h & 1023u) / 1024.0;
+    let len = 1.5 + 6.5 * f32((h >> 10u) & 1023u) / 1024.0;
+    var o = vec2i(i32(round(cos(ang) * len)), i32(round(sin(ang) * len)));
+    if o.x == 0 && o.y == 0 {
+        o = vec2i(1, 0);
+    }
+    // La bande de A le long de o ; seule la bande PAIRE traite sa paire.
+    let a = vec2i(gid.xy);
+    let l2 = o.x * o.x + o.y * o.y;
+    let proj = a.x * o.x + a.y * o.y;
+    let band = i32(floor(f32(proj) / f32(l2)));
+    if (band & 1) != 0 {
+        return;
+    }
+    let b = a + o;
+    if b.x < 0 || b.y < 0 || b.x >= i32(u.size.x) || b.y >= i32(u.size.y) {
+        return;
+    }
+    // La page du JOUR : celle que le rendu vient d'écrire.
+    let npix = u.size.x * u.size.y;
+    let base = select(0u, npix, (u.frame_index & 1u) == 1u);
+    let ia = base + u32(a.y) * u.size.x + u32(a.x);
+    let ib = base + u32(b.y) * u.size.x + u32(b.x);
+    let ra = reservoirs[ia];
+    let rb = reservoirs[ib];
+    // Les deux domaines : point reconstruit (rayon caméra du JOUR ×
+    // distance stockée), normale stockée. Les heuristiques de
+    // similarité de la fusion temporelle s'appliquent à l'identique :
+    // même orientation (~25°), même profondeur (±10 %).
+    if ra.d0.y <= 0.0 || ra.d0.z <= 0.0 || rb.d0.y <= 0.0 || rb.d0.z <= 0.0 {
+        return;
+    }
+    if dot(ra.d1.xyz, rb.d1.xyz) < 0.906
+        || abs(ra.d1.w - rb.d1.w) > 0.1 * max(ra.d1.w, rb.d1.w)
+    {
+        return;
+    }
+    let li_a = u32(ra.d0.w + 0.5);
+    let li_b = u32(rb.d0.w + 0.5);
+    if li_a >= u.light_count || li_b >= u.light_count {
+        return;
+    }
+    let xa = u.eye + camera_ray(a) * ra.d1.w;
+    let xb = u.eye + camera_ray(b) * rb.d1.w;
+    let uv_a = unpack2x16unorm(bitcast<u32>(ra.d0.x));
+    let uv_b = unpack2x16unorm(bitcast<u32>(rb.d0.x));
+    // Confiances bornées comme au temporel (plafond 20 frames).
+    let cap = 20.0 * f32(MAX_RIS_CANDIDATES);
+    let ma = min(ra.d0.z, cap);
+    let mb = min(rb.d0.z, cap);
+    // Les quatre évaluations croisées de la cible géométrique.
+    let pa_ya = geom_target(xa, ra.d1.xyz, li_a, uv_a);
+    let pb_ya = geom_target(xb, rb.d1.xyz, li_a, uv_a);
+    var pa_yb = geom_target(xa, ra.d1.xyz, li_b, uv_b);
+    var pb_ya_v = pb_ya;
+    let pb_yb = geom_target(xb, rb.d1.xyz, li_b, uv_b);
+    // La VISIBILITÉ de l'échantillon ENTRANT, payée ici comme à la
+    // naissance : sans elle, la fusion croit que le voisin « aide »
+    // même quand sa lampe est masquée depuis ce pixel (p̃ ignore
+    // l'ombre) et le W gonfle de cette aide fantôme — +3,5 % mesuré
+    // sans ces rayons. Un rayon par direction, occlus ⇒ le candidat
+    // entrant ne pèse rien (l'échantillon propre a déjà payé le sien
+    // à sa naissance, on ne le re-teste pas : ce serait le biais du
+    // kill à l'ombrage).
+    if pa_yb > 0.0 {
+        let lightb = lights[li_b];
+        let lpb = lightb.corner + lightb.edge1 * uv_b.x + lightb.edge2 * uv_b.y;
+        let tob = lpb - xa;
+        let db = length(tob);
+        if occluded_within(xa + ra.d1.xyz * SHADOW_BIAS, tob / max(db, 1e-6), db - 2.0 * SHADOW_BIAS) {
+            pa_yb = 0.0;
+        }
+    }
+    if pb_ya > 0.0 {
+        let lighta = lights[li_a];
+        let lpa = lighta.corner + lighta.edge1 * uv_a.x + lighta.edge2 * uv_a.y;
+        let toa = lpa - xb;
+        let da = length(toa);
+        if occluded_within(xb + rb.d1.xyz * SHADOW_BIAS, toa / max(da, 1e-6), da - 2.0 * SHADOW_BIAS) {
+            pb_ya_v = 0.0;
+        }
+    }
+    var state_a = (u32(a.y) * u.size.x + u32(a.x)) * 9781u + u.frame_index * 6151u + 33u;
+    var state_b = (u32(b.y) * u.size.x + u32(b.x)) * 9781u + u.frame_index * 6151u + 77u;
+    // La fusion vue de A : son échantillon contre celui de B, chacun
+    // pesé par la part de son domaine (m de Talbot), cible évaluée en A.
+    // La confiance de sortie ne s'ADDITIONNE pas : les deux réservoirs
+    // partagent des ancêtres via le temporel (A a déjà absorbé B par
+    // d'autres paires), leur information n'est pas indépendante — la
+    // somme surestimait l'historique face au frais, seul apport
+    // réellement neuf (oracle sans historique : −1,1 %, fusion saine ;
+    // chaîne complète avec somme : +2,7 % — la corrélation, pas la
+    // passe).
+    let m_new = max(ma, mb);
+    {
+        let w_own = ma * pa_ya / max(ma * pa_ya + mb * pb_ya_v, 1e-12) * pa_ya * ra.d0.y;
+        let w_in = mb * pb_yb / max(ma * pa_yb + mb * pb_yb, 1e-12) * pa_yb * rb.d0.y;
+        let w_sum = w_own + w_in;
+        if w_sum > 0.0 {
+            var d0 = vec4f(ra.d0.x, w_sum / pa_ya, m_new, ra.d0.w);
+            if rand(&state_a) * w_sum < w_in && pa_yb > 0.0 {
+                d0 = vec4f(rb.d0.x, w_sum / pa_yb, m_new, rb.d0.w);
+            }
+            reservoirs[ia] = Reservoir(d0, ra.d1);
+        }
+    }
+    // La fusion vue de B, symétrique — les mêmes évaluations resservent :
+    // c'est le « gratuit » de la réciprocité (§3).
+    {
+        let w_own = mb * pb_yb / max(ma * pa_yb + mb * pb_yb, 1e-12) * pb_yb * rb.d0.y;
+        let w_in = ma * pa_ya / max(ma * pa_ya + mb * pb_ya_v, 1e-12) * pb_ya_v * ra.d0.y;
+        let w_sum = w_own + w_in;
+        if w_sum > 0.0 {
+            var d0 = vec4f(rb.d0.x, w_sum / pb_yb, m_new, rb.d0.w);
+            if rand(&state_b) * w_sum < w_in && pb_ya_v > 0.0 {
+                d0 = vec4f(ra.d0.x, w_sum / pb_ya_v, m_new, ra.d0.w);
+            }
+            reservoirs[ib] = Reservoir(d0, rb.d1);
+        }
+    }
+}
+
+// Le rayon caméra du JOUR à travers un pixel (centre) — la passe
+// spatiale reconstruit les points d'ombrage avec.
+fn camera_ray(px: vec2i) -> vec3f {
+    let ndcx = (f32(px.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
+    let ndcy = 1.0 - (f32(px.y) + 0.5) / f32(u.size.y) * 2.0;
+    return normalize(u.forward + ndcx * u.half_w * u.right + ndcy * u.half_h * u.up);
 }
