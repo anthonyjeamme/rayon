@@ -225,6 +225,14 @@ impl ApplicationHandler for App {
                         state.raytracer.debug_view = state.raytracer.debug_view.next();
                         log::info!("vue : {}", state.raytracer.debug_view.label());
                     }
+                    // R : ReSTIR temporel on/off — l'A/B du grain, en direct.
+                    Key::Character(c) if c == "r" || c == "R" => {
+                        state.raytracer.restir_temporal = !state.raytracer.restir_temporal;
+                        log::info!(
+                            "ReSTIR temporel : {}",
+                            if state.raytracer.restir_temporal { "ON" } else { "OFF" }
+                        );
+                    }
                     // F1 : cycle DLSS Off → SuperResolution → RayReconstruction.
                     Key::Named(NamedKey::F1) => {
                         let next = match state.dlss_wanted {
@@ -498,8 +506,12 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
-            let mode = " (ZQSD : marcher, Maj : courir, Espace : sauter, \
-                 clic droit : caméra, molette : zoom, Tab : vue, F1 : DLSS)";
+            let mode = if self.raytracer.restir_temporal {
+                " (ZQSD : marcher, Maj : courir, Espace : sauter, \
+                 clic droit : caméra, molette : zoom, R : ReSTIR, Tab : vue, F1 : DLSS)"
+            } else {
+                " — ReSTIR OFF (R pour rallumer)"
+            };
             let view = match self.raytracer.debug_view {
                 DebugView::Off => String::new(),
                 v => format!(" — VUE {}", v.label()),
