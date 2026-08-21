@@ -420,8 +420,17 @@ impl State {
                     )
                 }
             };
+            // La position et le chunk : la seule boussole du monde infini.
+            let eye = self.camera.eye;
+            let (cx, cz) = (
+                (eye.x / engine::world::CHUNK_SIZE).floor() as i32,
+                (eye.z / engine::world::CHUNK_SIZE).floor() as i32,
+            );
             self.window.set_title(&format!(
-                "rayon — path tracing{view} — {ms:.1} ms/image ({:.0} fps){dlss}{mode}",
+                "rayon — ({:.0}, {:.0}) chunk ({cx}, {cz}){view} — {ms:.1} ms/image \
+                 ({:.0} fps){dlss}{mode}",
+                eye.x,
+                eye.z,
                 1000.0 / ms
             ));
             self.frames = 0;
