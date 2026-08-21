@@ -65,7 +65,8 @@ struct RtUniforms {
     // ReSTIR : bit 0 = réutilisation temporelle active, bit 1 = jeter
     // l'historique (les index de lampes viennent d'être renumérotés par
     // un changement de résidence — les réservoirs pointeraient n'importe
-    // où).
+    // où), bit 2 = tap spatial + carte de duplication (expérimental,
+    // éteint par défaut : +5,2 % de biais mesuré, voir la fusion).
     prev_up: vec3f,      restir: u32,
     prev_forward: vec3f, _pad7: f32,
 };
@@ -91,10 +92,24 @@ struct Reservoir {
 }
 @group(0) @binding(23) var<storage, read_write> reservoirs: array<Reservoir>;
 
+// La CARTE DE DUPLICATION (ReSTIR PT Enhanced, §5) : pour chaque pixel
+// de la page d'HIER, la part de ses voisins (17×17) qui portent une COPIE
+// de son échantillon — même lampe, mêmes bits d'uv (la réutilisation
+// copie l'échantillon tel quel : l'égalité bit à bit est l'identité).
+// Écrite par la passe `dedup_main` avant le rendu, lue par la fusion :
+// plus un échantillon est dupliqué autour, plus son plafond de
+// confiance fond — c'est ce qui casse la boucle d'amplification des
+// chaînes de voisins (le +10 % mesuré quand le tap spatial était nu).
+@group(0) @binding(24) var<storage, read_write> dup_map: array<f32>;
+
 // Le rayon du tap SPATIAL, en pixels de rendu. Le papier de production
 // (Wyman & Panteleev, HPG 2021) utilise 30 px à plus haute résolution ;
-// notre rendu DLSS est plus petit.
-const RESTIR_SPATIAL_RADIUS: f32 = 16.0;
+// notre rendu DLSS est plus petit. BORNE STRUCTURELLE : la fenêtre de
+// la carte de duplication (17×17, rayon 8) doit COUVRIR ce disque —
+// une copie essaimée hors fenêtre est invisible au comptage, le
+// plafond ne fond pas, et la boucle d'amplification repart (mesuré :
+// rayon 16 + fenêtre 9×9 → +5,9 % de biais, collance ×1,6).
+const RESTIR_SPATIAL_RADIUS: f32 = 8.0;
 
 struct Triangle {
     v0: vec3f,
@@ -1588,16 +1603,20 @@ fn trace_path(
                     in_uv[0] = vec2f(r_lu, r_lv);
                     in_w[0] = r_w;
                     var count = 1u;
-                    // UN seul tap pour l'instant : le temporel. Le tap
-                    // spatial (tap = 1, le code est prêt) a été mesuré à
-                    // +10 % : les chaînes de voisins se re-fusionnent
-                    // entre elles frame après frame — le réservoir du
-                    // voisin contient déjà NOS échantillons d'avant-hier,
-                    // et les poids MIS les comptent comme indépendants.
-                    // C'est le problème que les « duplication maps » de
-                    // ReSTIR PT Enhanced (I3D 2026) attaquent : le vrai
-                    // chantier de l'étage spatial, pas un réglage.
-                    for (var tap = 0u; tap < 1u; tap++) {
+                    // Le tap SPATIAL (un voisin au hasard de la page
+                    // d'hier) est DÉBRAYABLE (bit 2) et ÉTEINT par
+                    // défaut. Nu : +10 % — les chaînes de voisins se
+                    // re-fusionnent, comptées indépendantes alors que
+                    // GRIS exige des entrées indépendantes. Avec la
+                    // carte de duplication (ReSTIR PT Enhanced §5,
+                    // plafond adaptatif ci-dessous) : +5,2 % encore, et
+                    // collance ×1,4 — l'amortisseur ne suffit pas à
+                    // notre architecture. Prochaine piste mesurable : la
+                    // sélection RÉCIPROQUE de voisins (§3 du papier), qui
+                    // symétrise les paires au lieu de laisser les chaînes
+                    // boucler.
+                    let ntaps = select(1u, 2u, (u.restir & 4u) != 0u);
+                    for (var tap = 0u; tap < ntaps; tap++) {
                         var px2 = prev_px;
                         if tap == 1u {
                             // Le tap SPATIAL : un voisin dans un disque
@@ -1611,13 +1630,23 @@ fn trace_path(
                         {
                             continue;
                         }
-                        let idx = read_base + u32(px2.y) * u.size.x + u32(px2.x);
+                        let flat2 = u32(px2.y) * u.size.x + u32(px2.x);
+                        let idx = read_base + flat2;
                         let prev = reservoirs[idx];
                         let p_w = prev.d0.y;
                         // Confiance BORNÉE (20 frames, la valeur du
-                        // papier — le tap spatial rend la mémoire longue
-                        // fréquentable, il déloge ce qui s'incruste).
-                        let p_m = min(prev.d0.z, 20.0 * f32(MAX_RIS_CANDIDATES));
+                        // papier), et ADAPTATIVE : elle fond avec le taux
+                        // de copies mesuré autour de ce réservoir (carte
+                        // de duplication) — un échantillon déjà dupliqué
+                        // sur ses voisins ne doit plus peser comme s'il
+                        // était indépendant, c'est la boucle du +10 %.
+                        // D^0,1 : la réduction mord dès les premières
+                        // copies (α = 0,1 du papier), plancher 1 frame.
+                        // Sans tap spatial la carte n'est pas entretenue
+                        // (passe non lancée) : plafond plein.
+                        let dscore = select(0.0, dup_map[flat2], (u.restir & 4u) != 0u);
+                        let cap = mix(20.0, 1.0, pow(dscore, 0.1));
+                        let p_m = min(prev.d0.z, cap * f32(MAX_RIS_CANDIDATES));
                         let p_li = u32(prev.d0.w + 0.5);
                         if p_m <= 0.0 || p_w <= 0.0 || p_li >= u.light_count {
                             continue;
@@ -2181,4 +2210,52 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // elle-même. À 0.5, rien n'écrête ; le test re-multiplie par 2.
     let out = select(tonemap(mean), clamp(mean * 0.5, vec3f(0.0), vec3f(1.0)), u.furnace != 0u);
     textureStore(out_tex, vec2i(i32(gid.x), i32(gid.y)), vec4f(out, 1.0));
+}
+
+// La passe de DUPLICATION (avant le rendu) : pour chaque pixel de la
+// page d'HIER — celle que la fusion du jour va lire — compter les
+// voisins du 17×17 qui portent une COPIE de son échantillon (même lampe,
+// mêmes bits d'uv : la réutilisation copie l'échantillon tel quel).
+// Le score D ∈ [0,1] nourrit le plafond de confiance adaptatif de la
+// fusion : cCap = lerp(défaut, 1, D^0,1) — ReSTIR PT Enhanced, §5.
+// Sans copies (D = 0), la carte est inerte et le plafond reste plein.
+@compute @workgroup_size(8, 8)
+fn dedup_main(@builtin(global_invocation_id) gid: vec3u) {
+    if gid.x >= u.size.x || gid.y >= u.size.y {
+        return;
+    }
+    let pixel_index = gid.y * u.size.x + gid.x;
+    if (u.restir & 4u) == 0u {
+        dup_map[pixel_index] = 0.0;
+        return;
+    }
+    let npix = u.size.x * u.size.y;
+    let read_base = select(npix, 0u, (u.frame_index & 1u) == 1u);
+    let center = reservoirs[read_base + pixel_index];
+    if center.d0.y <= 0.0 || center.d0.z <= 0.0 {
+        dup_map[pixel_index] = 0.0;
+        return;
+    }
+    let key_uv = bitcast<u32>(center.d0.x);
+    let key_li = u32(center.d0.w + 0.5);
+    var copies = 0u;
+    for (var dy = -8; dy <= 8; dy++) {
+        for (var dx = -8; dx <= 8; dx++) {
+            if dx == 0 && dy == 0 {
+                continue;
+            }
+            let px = vec2i(i32(gid.x) + dx, i32(gid.y) + dy);
+            if px.x < 0 || px.y < 0 || px.x >= i32(u.size.x) || px.y >= i32(u.size.y) {
+                continue;
+            }
+            let r = reservoirs[read_base + u32(px.y) * u.size.x + u32(px.x)];
+            if r.d0.y > 0.0
+                && bitcast<u32>(r.d0.x) == key_uv
+                && u32(r.d0.w + 0.5) == key_li
+            {
+                copies++;
+            }
+        }
+    }
+    dup_map[pixel_index] = f32(copies) / 288.0;
 }

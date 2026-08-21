@@ -557,6 +557,9 @@ const ORACLE_MIN_CAPACITY: usize = 64;
 
 pub struct RayTracer {
     compute_pipeline: wgpu::ComputePipeline,
+    /// La passe de duplication ReSTIR (avant le rendu, quand le
+    /// temporel est actif).
+    dedup_pipeline: wgpu::ComputePipeline,
     blit_pipeline: wgpu::RenderPipeline,
     /// Blit avec tone mapping : pour la sortie HDR de DLSS.
     tonemap_blit_pipeline: wgpu::RenderPipeline,
@@ -589,6 +592,12 @@ pub struct RayTracer {
     /// tard. Éteint (défaut : tests, captures), tout se cuit sur place —
     /// une image = le monde complet, déterministe.
     pub async_chunks: bool,
+    /// Le tap SPATIAL de ReSTIR (bit 2 de l'uniform + passe de
+    /// duplication). ÉTEINT par défaut : mesuré à +5,2 % de biais même
+    /// avec la carte de duplication — il attend la sélection réciproque
+    /// de voisins (ReSTIR PT Enhanced §3). Le flag garde l'A/B à chaud
+    /// pour l'instrument.
+    pub restir_spatial: bool,
     /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
@@ -1412,6 +1421,19 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 24 : la carte de duplication (un score par pixel de la
+                // page d'hier — écrite par la passe dedup, lue par la
+                // fusion pour son plafond de confiance adaptatif).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 24,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1425,6 +1447,17 @@ impl RayTracer {
             layout: Some(&compute_pipeline_layout),
             module: &compute_shader,
             entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        // La passe de duplication ReSTIR : même module, même layout —
+        // elle lit la page d'hier des réservoirs et écrit la carte que
+        // la fusion du jour consulte pour son plafond adaptatif.
+        let dedup_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pipeline duplication ReSTIR"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("dedup_main"),
             compilation_options: Default::default(),
             cache: None,
         });
@@ -1539,6 +1572,7 @@ impl RayTracer {
 
         Self {
             compute_pipeline,
+            dedup_pipeline,
             blit_pipeline,
             tonemap_blit_pipeline,
             uniform_buffer,
@@ -1574,6 +1608,7 @@ impl RayTracer {
             debug_view: DebugView::Off,
             sun_enabled: false,
             restir_temporal: false,
+            restir_spatial: false,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,
@@ -1638,6 +1673,14 @@ impl RayTracer {
         let reservoir_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("réservoirs ReSTIR"),
             size: (width.max(1) as u64) * (height.max(1) as u64) * 2 * 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        // La carte de duplication : un score f32 par pixel, créé à zéro
+        // (carte inerte tant que la passe dedup n'a pas tourné).
+        let dup_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("carte de duplication ReSTIR"),
+            size: (width.max(1) as u64) * (height.max(1) as u64) * 4,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -1792,6 +1835,10 @@ impl RayTracer {
                 wgpu::BindGroupEntry {
                     binding: 23,
                     resource: reservoir_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 24,
+                    resource: dup_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -2570,7 +2617,7 @@ impl RayTracer {
             // a renuméroté les lampes — l'historique ment, qu'il soit
             // jeté.
             restir: if self.restir_temporal && self.samples_per_frame == 1 {
-                1 | ((residency_changed as u32) << 1)
+                1 | ((residency_changed as u32) << 1) | ((self.restir_spatial as u32) << 2)
             } else {
                 0
             },
@@ -2578,6 +2625,22 @@ impl RayTracer {
             _pad7: 0.0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        // Passe 0 (tap spatial actif) : la carte de duplication — elle
+        // lit la page d'hier des réservoirs, que la passe 1 lira aussi,
+        // et compte les copies d'échantillons entre voisins ; la fusion
+        // s'en sert pour fondre le plafond de confiance là où le tap
+        // spatial a essaimé. Sans tap spatial, rien n'essaime : la
+        // passe (≈ 2 Go/s de lectures) serait du gaspillage.
+        if (uniforms.restir & 4) != 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("passe duplication ReSTIR"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.dedup_pipeline);
+            pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
+            pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
 
         // Passe 1 : le calcul. Un groupe de 8×8 pixels par workgroup.
         {
