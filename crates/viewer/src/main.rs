@@ -531,9 +531,10 @@ impl State {
         let elapsed = self.last_report.elapsed();
         if elapsed.as_secs_f32() >= 0.5 {
             let ms = elapsed.as_secs_f32() * 1000.0 / self.frames as f32;
+            // Les raccourcis ne vivent plus ici (ils encombraient) —
+            // seuls les états NON par défaut se signalent.
             let mode = if self.raytracer.restir_temporal {
-                " (ZQSD : marcher, Maj : courir, Espace : sauter, \
-                 clic droit : caméra, molette : zoom, R : ReSTIR, Tab : vue, F1 : DLSS)"
+                ""
             } else {
                 " — ReSTIR OFF (R pour rallumer)"
             };
@@ -561,9 +562,14 @@ impl State {
                 (eye.x / engine::world::CHUNK_SIZE).floor() as i32,
                 (eye.z / engine::world::CHUNK_SIZE).floor() as i32,
             );
+            let cache = if self.raytracer.radiance_cache {
+                ""
+            } else {
+                " — cache OFF (C pour rallumer)"
+            };
             self.window.set_title(&format!(
                 "rayon — ({:.0}, {:.0}) chunk ({cx}, {cz}){view} — {ms:.1} ms/image \
-                 ({:.0} fps){dlss}{mode}",
+                 ({:.0} fps){dlss}{mode}{cache}",
                 eye.x,
                 eye.z,
                 1000.0 / ms

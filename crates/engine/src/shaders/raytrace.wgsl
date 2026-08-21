@@ -1553,19 +1553,33 @@ fn trace_path(
         //    lit jamais (le direct + ReSTIR y font le travail propre),
         //    mais il dépose.
         if cache_ok && p_spec < 0.5 && bounce >= 1u {
-            if bounce >= 2u {
-                let cached = cache_lookup(p, n);
-                if cached.w > 0.0 {
-                    radiance += throughput * cached.rgb;
-                    break;
-                }
-            }
+            // Le sommet s'inscrit au carnet AVANT toute terminaison :
+            // un chemin qui se termine dépose la valeur lue (la cellule
+            // s'auto-entretient — sans ça, une cellule mûre ne recevait
+            // plus rien, vieillissait et se faisait évincer, cycle sans
+            // fin), un chemin qui continue dépose ce qu'il aura vu.
             if cv_count < 2u {
                 cv_pos[cv_count] = p;
                 cv_nrm[cv_count] = n;
                 cv_thr[cv_count] = throughput;
                 cv_snap[cv_count] = radiance;
                 cv_count++;
+            }
+            // Terminer DÈS LE PREMIER rebond : tout l'éclairage indirect
+            // diffus vient du cache — au 2ᵉ rebond, la roulette russe
+            // avait déjà tué la plupart des chemins et le cache coûtait
+            // plus qu'il ne rapportait (+2,6 % de frame, mesuré). Mais
+            // 5 % des chemins IGNORENT le cache et tracent pour de
+            // vrai : sans eux, une cellule ne réapprendrait jamais (les
+            // terminaisons lui re-déposent sa propre valeur — un point
+            // fixe que seuls les chemins complets tirent vers le monde
+            // réel quand les lumières changent).
+            if rand(state) >= 0.05 {
+                let cached = cache_lookup(p, n);
+                if cached.w > 0.0 {
+                    radiance += throughput * cached.rgb;
+                    break;
+                }
             }
         }
 

@@ -987,6 +987,23 @@ fn dump_cache_ab() {
         rms(&on_a),
         100.0 * rms(&on_a) / rms(&off_a)
     );
+    // Le TEMPS : 200 frames au chrono, cache éteint puis allumé (cache
+    // déjà chaud — la chauffe est dans le warmup). Si la terminaison ne
+    // raccourcit presque rien — la roulette russe tue déjà la plupart
+    // des chemins avant le 2ᵉ rebond — ce chiffre le dira sans pitié.
+    let mut clock = |cache: bool| -> f64 {
+        let t0 = std::time::Instant::now();
+        let _ = render("cache-clock", 240, 200, cache);
+        t0.elapsed().as_secs_f64() / 440.0 * 1000.0
+    };
+    let ms_off = clock(false);
+    let ms_on = clock(true);
+    eprintln!(
+        "TEMPS par frame (chauffe+mesure, 440 frames) : sans {:.2} ms, avec {:.2} ms ({:+.1} %)",
+        ms_off,
+        ms_on,
+        100.0 * (ms_on - ms_off) / ms_off
+    );
     // La carte du biais : rouge = le cache invente, bleu = il perd.
     let mut heat = image::RgbImage::new(WIDTH, HEIGHT);
     for (i, px) in heat.pixels_mut().enumerate() {
