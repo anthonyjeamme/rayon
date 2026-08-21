@@ -551,6 +551,12 @@ fn dump_restir_ab() {
     };
 
     let truth = render("restir-truth", 0, 0, 300);
+    // Le TÉMOIN du plancher Monte-Carlo : une seconde moyenne 300 frames
+    // SANS réservoirs, sur des graines indépendantes (frames 300-599).
+    // L'écart local |témoin − vérité| dit ce que 300 frames laissent de
+    // bruit ; tout écart de la version ReSTIR AU-DELÀ est du biais LOCAL
+    // — celui qu'une moyenne globale cache (les ± s'annulent).
+    let off_avg2 = render("restir-off-avg2", 0, 301, 300);
     let on_avg = render("restir-on-avg", 30, 0, 300);
     let off_a = render("restir-off", 0, 30, 1);
     let off_b = render("restir-off-next", 0, 31, 1);
@@ -611,6 +617,41 @@ fn dump_restir_ab() {
         100.0 * (mean(&on_avg) - mean(&truth)) / mean(&truth),
         100 * masked / truth.len()
     );
+    // Le biais LOCAL : l'écart absolu par pixel, comparé au plancher du
+    // témoin. Moyenne et queue (p95) sur le masque — et une carte de
+    // chaleur pour VOIR où il se concentre (cases claires ? frontières
+    // du damier ?).
+    let local = |img: &[f64]| -> (f64, f64) {
+        let mut devs: Vec<f64> = truth
+            .iter()
+            .zip(img.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((t, x), _)| (x - t).abs() / t.max(1e-4))
+            .collect();
+        devs.sort_by(f64::total_cmp);
+        let mean_dev = devs.iter().sum::<f64>() / devs.len() as f64;
+        (mean_dev, devs[devs.len() * 95 / 100])
+    };
+    let (floor_mean, floor_p95) = local(&off_avg2);
+    let (on_mean, on_p95) = local(&on_avg);
+    eprintln!(
+        "biais LOCAL |Δ|/vérité (masqué) : témoin MC {:.1} % (p95 {:.1} %) — \
+         ReSTIR {:.1} % (p95 {:.1} %) — l'excès au-delà du témoin est du biais",
+        100.0 * floor_mean,
+        100.0 * floor_p95,
+        100.0 * on_mean,
+        100.0 * on_p95
+    );
+    let mut heat = image::RgbImage::new(WIDTH, HEIGHT);
+    for (i, px) in heat.pixels_mut().enumerate() {
+        let d = (on_avg[i] - truth[i]) / truth[i].max(1e-4);
+        // Rouge = ReSTIR invente, bleu = il perd ; gain ×4 (25 % = plein).
+        let r = (d.max(0.0) * 4.0 * 255.0).min(255.0) as u8;
+        let b = ((-d).max(0.0) * 4.0 * 255.0).min(255.0) as u8;
+        *px = image::Rgb([r, if mask[i] { 24 } else { 0 }, b]);
+    }
+    heat.save(dir.join("restir-bias-map.png")).unwrap();
     eprintln!(
         "bruit spatial HF à 1 spp : {:.1} % du nu ({:.5} vs {:.5})",
         100.0 * hf(&on_a) / hf(&off_a),
