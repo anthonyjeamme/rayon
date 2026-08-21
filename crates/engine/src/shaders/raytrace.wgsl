@@ -1504,6 +1504,40 @@ fn trace_path(
                     r_w = w_sum / r_s.p_hat;
                 }
                 var r_m = f32(m_candidates);
+                let restir_on = bounce == 0u && (u.restir & 1u) != 0u;
+                // L'historique ne s'applique qu'aux surfaces à dominante
+                // DIFFUSE. Sur un métal poli, la cible p̂ est une aiguille
+                // (le lobe GGX) : chaque pixel figerait SON point brillant
+                // — des paillettes stables, vues sur les pylônes — et
+                // « les lobes étroits limitent radicalement les voisins
+                // utiles » (ibid.). Tirage frais par frame.
+                let temporal = restir_on && p_spec < 0.5;
+                // VISIBILITY REUSE À LA NAISSANCE (Bitterli et al. 2020) :
+                // le candidat frais paie UN rayon d'ombre AVANT d'entrer
+                // en mémoire — occlus, son poids tombe à zéro et il ne
+                // gagnera ni la fusion ni la page de demain. Sans ça, un
+                // pixel dont la lampe dominante est masquée (mur derrière
+                // un pilier) élit cette lampe frame après frame : le point
+                // frais re-flotte SUR la lampe élue, mais si la LAMPE
+                // entière est invisible, le pixel reste noir toute sa
+                // mémoire — les points noirs collants des captures, que
+                // DLSS répand en plaques (collance 39 %, grain ×1,44 à
+                // travers DLSS, mesurés sonde spawn). Testé à la naissance,
+                // chaque échantillon ne paie sa visibilité qu'UNE fois :
+                // pas la rétroaction du kill à l'ombrage (+7,6 %, mesuré),
+                // où survivre k frames exigeait k rayons d'ombre gagnants.
+                // La mémoire converge alors vers la lampe secondaire qui
+                // VOIT le pixel, et l'éclairage se stabilise au bon
+                // niveau au lieu d'alterner noir incrusté / étincelle.
+                if temporal && r_s.p_hat > 0.0 && r_w > 0.0
+                    && occluded_within(
+                        p + n * SHADOW_BIAS,
+                        r_s.dir,
+                        r_s.dist - 2.0 * SHADOW_BIAS,
+                    )
+                {
+                    r_w = 0.0;
+                }
 
                 // RÉUTILISATION SPATIO-TEMPORELLE (ReSTIR, la recette
                 // complète de Wyman & Panteleev) : DEUX taps dans la page
@@ -1518,14 +1552,6 @@ fn trace_path(
                 // distance stockée). Des poids constants violaient la
                 // couverture (« ce voisin n'aurait jamais pu produire cet
                 // échantillon ») : −3,9 %, mesuré, avant de lire le papier.
-                let restir_on = bounce == 0u && (u.restir & 1u) != 0u;
-                // L'historique ne s'applique qu'aux surfaces à dominante
-                // DIFFUSE. Sur un métal poli, la cible p̂ est une aiguille
-                // (le lobe GGX) : chaque pixel figerait SON point brillant
-                // — des paillettes stables, vues sur les pylônes — et
-                // « les lobes étroits limitent radicalement les voisins
-                // utiles » (ibid.). Tirage frais par frame.
-                let temporal = restir_on && p_spec < 0.5;
                 if temporal && prev_px.x >= 0 && (u.restir & 2u) == 0u {
                     // La page d'hier commence à l'autre moitié du buffer.
                     let npix = u.size.x * u.size.y;
@@ -1654,16 +1680,14 @@ fn trace_path(
                     }
                 }
 
-                // Le rayon d'ombre, pour le seul survivant. Un échantillon
-                // occlus contribue zéro — mais son réservoir SURVIT tel
-                // quel : le « visibility reuse » (tuer le réservoir
-                // occlus) conditionne l'historique sur la visibilité sans
-                // renormaliser W, et c'est un vrai biais — mesuré ici à
-                // +7,6 % de luminance sur la moyenne convergée (l'ombre
-                // se paie deux fois nulle part). Sans le kill : −0,04 %,
-                // du bruit Monte-Carlo. La cible p̂ reste l'éclairage
-                // SANS ombre ; la visibilité reste un facteur payé au
-                // moment de briller, jamais mémorisé.
+                // Le rayon d'ombre, pour le seul survivant. Un gagnant
+                // occlus contribue zéro — mais ICI son réservoir survit
+                // tel quel : tuer à l'ombrage conditionne l'historique
+                // sur la visibilité à CHAQUE frame (survivre k frames =
+                // gagner k rayons d'ombre), et c'est un vrai biais —
+                // mesuré à +7,6 % de luminance (tuer W) et +6,1 % (tuer
+                // M) sur la moyenne convergée. La visibilité ne se paie
+                // qu'UNE fois par échantillon : à sa naissance, plus haut.
                 if r_s.p_hat > 0.0 && r_w > 0.0 {
                     var shade = r_s;
                     var shade_scale = r_w;
@@ -1698,13 +1722,9 @@ fn trace_path(
                         radiance += throughput * shade.contrib * shade_scale;
                     }
                     // Un gagnant occlus contribue zéro, et son réservoir
-                    // survit TEL QUEL. Toute punition liée à la
-                    // visibilité — tuer W (+7,6 %) ou tuer M (+6,1 %),
-                    // mesurés — conditionne l'historique sur l'ombre sans
-                    // renormaliser : c'est un biais. L'incrustation de
-                    // pixels noirs se traite par la mémoire COURTE
-                    // (le plafond de confiance, ci-dessus), pas par une
-                    // exécution sommaire.
+                    // survit TEL QUEL — l'échantillon a déjà payé sa
+                    // visibilité une fois, à sa naissance ; la re-payer
+                    // ici serait le biais mesuré (+7,6 % / +6,1 %).
                 }
                 // Même hors merge (surface spéculaire), on écrit le
                 // réservoir FRAIS : la page du jour ne garde jamais de

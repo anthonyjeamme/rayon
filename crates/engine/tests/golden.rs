@@ -856,6 +856,275 @@ fn dump_restir_dlss() {
 
 #[test]
 #[ignore]
+fn dump_restir_noir() {
+    // L'instrument des POINTS NOIRS COLLANTS. Observation d'Anthony
+    // (2026-08-21, DLSS coupé) : un nombre anormal de pixels NOIRS dans
+    // les zones éclairées, exactement là où le grain vit — et DLSS
+    // « répand » le problème. Hypothèse à chiffrer AVANT toute
+    // correction : le réservoir temporel élit une lampe OCCLUDÉE depuis
+    // ce pixel (p̂ ignore la visibilité par construction) et la
+    // réutilisation rend ce mauvais choix COLLANT — sans ReSTIR le
+    // pile-ou-face se rejoue chaque frame, avec ReSTIR il se fige.
+    // Trois chiffres tranchent :
+    //  1. DENSITÉ : la part de pixels noirs dans la zone éclairée,
+    //     avec et sans ReSTIR — même tirage en moyenne, ou pas ?
+    //  2. COLLANCE : P(noir à t+1 | noir à t). Pile-ou-face indépendant
+    //     → égale à la densité ; réservoir figé → proche de 1.
+    //  3. PERSISTANCE : la part de pixels noirs sur SIX frames d'affilée
+    //     (densité⁶ si indépendant, c.-à-d. quasi zéro).
+    // Carte : restir-noir-map.png, blanc = noir 6 frames de suite avec
+    // ReSTIR — à comparer aux zones granuleuses des captures.
+    // `cargo test -p engine --test golden -- --ignored dump_restir_noir --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    // La vue du SPAWN, recalculée par la formule exacte du viewer :
+    // caméra d'épaule derrière le personnage, orientation déduite de la
+    // caméra par défaut — le cadrage des captures d'Anthony.
+    let spawn = glam::Vec3::from(engine::raytracer::CHARACTER_SPAWN);
+    let base = Camera::default_orbit();
+    let dir0 = (base.target - base.eye).normalize();
+    let pitch = dir0.y.asin();
+    let look = glam::Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let head = spawn + glam::Vec3::new(0.0, 1.7, 0.0);
+    let mut eye = head - look * 4.5;
+    eye.y = eye.y.max(-0.85);
+    let camera = Camera {
+        eye,
+        target: head,
+        ..base
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    const PW: u32 = 1280;
+    const PH: u32 = 720;
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut render = |name: &str, restir: u32, warmup: u32, avg: u32| -> Vec<f64> {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            PW,
+            PH,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: restir,
+                warmup_frames: warmup,
+                average_frames: avg,
+                ..Default::default()
+            },
+        )
+        .expect("rendu hors écran");
+        image::RgbaImage::from_raw(PW, PH, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    // La vérité convergée (sans réservoirs) donne le masque « éclairé »
+    // et le niveau attendu de chaque pixel.
+    let truth = render("noir-truth", 0, 0, 300);
+    const FRAMES: usize = 6;
+    let mut offs: Vec<Vec<f64>> = Vec::new();
+    let mut ons: Vec<Vec<f64>> = Vec::new();
+    for i in 0..FRAMES as u32 {
+        offs.push(render(&format!("noir-off-{i}"), 0, 60 + i, 1));
+        ons.push(render(&format!("noir-on-{i}"), 60 + i, 0, 1));
+    }
+    // « Noir » : quasi rien à l'écran là où la vérité porte une vraie
+    // lumière — le pixel a payé son rayon d'ombre pour une lampe qui ne
+    // le voit pas (ou élu une lampe marginale).
+    let mask: Vec<bool> = truth.iter().map(|&t| t > 0.01).collect();
+    let masked = mask.iter().filter(|&&m| m).count().max(1);
+    let black = |v: &[f64]| -> Vec<bool> {
+        v.iter()
+            .zip(mask.iter())
+            .map(|(&l, &m)| m && l < 0.0015)
+            .collect()
+    };
+    let stats = |frames: &[Vec<f64>], label: &str| -> Vec<bool> {
+        let blacks: Vec<Vec<bool>> = frames.iter().map(|f| black(f)).collect();
+        let density = blacks
+            .iter()
+            .map(|b| b.iter().filter(|&&x| x).count())
+            .sum::<usize>() as f64
+            / (FRAMES * masked) as f64;
+        // Collance : sur les paires consécutives, part des noirs de t
+        // encore noirs à t+1.
+        let mut still = 0usize;
+        let mut total = 0usize;
+        let mut always: Vec<bool> = blacks[0].clone();
+        for t in 0..FRAMES - 1 {
+            for i in 0..blacks[t].len() {
+                if blacks[t][i] {
+                    total += 1;
+                    if blacks[t + 1][i] {
+                        still += 1;
+                    }
+                }
+            }
+        }
+        for b in &blacks[1..] {
+            for (a, &x) in always.iter_mut().zip(b.iter()) {
+                *a = *a && x;
+            }
+        }
+        let persistent = always.iter().filter(|&&x| x).count();
+        eprintln!(
+            "{label} — densité de noirs (zone éclairée) : {:.2} % — \
+             collance P(noir t+1 | noir t) : {:.1} % (indépendant ⇒ {:.2} %) — \
+             noirs {FRAMES} frames d'affilée : {:.2} % (indépendant ⇒ {:.4} %)",
+            100.0 * density,
+            100.0 * still as f64 / total.max(1) as f64,
+            100.0 * density,
+            100.0 * persistent as f64 / masked as f64,
+            100.0 * density.powi(FRAMES as i32)
+        );
+        always
+    };
+    let off_always = stats(&offs, "SANS ReSTIR");
+    let on_always = stats(&ons, "AVEC ReSTIR");
+    // La carte des noirs persistants (rouge = avec ReSTIR, vert = sans,
+    // sur la vérité assombrie) : elle doit dessiner les zones granuleuses
+    // des captures — mur derrière les piliers, bords de flaques.
+    let mut map = image::RgbaImage::new(PW, PH);
+    for (i, px) in map.pixels_mut().enumerate() {
+        let t = (truth[i].min(1.0).powf(1.0 / 2.4) * 100.0) as u8;
+        *px = image::Rgba([
+            if on_always[i] { 255 } else { t },
+            if off_always[i] { 255 } else { t },
+            t,
+            255,
+        ]);
+    }
+    map.save(dir.join("restir-noir-map.png")).unwrap();
+}
+
+#[test]
+#[ignore]
+fn dump_restir_noir_dlss() {
+    // La MÊME vue de spawn, mais À TRAVERS DLSS-RR : l'observation
+    // d'Anthony est que le grain est là à l'ouverture (ReSTIR ON par
+    // défaut) et que DLSS « répand » les points noirs en plaques. Le
+    // signal brut est comparable avec/sans ReSTIR (dump_restir_noir) ;
+    // si la sortie débruitée diverge, c'est la RÉPONSE DE DLSS au
+    // caractère du bruit (collance 39 % contre 33 %) qui fait le grain.
+    // `cargo test -p engine --test golden -- --ignored dump_restir_noir_dlss --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU DLSS");
+    let spawn = glam::Vec3::from(engine::raytracer::CHARACTER_SPAWN);
+    let base = Camera::default_orbit();
+    let dir0 = (base.target - base.eye).normalize();
+    let pitch = dir0.y.asin();
+    let look = glam::Vec3::new(0.0, pitch.sin(), -pitch.cos());
+    let head = spawn + glam::Vec3::new(0.0, 1.7, 0.0);
+    let mut eye = head - look * 4.5;
+    eye.y = eye.y.max(-0.85);
+    let camera = Camera {
+        eye,
+        target: head,
+        ..base
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    const PW: u32 = 1280;
+    const PH: u32 = 720;
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut render = |name: &str, restir: u32, warmup: u32| -> Vec<f64> {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            PW,
+            PH,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: restir,
+                warmup_frames: warmup,
+                dlss: true,
+                ..Default::default()
+            },
+        )
+        .expect("rendu DLSS hors écran");
+        image::RgbaImage::from_raw(PW, PH, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    let off_a = render("noir-dlss-off", 0, 60);
+    let off_b = render("noir-dlss-off-next", 0, 61);
+    let on_a = render("noir-dlss-on", 60, 0);
+    let on_b = render("noir-dlss-on-next", 61, 0);
+    let mask: Vec<bool> = off_a.iter().map(|&l| l > 0.01).collect();
+    let masked = mask.iter().filter(|&&m| m).count().max(1);
+    let hf = |v: &[f64]| {
+        let mut sum = 0.0;
+        let mut rel = 0.0;
+        let mut count = 0usize;
+        for y in 0..PH as usize {
+            for x in 1..PW as usize {
+                let i = y * PW as usize + x;
+                if mask[i] && mask[i - 1] {
+                    let d = (v[i] - v[i - 1]).abs();
+                    sum += d;
+                    rel += d / (0.5 * (v[i] + v[i - 1]) + 1e-3);
+                    count += 1;
+                }
+            }
+        }
+        (sum / count.max(1) as f64, rel / count.max(1) as f64)
+    };
+    let (off_abs, off_rel) = hf(&off_a);
+    let (on_abs, on_rel) = hf(&on_a);
+    eprintln!(
+        "SPAWN via DLSS-RR — GRAIN : absolu sans {:.5} avec {:.5} ({:.0} %) — \
+         RELATIF sans {:.4} avec {:.4} ({:.0} %)",
+        off_abs,
+        on_abs,
+        100.0 * on_abs / off_abs.max(1e-12),
+        off_rel,
+        on_rel,
+        100.0 * on_rel / off_rel.max(1e-12)
+    );
+    let flicker = |a: &[f64], b: &[f64]| {
+        a.iter()
+            .zip(b.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((x, y), _)| (x - y).abs())
+            .sum::<f64>()
+            / masked as f64
+    };
+    eprintln!(
+        "PAPILLOTEMENT : sans {:.5}, avec {:.5} ({:.0} %)",
+        flicker(&off_a, &off_b),
+        flicker(&on_a, &on_b),
+        100.0 * flicker(&on_a, &on_b) / flicker(&off_a, &off_b).max(1e-12)
+    );
+}
+
+#[test]
+#[ignore]
 fn dump_hw_sw_pair() {
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();
