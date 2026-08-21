@@ -170,6 +170,11 @@ fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let adapter_limits = adapter.limits();
     wgpu::Limits {
         max_storage_textures_per_shader_stage: 8,
+        // Les réservoirs ReSTIR (32 octets × 2 pages par pixel) crèvent
+        // les 128 Mo par binding de WebGPU en natif 2560×1417 — on prend
+        // ce que la carte offre vraiment.
+        max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
+        max_buffer_size: adapter_limits.max_buffer_size,
         max_blas_geometry_count: adapter_limits.max_blas_geometry_count,
         max_blas_primitive_count: adapter_limits.max_blas_primitive_count,
         max_tlas_instance_count: adapter_limits.max_tlas_instance_count,

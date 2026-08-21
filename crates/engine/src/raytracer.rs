@@ -1628,15 +1628,16 @@ impl RayTracer {
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
-        // Les réservoirs ReSTIR : deux pages ping-pong (16 octets par
-        // pixel et par page — un vec4f, le natif 2560×1417 doit tenir
-        // sous la limite de binding de 128 Mo). Créés à zéro par wgpu :
-        // M = 0 partout, la première fusion temporelle n'a naturellement
-        // pas d'historique — le redimensionnement remet donc aussi
-        // l'historique à neuf.
+        // Les réservoirs ReSTIR : deux pages ping-pong, 32 octets par
+        // pixel et par page (l'échantillon + la normale et la distance
+        // pour les heuristiques de similarité — le device demande les
+        // vraies limites de la carte, les 128 Mo de WebGPU ne bornent
+        // plus). Créés à zéro par wgpu : M = 0 partout, la première
+        // fusion n'a naturellement pas d'historique — le
+        // redimensionnement remet donc aussi l'historique à neuf.
         let reservoir_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("réservoirs ReSTIR"),
-            size: (width.max(1) as u64) * (height.max(1) as u64) * 2 * 16,
+            size: (width.max(1) as u64) * (height.max(1) as u64) * 2 * 32,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });

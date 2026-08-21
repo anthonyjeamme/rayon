@@ -76,14 +76,25 @@ struct RtUniforms {
 // Le RÉSERVOIR d'un pixel (ReSTIR) : l'échantillon de lampe retenu la
 // frame d'avant, et de quoi le remettre en jeu. Deux pages ping-pong
 // dans le même buffer (parité du numéro de frame) : on lit celle d'hier,
-// on écrit celle d'aujourd'hui. UN vec4f par réservoir — 32 octets
-// dépassaient la limite de binding (128 Mo) au banc natif 2560×1417 :
-//   x = (u, v) du point sur le panneau, empaquetés en 2×16 bits
-//       (précision ~1/65535 : des microns sur une lanterne) ;
-//   y = W, le poids de contribution ;
-//   z = M, la CONFIANCE (combien de candidats ce réservoir résume) ;
-//   w = l'index de la lampe.
-@group(0) @binding(23) var<storage, read_write> reservoirs: array<vec4f>;
+// on écrit celle d'aujourd'hui.
+//   d0.x = (u, v) du point sur le panneau, empaquetés en 2×16 bits
+//          (précision ~1/65535 : des microns sur une lanterne) ;
+//   d0.y = W, le poids de contribution ;
+//   d0.z = M, la CONFIANCE (combien de candidats ce réservoir résume) ;
+//   d0.w = l'index de la lampe ;
+//   d1   = la normale et la distance caméra du point d'ombrage — les
+//          HEURISTIQUES DE SIMILARITÉ du tap spatial (et la validation
+//          du temporel aux désocclusions) en ont besoin.
+struct Reservoir {
+    d0: vec4f,
+    d1: vec4f,
+}
+@group(0) @binding(23) var<storage, read_write> reservoirs: array<Reservoir>;
+
+// Le rayon du tap SPATIAL, en pixels de rendu. Le papier de production
+// (Wyman & Panteleev, HPG 2021) utilise 30 px à plus haute résolution ;
+// notre rendu DLSS est plus petit.
+const RESTIR_SPATIAL_RADIUS: f32 = 16.0;
 
 struct Triangle {
     v0: vec3f,
@@ -1115,8 +1126,9 @@ fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
 // rd0 — le retracer doublait le rayon le plus coûteux de la frame pour
 // retrouver le même impact au bit près.
 // `res_write` : l'emplacement du réservoir de CE pixel dans la page du
-// jour ; `res_read` : celui d'hier, reprojeté par le motion vector
-// (négatif = pas d'historique). Ne servent qu'au premier rebond, et
+// jour ; `prev_px` : le pixel d'hier, reprojeté par le motion vector
+// ((-1,-1) = pas d'historique) — le tap temporel le lit tel quel, le
+// tap spatial pioche autour. Ne servent qu'au premier rebond, et
 // seulement quand la réutilisation temporelle est active.
 fn trace_path(
     ro_in: vec3f,
@@ -1125,7 +1137,7 @@ fn trace_path(
     first: Hit,
     first_valid: bool,
     res_write: u32,
-    res_read: i32,
+    prev_px: vec2i,
 ) -> vec3f {
     var ro = ro_in;
     var rd = rd_in;
@@ -1468,58 +1480,70 @@ fn trace_path(
                 }
                 var r_m = f32(m_candidates);
 
-                // RÉUTILISATION TEMPORELLE (ReSTIR) : le réservoir que ce
-                // point de surface avait HIER (reprojeté par le motion
-                // vector) se rejoue au point d'AUJOURD'HUI, et les deux
-                // fusionnent — pondérés par leur confiance M. L'historique
-                // résume jusqu'à 20 frames de candidats : M efficace ×120
-                // sans payer un seul candidat de plus. La fusion à
-                // confiance constante est LÉGÈREMENT biaisée aux
-                // désocclusions (l'ombre d'hier assombrit un bord frais
-                // une frame) — le prix standard, que le débruiteur lisse.
+                // RÉUTILISATION TEMPORELLE (ReSTIR) : le réservoir que
+                // ce point avait hier (reprojeté par le motion vector) se
+                // rejoue au point d'aujourd'hui et fusionne, pondéré par
+                // sa confiance M. Le remède au bruit FIGÉ (que DLSS prend
+                // pour du signal) est connu — un tap SPATIAL en « filtre
+                // stochastique » (Wyman & Panteleev, HPG 2021) — mais il
+                // exige leurs poids MIS par paires, évalués au point du
+                // voisin : la version naïve à poids de confiance a été
+                // MESURÉE ici à −3,9 % (assombrissement) et retirée. Le
+                // tap spatial attend ce chantier ; d'ici là le temporel
+                // reste derrière son flag, mémoire courte.
                 let restir_on = bounce == 0u && (u.restir & 1u) != 0u;
                 // L'historique ne s'applique qu'aux surfaces à dominante
                 // DIFFUSE. Sur un métal poli, la cible p̂ est une aiguille
                 // (le lobe GGX) : chaque pixel fige SON point brillant sur
-                // la lampe et le garde 20 frames — des paillettes STABLES
-                // que le débruiteur prend pour du signal (vu sur les
-                // pylônes d'acier). Le spéculaire net reste donc au tirage
-                // frais par frame — un bruit qui flotte, que DLSS fond.
+                // la lampe — des paillettes STABLES (vu sur les pylônes
+                // d'acier), et « les lobes étroits limitent radicalement
+                // les voisins utiles » (ibid.). Tirage frais par frame.
                 let temporal = restir_on && p_spec < 0.5;
-                if temporal && res_read >= 0 && (u.restir & 2u) == 0u {
-                    let prev = reservoirs[u32(res_read)];
-                    let p_uv = unpack2x16unorm(bitcast<u32>(prev.x));
-                    let p_li = u32(prev.w + 0.5);
-                    let p_w = prev.y;
-                    // Confiance BORNÉE, et COURTE : ~4 frames de mémoire.
-                    // Sans plafond l'historique écraserait chaque frame
-                    // fraîche pour toujours ; trop long, un gagnant
-                    // OCCLUS (p̂ ignore l'ombre) incruste un pixel noir
-                    // au milieu d'une flaque de lumière pendant toute sa
-                    // mémoire — un poivre-et-sel STABLE que le débruiteur
-                    // prend pour du signal. Mesuré à ×20 sur les sols
-                    // éclairés ; ×4 le ramène sous ce que DLSS-RR fond.
-                    let p_m = min(prev.z, 4.0 * f32(MAX_RIS_CANDIDATES));
-                    if p_m > 0.0 && p_w > 0.0 && p_li < u.light_count {
+                if temporal && prev_px.x >= 0 && (u.restir & 2u) == 0u {
+                    // La page d'hier commence à l'autre moitié du buffer.
+                    let npix = u.size.x * u.size.y;
+                    let read_base = select(npix, 0u, (u.frame_index & 1u) == 1u);
+                    // La fusion en FLUX : le frais d'abord (son poids est
+                    // p̂ × W × M), puis le tap temporel s'il est accepté.
+                    var w_merge = r_s.p_hat * r_w * r_m;
+                    let idx = read_base + u32(prev_px.y) * u.size.x + u32(prev_px.x);
+                    let prev = reservoirs[idx];
+                    let p_uv = unpack2x16unorm(bitcast<u32>(prev.d0.x));
+                    let p_w = prev.d0.y;
+                    // Confiance BORNÉE, et COURTE (~4 frames) : sans
+                    // plafond l'historique écraserait chaque frame
+                    // fraîche ; trop long, un gagnant occlus incruste un
+                    // pixel noir toute sa mémoire (p̂ ignore l'ombre).
+                    let p_m = min(prev.d0.z, 4.0 * f32(MAX_RIS_CANDIDATES));
+                    let p_li = u32(prev.d0.w + 0.5);
+                    // Les HEURISTIQUES DE SIMILARITÉ (production) : même
+                    // orientation (~25°) et même profondeur (±10 %), lues
+                    // dans le réservoir — elles valident la reprojection
+                    // aux DÉSOCCLUSIONS : un historique venu d'une autre
+                    // surface est écarté au lieu d'être rejoué. Écarter
+                    // sur les attributs du POINT (pas sur l'échantillon)
+                    // ne biaise pas.
+                    if p_m > 0.0 && p_w > 0.0 && p_li < u.light_count
+                        && dot(n, prev.d1.xyz) >= 0.906
+                        && abs(prev.d1.w - hit.t) <= 0.1 * hit.t
+                    {
                         let s_prev = eval_light_sample(sp, p_li, p_uv.x, p_uv.y);
                         if s_prev.p_hat > 0.0 {
-                            // Fusion : chaque réservoir pèse
-                            // p̂ × W × M ; le gagnant emporte l'échantillon,
-                            // les confiances s'additionnent.
-                            let w_cur = r_s.p_hat * r_w * r_m;
                             let w_prev = s_prev.p_hat * p_w * p_m;
-                            let w_total = w_cur + w_prev;
-                            if w_total > 0.0 && rand(state) * w_total < w_prev {
+                            w_merge += w_prev;
+                            r_m += p_m;
+                            if rand(state) * w_merge < w_prev {
                                 r_li = p_li;
                                 r_lu = p_uv.x;
                                 r_lv = p_uv.y;
                                 r_s = s_prev;
                             }
-                            r_m = r_m + p_m;
-                            if r_s.p_hat > 0.0 {
-                                r_w = w_total / (r_m * r_s.p_hat);
-                            }
                         }
+                    }
+                    if r_s.p_hat > 0.0 && r_m > 0.0 {
+                        r_w = w_merge / (r_m * r_s.p_hat);
+                    } else {
+                        r_w = 0.0;
                     }
                 }
 
@@ -1552,13 +1576,18 @@ fn trace_path(
                 }
                 // Même hors merge (surface spéculaire), on écrit le
                 // réservoir FRAIS : la page du jour ne garde jamais de
-                // données périmées pour le pixel voisin de demain.
+                // données périmées pour le pixel voisin de demain. La
+                // normale et la distance partent avec — les heuristiques
+                // de similarité de demain jugeront sur pièces.
                 if restir_on {
-                    reservoirs[res_write] = vec4f(
-                        bitcast<f32>(pack2x16unorm(vec2f(r_lu, r_lv))),
-                        r_w,
-                        r_m,
-                        f32(r_li),
+                    reservoirs[res_write] = Reservoir(
+                        vec4f(
+                            bitcast<f32>(pack2x16unorm(vec2f(r_lu, r_lv))),
+                            r_w,
+                            r_m,
+                            f32(r_li),
+                        ),
+                        vec4f(n, hit.t),
                     );
                 }
             }
@@ -1849,13 +1878,12 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let npix = u.size.x * u.size.y;
     let parity = u.frame_index & 1u;
     let res_write = select(pixel_index, pixel_index + npix, parity == 1u);
-    var res_read = -1;
+    var prev_px = vec2i(-1, -1);
     if (u.restir & 1u) != 0u {
         let prev_f = vec2f(f32(gid.x) + 0.5, f32(gid.y) + 0.5) + mv;
         let pxp = vec2i(floor(prev_f));
         if pxp.x >= 0 && pxp.y >= 0 && pxp.x < i32(u.size.x) && pxp.y < i32(u.size.y) {
-            let idx = u32(pxp.y) * u.size.x + u32(pxp.x);
-            res_read = i32(select(idx + npix, idx, parity == 1u));
+            prev_px = pxp;
         }
     }
 
@@ -1874,8 +1902,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
         let rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
         // Seul le premier échantillon touche le réservoir (en temps réel
-        // il n'y en a qu'un ; en accumulation le flag est éteint).
-        let read = select(-1, res_read, s == 0u);
+        // il n'y en a qu'un).
+        let read = select(vec2i(-1, -1), prev_px, s == 0u);
         sample_sum += trace_path(u.eye, rd, &state, prim, u.jitter_fixed == 1u, res_write, read);
     }
 
