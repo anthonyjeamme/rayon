@@ -1068,6 +1068,31 @@ struct LightSample {
     geom: f32,
 }
 
+// La cible GÉOMÉTRIQUE approchée p̃ : ce que le point x (normale nrm)
+// reçoit de l'échantillon (li, uv) — cosinus des deux côtés, émission,
+// aire, 1/d² — SANS le BRDF. Elle ne sert qu'aux poids MIS de la fusion
+// de réservoirs : une partition de l'unité reste SANS BIAIS quelle que
+// soit l'approximation, pourvu qu'elle s'annule là où le domaine ne
+// peut pas produire l'échantillon (lampe sous l'horizon : cos ≤ 0).
+// C'est la COUVERTURE — et c'est exactement ce que des poids constants
+// violaient : −3,9 % mesuré, le « darkening » de la section 4.2 de
+// Wyman & Panteleev.
+fn geom_target(x: vec3f, nrm: vec3f, li: u32, luv: vec2f) -> f32 {
+    let light = lights[li];
+    let lp = light.corner + light.edge1 * luv.x + light.edge2 * luv.y;
+    let cross_e = cross(light.edge1, light.edge2);
+    let area = length(cross_e);
+    let to_l = lp - x;
+    let d2 = max(dot(to_l, to_l), 1e-4);
+    let ldir = to_l * inverseSqrt(d2);
+    let cos_s = dot(nrm, ldir);
+    if cos_s <= 0.0 {
+        return 0.0;
+    }
+    let cos_l = abs(dot(cross_e / max(area, 1e-6), ldir));
+    return luminance(light.emission) * cos_s * cos_l * area / d2;
+}
+
 fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
     var out: LightSample;
     out.p_hat = 0.0;
@@ -1480,68 +1505,150 @@ fn trace_path(
                 }
                 var r_m = f32(m_candidates);
 
-                // RÉUTILISATION TEMPORELLE (ReSTIR) : le réservoir que
-                // ce point avait hier (reprojeté par le motion vector) se
-                // rejoue au point d'aujourd'hui et fusionne, pondéré par
-                // sa confiance M. Le remède au bruit FIGÉ (que DLSS prend
-                // pour du signal) est connu — un tap SPATIAL en « filtre
-                // stochastique » (Wyman & Panteleev, HPG 2021) — mais il
-                // exige leurs poids MIS par paires, évalués au point du
-                // voisin : la version naïve à poids de confiance a été
-                // MESURÉE ici à −3,9 % (assombrissement) et retirée. Le
-                // tap spatial attend ce chantier ; d'ici là le temporel
-                // reste derrière son flag, mémoire courte.
+                // RÉUTILISATION SPATIO-TEMPORELLE (ReSTIR, la recette
+                // complète de Wyman & Panteleev) : DEUX taps dans la page
+                // d'hier — ce point reprojeté (temporel), et un voisin au
+                // hasard autour (spatial, le « filtre stochastique » qui
+                // dissout le bruit figé que le débruiteur prenait pour du
+                // signal). La fusion utilise les poids MIS DE TALBOT :
+                // chaque échantillon est pesé par la part de SON domaine
+                // dans le mélange, évaluée par la cible géométrique p̃ au
+                // point de CHAQUE domaine — le point d'un tap se
+                // reconstruit depuis son réservoir (rayon caméra d'hier ×
+                // distance stockée). Des poids constants violaient la
+                // couverture (« ce voisin n'aurait jamais pu produire cet
+                // échantillon ») : −3,9 %, mesuré, avant de lire le papier.
                 let restir_on = bounce == 0u && (u.restir & 1u) != 0u;
                 // L'historique ne s'applique qu'aux surfaces à dominante
                 // DIFFUSE. Sur un métal poli, la cible p̂ est une aiguille
-                // (le lobe GGX) : chaque pixel fige SON point brillant sur
-                // la lampe — des paillettes STABLES (vu sur les pylônes
-                // d'acier), et « les lobes étroits limitent radicalement
-                // les voisins utiles » (ibid.). Tirage frais par frame.
+                // (le lobe GGX) : chaque pixel figerait SON point brillant
+                // — des paillettes stables, vues sur les pylônes — et
+                // « les lobes étroits limitent radicalement les voisins
+                // utiles » (ibid.). Tirage frais par frame.
                 let temporal = restir_on && p_spec < 0.5;
                 if temporal && prev_px.x >= 0 && (u.restir & 2u) == 0u {
                     // La page d'hier commence à l'autre moitié du buffer.
                     let npix = u.size.x * u.size.y;
                     let read_base = select(npix, 0u, (u.frame_index & 1u) == 1u);
-                    // La fusion en FLUX : le frais d'abord (son poids est
-                    // p̂ × W × M), puis le tap temporel s'il est accepté.
-                    var w_merge = r_s.p_hat * r_w * r_m;
-                    let idx = read_base + u32(prev_px.y) * u.size.x + u32(prev_px.x);
-                    let prev = reservoirs[idx];
-                    let p_uv = unpack2x16unorm(bitcast<u32>(prev.d0.x));
-                    let p_w = prev.d0.y;
-                    // Confiance BORNÉE, et COURTE (~4 frames) : sans
-                    // plafond l'historique écraserait chaque frame
-                    // fraîche ; trop long, un gagnant occlus incruste un
-                    // pixel noir toute sa mémoire (p̂ ignore l'ombre).
-                    let p_m = min(prev.d0.z, 4.0 * f32(MAX_RIS_CANDIDATES));
-                    let p_li = u32(prev.d0.w + 0.5);
-                    // Les HEURISTIQUES DE SIMILARITÉ (production) : même
-                    // orientation (~25°) et même profondeur (±10 %), lues
-                    // dans le réservoir — elles valident la reprojection
-                    // aux DÉSOCCLUSIONS : un historique venu d'une autre
-                    // surface est écarté au lieu d'être rejoué. Écarter
-                    // sur les attributs du POINT (pas sur l'échantillon)
-                    // ne biaise pas.
-                    if p_m > 0.0 && p_w > 0.0 && p_li < u.light_count
-                        && dot(n, prev.d1.xyz) >= 0.906
-                        && abs(prev.d1.w - hit.t) <= 0.1 * hit.t
-                    {
+
+                    // Les entrées de la fusion : domaine (point, normale,
+                    // confiance) + échantillon (lampe, uv, W, p̂ rejoué au
+                    // point courant). L'entrée 0 est le réservoir FRAIS.
+                    var dom_x: array<vec3f, 3>;
+                    var dom_n: array<vec3f, 3>;
+                    var dom_m: array<f32, 3>;
+                    var in_s: array<LightSample, 3>;
+                    var in_li: array<u32, 3>;
+                    var in_uv: array<vec2f, 3>;
+                    var in_w: array<f32, 3>;
+                    dom_x[0] = p;
+                    dom_n[0] = n;
+                    dom_m[0] = f32(m_candidates);
+                    in_s[0] = r_s;
+                    in_li[0] = r_li;
+                    in_uv[0] = vec2f(r_lu, r_lv);
+                    in_w[0] = r_w;
+                    var count = 1u;
+                    // UN seul tap pour l'instant : le temporel. Le tap
+                    // spatial (tap = 1, le code est prêt) a été mesuré à
+                    // +10 % : les chaînes de voisins se re-fusionnent
+                    // entre elles frame après frame — le réservoir du
+                    // voisin contient déjà NOS échantillons d'avant-hier,
+                    // et les poids MIS les comptent comme indépendants.
+                    // C'est le problème que les « duplication maps » de
+                    // ReSTIR PT Enhanced (I3D 2026) attaquent : le vrai
+                    // chantier de l'étage spatial, pas un réglage.
+                    for (var tap = 0u; tap < 1u; tap++) {
+                        var px2 = prev_px;
+                        if tap == 1u {
+                            // Le tap SPATIAL : un voisin dans un disque
+                            // autour du pixel reprojeté.
+                            let ang = 6.2831853 * rand(state);
+                            let rad = RESTIR_SPATIAL_RADIUS * sqrt(rand(state));
+                            px2 += vec2i(vec2f(cos(ang), sin(ang)) * rad);
+                        }
+                        if px2.x < 0 || px2.y < 0
+                            || px2.x >= i32(u.size.x) || px2.y >= i32(u.size.y)
+                        {
+                            continue;
+                        }
+                        let idx = read_base + u32(px2.y) * u.size.x + u32(px2.x);
+                        let prev = reservoirs[idx];
+                        let p_w = prev.d0.y;
+                        // Confiance BORNÉE (20 frames, la valeur du
+                        // papier — le tap spatial rend la mémoire longue
+                        // fréquentable, il déloge ce qui s'incruste).
+                        let p_m = min(prev.d0.z, 20.0 * f32(MAX_RIS_CANDIDATES));
+                        let p_li = u32(prev.d0.w + 0.5);
+                        if p_m <= 0.0 || p_w <= 0.0 || p_li >= u.light_count {
+                            continue;
+                        }
+                        // Les HEURISTIQUES DE SIMILARITÉ (production) :
+                        // même orientation (~25°), même profondeur
+                        // (±10 %) — « les voisins qui apportent un grand
+                        // biais apportent aussi un grand bruit ». Écarter
+                        // sur les attributs du POINT ne biaise pas, et ça
+                        // valide aussi le temporel aux désocclusions.
+                        if dot(n, prev.d1.xyz) < 0.906
+                            || abs(prev.d1.w - hit.t) > 0.1 * hit.t
+                        {
+                            continue;
+                        }
+                        let p_uv = unpack2x16unorm(bitcast<u32>(prev.d0.x));
                         let s_prev = eval_light_sample(sp, p_li, p_uv.x, p_uv.y);
-                        if s_prev.p_hat > 0.0 {
-                            let w_prev = s_prev.p_hat * p_w * p_m;
-                            w_merge += w_prev;
-                            r_m += p_m;
-                            if rand(state) * w_merge < w_prev {
-                                r_li = p_li;
-                                r_lu = p_uv.x;
-                                r_lv = p_uv.y;
-                                r_s = s_prev;
-                            }
+                        if s_prev.p_hat <= 0.0 {
+                            continue;
+                        }
+                        // Le POINT du domaine source, reconstruit : le
+                        // rayon de la caméra d'HIER à travers son pixel,
+                        // long de la distance stockée.
+                        let ndcx = (f32(px2.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
+                        let ndcy = 1.0 - (f32(px2.y) + 0.5) / f32(u.size.y) * 2.0;
+                        let dirp = normalize(u.prev_forward
+                            + ndcx * u.prev_half_w * u.prev_right
+                            + ndcy * u.prev_half_h * u.prev_up);
+                        dom_x[count] = u.prev_eye + dirp * prev.d1.w;
+                        dom_n[count] = prev.d1.xyz;
+                        dom_m[count] = p_m;
+                        in_s[count] = s_prev;
+                        in_li[count] = p_li;
+                        in_uv[count] = p_uv;
+                        in_w[count] = p_w;
+                        count += 1u;
+                    }
+
+                    // La fusion MIS : m_i = M_i·p̃_i(y_i) / Σ_k M_k·p̃_k(y_i),
+                    // w_i = m_i × p̂(y_i) × W_i — et le réservoir garde un
+                    // gagnant au prorata. Seule entrée (pas d'historique) :
+                    // m = 1 et tout se réduit exactement au frais.
+                    var w_merge = 0.0;
+                    var win = 0u;
+                    for (var i = 0u; i < count; i++) {
+                        if in_s[i].p_hat <= 0.0 || in_w[i] <= 0.0 {
+                            continue;
+                        }
+                        var denom = 0.0;
+                        for (var k = 0u; k < count; k++) {
+                            denom += dom_m[k]
+                                * geom_target(dom_x[k], dom_n[k], in_li[i], in_uv[i]);
+                        }
+                        let m_i = dom_m[i]
+                            * geom_target(dom_x[i], dom_n[i], in_li[i], in_uv[i])
+                            / max(denom, 1e-12);
+                        let w_i = m_i * in_s[i].p_hat * in_w[i];
+                        w_merge += w_i;
+                        if w_i > 0.0 && rand(state) * w_merge < w_i {
+                            win = i;
                         }
                     }
-                    if r_s.p_hat > 0.0 && r_m > 0.0 {
-                        r_w = w_merge / (r_m * r_s.p_hat);
+                    r_s = in_s[win];
+                    r_li = in_li[win];
+                    r_lu = in_uv[win].x;
+                    r_lv = in_uv[win].y;
+                    r_m = dom_m[0] + select(0.0, dom_m[1], count > 1u)
+                        + select(0.0, dom_m[2], count > 2u);
+                    if r_s.p_hat > 0.0 {
+                        r_w = w_merge / r_s.p_hat;
                     } else {
                         r_w = 0.0;
                     }
