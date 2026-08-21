@@ -307,11 +307,14 @@ impl State {
         // Les chunks se cuisent en arrière-plan : la frontière de chunk
         // ne fige plus la frame (les tests, eux, restent bloquants).
         raytracer.async_chunks = true;
-        // ReSTIR temporel : ÉTEINT par défaut. Verdict de l'A/B à
-        // l'écran : même avec 4 frames de mémoire, le bruit des
-        // réservoirs « colle » — et DLSS-RR ne fond que le bruit qui
-        // flotte, le sol devenait granuleux. Il reviendra quand l'étage
-        // SPATIAL décorrélera les voisins (touche R pour l'A/B).
+        // ReSTIR temporel : ALLUMÉ par défaut depuis l'ombrage à point
+        // frais. Le verdict d'Anthony à l'œil (A/B touche R, avec et
+        // sans DLSS) : moins de bruit sur les zones éclairées, identique
+        // ailleurs — jamais pire. Le grain RESTANT vit dans les
+        // PÉNOMBRES (zones stables en monde : le rayon d'ombre y est un
+        // pile-ou-face que l'échantillonnage de lampes ne peut pas
+        // aider, avec ou sans ReSTIR) : un chantier distinct.
+        raytracer.restir_temporal = true;
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(
