@@ -22,7 +22,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::{DebugView, DlssMode, RayTracer};
+use engine::raytracer::{DebugView, DlssMode, Gait, RayTracer};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -109,12 +109,16 @@ struct State {
     paused: bool,
     /// Mode DLSS demandé (touche D pour cycler Off → SR → RR).
     dlss_wanted: DlssMode,
-    // La caméra libre : touches physiques ZQSD/WASD enfoncées, regard à
-    // la souris (bouton droit maintenu), orientation en yaw/pitch.
+    // Le PERSONNAGE contrôlé : ZQSD le pousse dans le plan de la caméra,
+    // Maj le fait courir ; il se tourne vers là où il va. La caméra
+    // orbite autour de lui (souris, bouton droit ; molette : distance).
     pressed: HashSet<KeyCode>,
     looking: bool,
     yaw: f32,
     pitch: f32,
+    char_pos: glam::Vec3,
+    char_yaw: f32,
+    cam_dist: f32,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
     frames: u32,
@@ -166,13 +170,27 @@ impl ApplicationHandler for App {
                 state.looking = button_state == ElementState::Pressed;
                 state.window.set_cursor_visible(!state.looking);
             }
+            // La molette : la distance de la caméra au personnage.
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(_, y) => y,
+                    winit::event::MouseScrollDelta::PixelDelta(p) => p.y as f32 / 60.0,
+                };
+                state.cam_dist = (state.cam_dist * (1.0 - scroll * 0.12)).clamp(1.8, 12.0);
+            }
             // Le déplacement : touches PHYSIQUES (ZQSD sur un clavier
-            // français, WASD ailleurs — même position, winit s'en charge).
+            // français, WASD ailleurs — même position, winit s'en charge),
+            // plus Maj (la course).
             WindowEvent::KeyboardInput { event, .. }
                 if matches!(
                     event.physical_key,
                     PhysicalKey::Code(
-                        KeyCode::KeyW | KeyCode::KeyA | KeyCode::KeyS | KeyCode::KeyD
+                        KeyCode::KeyW
+                            | KeyCode::KeyA
+                            | KeyCode::KeyS
+                            | KeyCode::KeyD
+                            | KeyCode::ShiftLeft
+                            | KeyCode::ShiftRight
                     )
                 ) =>
             {
@@ -300,6 +318,9 @@ impl State {
             looking: false,
             yaw,
             pitch,
+            char_pos: glam::Vec3::from(engine::raytracer::CHARACTER_SPAWN),
+            char_yaw: 0.0,
+            cam_dist: 4.5,
             last_frame: std::time::Instant::now(),
             frames: 0,
             last_report: std::time::Instant::now(),
@@ -358,29 +379,71 @@ impl State {
         if !self.paused {
             self.anim_time += dt;
 
-            // La caméra libre : l'orientation vient du yaw/pitch (souris),
-            // le déplacement des touches — dans le plan du regard.
-            let forward = glam::Vec3::new(
+            // LE PERSONNAGE : les touches le poussent dans le plan de la
+            // caméra (l'avant, c'est là où on regarde), Maj le fait
+            // courir, et il se TOURNE vers là où il va — en douceur.
+            let cam_fwd = glam::Vec3::new(self.yaw.sin(), 0.0, -self.yaw.cos());
+            let cam_right = glam::Vec3::new(-cam_fwd.z, 0.0, cam_fwd.x);
+            let mut movement = glam::Vec3::ZERO;
+            if self.pressed.contains(&KeyCode::KeyW) {
+                movement += cam_fwd;
+            }
+            if self.pressed.contains(&KeyCode::KeyS) {
+                movement -= cam_fwd;
+            }
+            if self.pressed.contains(&KeyCode::KeyD) {
+                movement += cam_right;
+            }
+            if self.pressed.contains(&KeyCode::KeyA) {
+                movement -= cam_right;
+            }
+            let dir = movement.normalize_or_zero();
+            let running = self.pressed.contains(&KeyCode::ShiftLeft)
+                || self.pressed.contains(&KeyCode::ShiftRight);
+            let gait = if dir == glam::Vec3::ZERO {
+                Gait::Idle
+            } else if running {
+                Gait::Run
+            } else {
+                Gait::Walk
+            };
+            let speed = match gait {
+                Gait::Idle => 0.0,
+                Gait::Walk => 1.5,
+                Gait::Run => 4.5,
+            };
+            self.char_pos += dir * speed * dt;
+            if dir != glam::Vec3::ZERO {
+                // Le cap le plus court, lissé (≈ 90 % du chemin en 0,2 s).
+                let target = dir.x.atan2(dir.z);
+                let mut delta = target - self.char_yaw;
+                while delta > std::f32::consts::PI {
+                    delta -= std::f32::consts::TAU;
+                }
+                while delta < -std::f32::consts::PI {
+                    delta += std::f32::consts::TAU;
+                }
+                self.char_yaw += delta * (1.0 - (-12.0 * dt).exp());
+            }
+            self.raytracer.drive_character(
+                glam::Mat4::from_translation(self.char_pos)
+                    * glam::Mat4::from_rotation_y(self.char_yaw),
+                gait,
+            );
+
+            // La caméra d'épaule : elle orbite autour de la tête (souris,
+            // bouton droit), à distance réglable (molette), jamais sous
+            // le sol (qui est à y = −1).
+            let look = glam::Vec3::new(
                 self.pitch.cos() * self.yaw.sin(),
                 self.pitch.sin(),
                 -self.pitch.cos() * self.yaw.cos(),
             );
-            let right = forward.cross(glam::Vec3::Y).normalize();
-            let mut movement = glam::Vec3::ZERO;
-            if self.pressed.contains(&KeyCode::KeyW) {
-                movement += forward;
-            }
-            if self.pressed.contains(&KeyCode::KeyS) {
-                movement -= forward;
-            }
-            if self.pressed.contains(&KeyCode::KeyD) {
-                movement += right;
-            }
-            if self.pressed.contains(&KeyCode::KeyA) {
-                movement -= right;
-            }
-            self.camera.eye += movement.normalize_or_zero() * 3.0 * dt;
-            self.camera.target = self.camera.eye + forward;
+            let head = self.char_pos + glam::Vec3::new(0.0, 1.7, 0.0);
+            let mut eye = head - look * self.cam_dist;
+            eye.y = eye.y.max(-0.85);
+            self.camera.eye = eye;
+            self.camera.target = head;
         }
         self.raytracer.render(
             &self.gpu,
@@ -403,7 +466,8 @@ impl State {
             let mode = if self.paused {
                 " — PAUSE, l'image converge (Espace pour reprendre)"
             } else {
-                " (ZQSD + clic droit : caméra, Espace : pause, Tab : vue, F1 : DLSS)"
+                " (ZQSD : marcher, Maj : courir, clic droit : caméra, molette : zoom, \
+                 Espace : pause, Tab : vue, F1 : DLSS)"
             };
             let view = match self.raytracer.debug_view {
                 DebugView::Off => String::new(),
@@ -423,8 +487,8 @@ impl State {
                     )
                 }
             };
-            // La position et le chunk : la seule boussole du monde infini.
-            let eye = self.camera.eye;
+            // La position et le chunk DU PERSONNAGE : la boussole du joueur.
+            let eye = self.char_pos;
             let (cx, cz) = (
                 (eye.x / engine::world::CHUNK_SIZE).floor() as i32,
                 (eye.z / engine::world::CHUNK_SIZE).floor() as i32,

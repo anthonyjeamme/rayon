@@ -452,6 +452,18 @@ const LIGHT_CAPACITY: usize = 256;
 /// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
 const MAX_TLAS_INSTANCES: u32 = 64;
 
+/// Où le personnage contrôlé apparaît (le viewer part du même point —
+/// à l'écart des pylônes, jamais à moins de 1,5 m du bord d'un chunk).
+pub const CHARACTER_SPAWN: [f32; 3] = [0.6, -1.0, 0.6];
+
+/// L'allure du personnage contrôlé — chacune a son clip.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gait {
+    Idle,
+    Walk,
+    Run,
+}
+
 /// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
 fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
     let t = m.transpose().to_cols_array();
@@ -584,6 +596,14 @@ pub struct RayTracer {
     slots: Vec<CharacterSlot>,
     /// Les instances de la horde : (espèce, transformation monde).
     instances: Vec<(u32, glam::Mat4)>,
+    /// Les transformations de la frame PRÉCÉDENTE — les motion vectors
+    /// d'une instance qui bouge en dépendent.
+    instances_prev: Vec<(u32, glam::Mat4)>,
+    /// Les clips du personnage contrôlé : [repos, marche, course].
+    character_clips: Option<[usize; 3]>,
+    /// Le nombre d'emplacements du TLAS occupés par les CHUNKS — les
+    /// instances de personnages commencent juste après.
+    tlas_chunk_slots: usize,
     /// La géométrie envoyée au GPU cette frame. En mode matériel :
     /// [statique | alien local]. En mode logiciel/brute : la scène CUITE
     /// (chaque instance dupliquée en espace monde) — l'oracle.
@@ -701,12 +721,14 @@ impl RayTracer {
             }
         };
         let mut models = Vec::new();
+        let mut character_clips = None;
         if let Some(mut m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
             // Les clips du PERSONNAGE : téléchargés pour le rig de
             // l'alien (mixamorig1), un fichier par mouvement, recalés
-            // par le nom des os. L'enchaînement scénarisé repos →
-            // marche → course montre les fondus ; la chute (le 4e
-            // fichier) attendra un vrai contrôleur avec de la gravité.
+            // par le nom des os. La playlist repos → marche → course
+            // reste le défaut DÉTERMINISTE (tests, captures) ; le
+            // contrôleur du viewer la remplace au premier drive_character.
+            // La chute (le 4e fichier) attendra la gravité.
             let mut clips = Vec::new();
             for file in ["idle.glb", "walking.glb", "running.glb"] {
                 match std::fs::read(format!("{root}character/{file}")) {
@@ -719,10 +741,8 @@ impl RayTracer {
             }
             if let [idle, walk, run] = clips[..] {
                 m.set_playlist(vec![(idle, 5.0), (walk, 4.0), (run, 3.0)], 0.4);
+                character_clips = Some([idle, walk, run]);
             }
-            models.push(m);
-        }
-        if let Some(m) = load("Goat.glb", 1.9, [0.80, 0.74, 0.66]) {
             models.push(m);
         }
         // Le tableau de textures de la scène : TOUTES les images de tous
@@ -825,29 +845,16 @@ impl RayTracer {
             }
         };
 
-        // La horde : une grille d'instances dans la pièce, les espèces en
-        // alternance, chacune sa position et son orientation. La GÉOMÉTRIE
-        // n'existe qu'une fois par espèce — le TLAS duplique, gratuitement.
+        // LE personnage : une seule instance, posée à son point
+        // d'apparition — le contrôleur du viewer la déplacera. (La horde
+        // de silhouettes a vécu ; les oracles d'instanciation gardent de
+        // quoi travailler avec cette instance-là.)
         let mut instances: Vec<(u32, glam::Mat4)> = Vec::new();
         if !models.is_empty() {
-            // Quatre silhouettes entre les pylônes : les rayures
-            // émissives des aliens deviennent des lucioles dans le noir,
-            // et les oracles d'instanciation gardent de quoi travailler.
-            for (i, &(x, z, yaw)) in [
-                (-2.6f32, -2.4f32, 0.6f32),
-                (2.9, -1.2, -2.2),
-                (-0.4, 1.9, 2.8),
-                (1.6, 3.2, 0.2),
-            ]
-            .iter()
-            .enumerate()
-            {
-                instances.push((
-                    i as u32 % models.len() as u32,
-                    glam::Mat4::from_translation(glam::Vec3::new(x, -1.0, z))
-                        * glam::Mat4::from_rotation_y(yaw),
-                ));
-            }
+            instances.push((
+                0,
+                glam::Mat4::from_translation(glam::Vec3::from(CHARACTER_SPAWN)),
+            ));
         }
 
         // Le générateur de monde : la ruine se déplace UNE fois ici, les
@@ -1533,7 +1540,10 @@ impl RayTracer {
             chunks_gpu: std::collections::HashMap::new(),
             static_region: Vec::new(),
             slots,
+            instances_prev: instances.clone(),
             instances,
+            character_clips,
+            tlas_chunk_slots: 0,
             current_triangles: Vec::with_capacity(triangle_count),
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
@@ -1916,6 +1926,17 @@ impl RayTracer {
             ));
             idx += 1;
         }
+        self.tlas_chunk_slots = idx;
+        self.refresh_tlas_instances();
+        self.resident = ready;
+        true
+    }
+
+    /// (Ré)écrit les instances de PERSONNAGES dans le TLAS, juste après
+    /// les chunks. À chaque frame en voie matérielle : le personnage
+    /// contrôlé change de transformation — les chunks, eux, ne bougent
+    /// qu'au passage d'une frontière (update_residency).
+    fn refresh_tlas_instances(&mut self) {
         let mut species_base = self.static_region.len();
         let species_bases: Vec<usize> = self
             .slots
@@ -1926,6 +1947,8 @@ impl RayTracer {
                 b
             })
             .collect();
+        let tlas = &mut self.tlas;
+        let mut idx = self.tlas_chunk_slots;
         for (slot_index, m) in &self.instances {
             tlas[idx] = Some(wgpu::TlasInstance::new(
                 &self.slots[*slot_index as usize].blas,
@@ -1938,8 +1961,27 @@ impl RayTracer {
         for i in idx..MAX_TLAS_INSTANCES as usize {
             tlas[i] = None;
         }
-        self.resident = ready;
-        true
+    }
+
+    /// Pilote LE personnage : sa transformation monde et son allure — le
+    /// mélangeur de clips fait les fondus (0,25 s). À appeler chaque
+    /// frame depuis le contrôleur ; sans effet si le personnage ou ses
+    /// clips manquent sur le disque.
+    pub fn drive_character(&mut self, transform: glam::Mat4, gait: Gait) {
+        let Some([idle, walk, run]) = self.character_clips else {
+            return;
+        };
+        if let Some(inst) = self.instances.first_mut() {
+            inst.1 = transform;
+        }
+        if let Some(slot) = self.slots.first_mut() {
+            let clip = match gait {
+                Gait::Idle => idle,
+                Gait::Walk => walk,
+                Gait::Run => run,
+            };
+            slot.model.drive(clip, 0.25);
+        }
     }
 
     /// Garantit la place pour `needed` triangles. Côté ATTRIBUTS (les
@@ -2268,10 +2310,38 @@ impl RayTracer {
                 self.current_triangles.extend_from_slice(&self.static_region);
                 self.prev_triangles.clear();
                 self.prev_triangles.extend_from_slice(&self.static_region);
-                for slot in &self.slots {
+                for (si, slot) in self.slots.iter().enumerate() {
                     self.current_triangles.extend_from_slice(&slot.local);
-                    self.prev_triangles.extend_from_slice(&slot.local_prev);
+                    // La pose précédente, exprimée dans le repère de
+                    // l'instance COURANTE : le shader applique
+                    // object_to_world (courant) aux triangles précédents —
+                    // pour une instance qui BOUGE, on pré-multiplie par
+                    // (courant⁻¹ × précédent), et le shader retombe
+                    // exactement sur la position monde d'hier. Exact tant
+                    // qu'une espèce n'a qu'UNE instance (le personnage) ;
+                    // une foule mobile demanderait les transformations
+                    // précédentes par instance, côté shader.
+                    let rel = self
+                        .instances
+                        .iter()
+                        .position(|(s, _)| *s as usize == si)
+                        .map(|k| self.instances[k].1.inverse() * self.instances_prev[k].1)
+                        .unwrap_or(glam::Mat4::IDENTITY);
+                    if rel == glam::Mat4::IDENTITY {
+                        self.prev_triangles.extend_from_slice(&slot.local_prev);
+                    } else {
+                        for t in &slot.local_prev {
+                            let mut w = *t;
+                            w.v0 = rel.transform_point3(Vec3::from(t.v0)).to_array();
+                            w.v1 = rel.transform_point3(Vec3::from(t.v1)).to_array();
+                            w.v2 = rel.transform_point3(Vec3::from(t.v2)).to_array();
+                            self.prev_triangles.push(w);
+                        }
+                    }
                 }
+                // Le personnage a pu bouger : son emplacement du TLAS
+                // porte sa transformation de CETTE frame.
+                self.refresh_tlas_instances();
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
@@ -2351,7 +2421,9 @@ impl RayTracer {
                 let mut current = std::mem::take(&mut self.current_triangles);
                 let mut prev = std::mem::take(&mut self.prev_triangles);
                 bake(false, &self.static_region, &self.slots, &self.instances, &mut current);
-                bake(true, &self.static_region, &self.slots, &self.instances, &mut prev);
+                // La scène d'hier se cuit avec les transformations
+                // d'HIER : les motion vectors du personnage en dépendent.
+                bake(true, &self.static_region, &self.slots, &self.instances_prev, &mut prev);
                 self.current_triangles = current;
                 self.prev_triangles = prev;
 
@@ -2381,6 +2453,11 @@ impl RayTracer {
                 0,
                 bytemuck::cast_slice(&self.prev_triangles),
             );
+            // Les transformations de cette frame deviennent celles
+            // d'hier — au même rythme que les poses (le temps qui bouge).
+            if time_changed {
+                self.instances_prev.clone_from(&self.instances);
+            }
         }
         self.frame_index = self.frame_index.wrapping_add(1);
 

@@ -41,6 +41,19 @@ struct Channel {
     values: ChannelValues,
 }
 
+/// Le MÉLANGEUR piloté : un poids par clip, qui glisse linéairement vers
+/// sa cible (1 pour le clip demandé, 0 pour les autres) en `fade`
+/// secondes. Là où la playlist est une pure fonction du temps, le
+/// mélangeur intègre — c'est le prix du contrôle : marche → course
+/// demandé en PLEIN fondu repos → marche se mélange à trois clips sans
+/// jamais sauter, chaque poids continuant son chemin.
+struct Driven {
+    target: usize,
+    fade: f32,
+    weights: Vec<f32>,
+    last_time: Option<f32>,
+}
+
 /// Un CLIP : une animation complète (toutes ses pistes) et sa durée.
 /// Le clip 0 vient du fichier du modèle ; les suivants de fichiers
 /// d'animation « sans peau » (Mixamo), recalés sur NOTRE squelette par
@@ -97,6 +110,9 @@ pub struct SkinnedModel {
     /// le clip 0 tourne en boucle (comportement historique).
     playlist: Vec<(usize, f32)>,
     fade: f32,
+    /// Le mélangeur PILOTÉ (contrôleur de jeu) : prioritaire sur la
+    /// playlist dès le premier appel à [`Self::drive`].
+    driven: Option<Driven>,
     /// Les os du skin : indices de nodes + leur « inverse bind matrix »
     /// (le passage du repère du modèle au repère local de l'os, au repos).
     joints: Vec<usize>,
@@ -123,6 +139,7 @@ pub struct SkinnedModel {
     skinned: Vec<(Vec3, Vec3)>,
     pose_a: Vec<(Vec3, Quat, Vec3)>,
     pose_b: Vec<(Vec3, Quat, Vec3)>,
+    mix_scratch: Vec<(usize, f32)>,
 }
 
 /// Lit une animation glTF en Clip. `map_node` traduit un nœud du fichier
@@ -428,6 +445,7 @@ impl SkinnedModel {
             clips: vec![base_clip],
             playlist: Vec::new(),
             fade: 0.0,
+            driven: None,
             joints,
             inverse_bind,
             vertices,
@@ -443,6 +461,7 @@ impl SkinnedModel {
             skinned: Vec::new(),
             pose_a: Vec::new(),
             pose_b: Vec::new(),
+            mix_scratch: Vec::new(),
         };
 
         // --- Le placement : mesurer la pose t=0 et poser le modèle debout
@@ -515,6 +534,61 @@ impl SkinnedModel {
         self.fade = fade;
     }
 
+    /// Demande le clip `clip`, fondu en `fade` secondes — l'appel d'un
+    /// CONTRÔLEUR, à chaque frame si besoin (sans effet si le clip est
+    /// déjà la cible). Le premier appel engage le mélangeur piloté, qui
+    /// prend le pas sur la playlist pour de bon.
+    pub fn drive(&mut self, clip: usize, fade: f32) {
+        assert!(clip < self.clips.len(), "clip {clip} inexistant");
+        match &mut self.driven {
+            Some(d) => {
+                d.target = clip;
+                d.fade = fade;
+            }
+            None => {
+                let mut weights = vec![0.0; self.clips.len()];
+                weights[clip] = 1.0;
+                self.driven = Some(Driven {
+                    target: clip,
+                    fade,
+                    weights,
+                    last_time: None,
+                });
+            }
+        }
+    }
+
+    /// Les poids de mélange de cette frame : mélangeur piloté s'il est
+    /// engagé (les poids glissent vers la cible), playlist sinon (poids
+    /// purs fonctions du temps), clip 0 à défaut.
+    fn mix(&mut self, time: f32, out: &mut Vec<(usize, f32)>) {
+        out.clear();
+        if let Some(d) = &mut self.driven {
+            let dt = d.last_time.map_or(0.0, |last| (time - last).max(0.0));
+            d.last_time = Some(time);
+            let step = if d.fade > 0.0 { dt / d.fade } else { 1.0 };
+            let mut total = 0.0;
+            for (i, w) in d.weights.iter_mut().enumerate() {
+                let target = if i == d.target { 1.0 } else { 0.0 };
+                *w += (target - *w).clamp(-step, step);
+                total += *w;
+            }
+            for (i, &w) in d.weights.iter().enumerate() {
+                if w > 1e-4 {
+                    out.push((i, w / total.max(1e-6)));
+                }
+            }
+        } else {
+            let (a, b, w) = self.program(time);
+            if w > 0.0 {
+                out.push((a, 1.0 - w));
+                out.push((b, w));
+            } else {
+                out.push((a, 1.0));
+            }
+        }
+    }
+
     /// Le programme du moment : (clip courant, clip qui arrive, poids du
     /// fondu 0..1 — 0 : plein régime). Chaque clip garde SA phase (temps
     /// global modulo sa durée) : entrer dans un fondu ne le fait pas
@@ -562,31 +636,38 @@ impl SkinnedModel {
         };
     }
 
-    /// La pose au temps `time` (les clips bouclent, la playlist les
-    /// enchaîne en fondu), en triangles prêts pour le raytracer.
-    /// Fonction pure du temps : déterministe.
+    /// La pose au temps `time` (les clips bouclent, playlist ou
+    /// mélangeur les marient), en triangles prêts pour le raytracer.
+    /// En playlist : pure fonction du temps, déterministe.
     pub fn append_triangles(&mut self, time: f32, out: &mut Vec<Triangle>) {
-        // 1. Échantillonner : la pose du clip courant, et — en plein
-        //    fondu — celle du suivant, mélangées os par os (lerp pour
-        //    translation et échelle, slerp pour la rotation : glam prend
-        //    le plus court chemin, pas de tour complet surprise).
-        let (a, b, w) = self.program(time);
+        // 1. Échantillonner : la somme pondérée des poses des clips à
+        //    poids non nul, os par os. Translations et échelles en lerp ;
+        //    rotations en nlerp à signe aligné — équivalent au slerp pour
+        //    des poses proches, et il marie N clips là où le slerp n'en
+        //    prend que deux (marche → course demandé en plein fondu).
+        let mut mix = std::mem::take(&mut self.mix_scratch);
+        self.mix(time, &mut mix);
         let mut pose_a = std::mem::take(&mut self.pose_a);
-        sample_clip(&self.nodes, &self.clips[a], time, &mut pose_a);
-        if w > 0.0 {
-            let mut pose_b = std::mem::take(&mut self.pose_b);
-            sample_clip(&self.nodes, &self.clips[b], time, &mut pose_b);
-            for (pa, pb) in pose_a.iter_mut().zip(pose_b.iter()) {
-                pa.0 = pa.0.lerp(pb.0, w);
-                pa.1 = pa.1.slerp(pb.1, w);
-                pa.2 = pa.2.lerp(pb.2, w);
+        let mut pose_b = std::mem::take(&mut self.pose_b);
+        pose_a.clear();
+        pose_a.resize(
+            self.nodes.len(),
+            (Vec3::ZERO, Quat::from_xyzw(0.0, 0.0, 0.0, 0.0), Vec3::ZERO),
+        );
+        for &(clip, w) in &mix {
+            sample_clip(&self.nodes, &self.clips[clip], time, &mut pose_b);
+            for (acc, p) in pose_a.iter_mut().zip(pose_b.iter()) {
+                acc.0 += p.0 * w;
+                acc.1 = acc.1 + (if acc.1.dot(p.1) < 0.0 { -p.1 } else { p.1 }) * w;
+                acc.2 += p.2 * w;
             }
-            self.pose_b = pose_b;
         }
         for (i, (tr, ro, sc)) in pose_a.iter().enumerate() {
-            self.locals[i] = Mat4::from_scale_rotation_translation(*sc, *ro, *tr);
+            self.locals[i] = Mat4::from_scale_rotation_translation(*sc, ro.normalize(), *tr);
         }
         self.pose_a = pose_a;
+        self.pose_b = pose_b;
+        self.mix_scratch = mix;
 
         // 2. Du local au global : chaque os hérite de son parent.
         //    ATTENTION : rien ne garantit que les parents précèdent les
@@ -681,6 +762,7 @@ mod tests {
             clips: vec![rest, pushed],
             playlist: Vec::new(),
             fade: 0.0,
+            driven: None,
             joints: vec![0],
             inverse_bind: vec![Mat4::IDENTITY],
             vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
@@ -713,6 +795,7 @@ mod tests {
             skinned: Vec::new(),
             pose_a: Vec::new(),
             pose_b: Vec::new(),
+            mix_scratch: Vec::new(),
         }
     }
 
@@ -752,6 +835,30 @@ mod tests {
         let mut m = tiny();
         assert_eq!(x_at(&mut m, 0.3), 0.0);
         assert_eq!(x_at(&mut m, 7.7), 0.0);
+    }
+
+    /// Le mélangeur piloté : les poids glissent linéairement vers la
+    /// cible, sans saut, et convergent en `fade` secondes.
+    #[test]
+    fn le_melangeur_pilote_glisse_vers_sa_cible() {
+        let mut m = tiny();
+        m.drive(0, 0.5);
+        assert_eq!(x_at(&mut m, 0.0), 0.0);
+        m.drive(1, 0.5);
+        // Frame par frame (dt = 0,1 s → un cinquième du fondu par pas).
+        let mut last = 0.0;
+        for (t, expected) in [(0.1, 0.2), (0.2, 0.4), (0.3, 0.6), (0.4, 0.8), (0.5, 1.0)] {
+            let x = x_at(&mut m, t);
+            assert!((x - expected).abs() < 1e-5, "t={t} : x={x}, attendu {expected}");
+            assert!(x >= last, "le poids recule");
+            last = x;
+        }
+        // Convergé : il y reste.
+        assert_eq!(x_at(&mut m, 2.0), 1.0);
+        // Demi-tour en plein fondu : ça repart de là où on est, sans saut.
+        m.drive(0, 0.5);
+        let x = x_at(&mut m, 2.05);
+        assert!((x - 0.9).abs() < 1e-5, "demi-tour : x={x}");
     }
 }
 
