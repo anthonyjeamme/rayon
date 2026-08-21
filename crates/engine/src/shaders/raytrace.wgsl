@@ -1569,6 +1569,19 @@ fn trace_path(
                     var in_w: array<f32, 3>;
                     dom_x[0] = p;
                     dom_n[0] = n;
+                    // Le domaine frais garde sa confiance M = 6 MÊME tué
+                    // à la naissance : masquer ses échecs (M = 0 quand il
+                    // meurt) cache à la fusion que presque toute la masse
+                    // p̂ est occludée ici — mesuré +10,1 % de luminance
+                    // (la même signature que le feedback du tap spatial).
+                    // Dans les zones presque entièrement masquées, il
+                    // reste une VARIANCE basse fréquence (rares survivants
+                    // frais au W gonflé par la masse occludée, plaque
+                    // d'une tuile sur la carte de chaleur) — ni le plafond
+                    // ×2 ni l'ombrage au point mémoire ne l'ont bougée,
+                    // mesurés : c'est le partage SPATIAL des réservoirs
+                    // qui la résoudra (le voisin tient déjà la lampe
+                    // visible), pas un réglage du temporel.
                     dom_m[0] = f32(m_candidates);
                     in_s[0] = r_s;
                     in_li[0] = r_li;

@@ -1121,6 +1121,153 @@ fn dump_restir_noir_dlss() {
         flicker(&on_a, &on_b),
         100.0 * flicker(&on_a, &on_b) / flicker(&off_a, &off_b).max(1e-12)
     );
+    // La CARTE DE CHALEUR du grain : le gradient local RELATIF à la
+    // luminance (l'œil voit du contraste), lissé 7×7 — rouge = grain de
+    // la sortie AVEC ReSTIR, vert = SANS. Rouge vif = spécifique à
+    // ReSTIR ; jaune = présent dans les deux modes (autre chantier).
+    // C'est l'instrument anti-dilution : une moyenne globale à 103 %
+    // peut cacher une plaque locale à 300 %.
+    let grain_map = |v: &[f64]| -> Vec<f64> {
+        let (w, h) = (PW as usize, PH as usize);
+        let mut g = vec![0.0f64; w * h];
+        for y in 1..h {
+            for x in 1..w {
+                let i = y * w + x;
+                let d = (v[i] - v[i - 1]).abs() + (v[i] - v[i - w]).abs();
+                g[i] = d / (v[i] + 1e-3);
+            }
+        }
+        let mut out = vec![0.0f64; w * h];
+        for y in 3..h - 3 {
+            for x in 3..w - 3 {
+                let mut s = 0.0;
+                for dy in 0..7 {
+                    for dx in 0..7 {
+                        s += g[(y + dy - 3) * w + (x + dx - 3)];
+                    }
+                }
+                out[y * w + x] = s / 49.0;
+            }
+        }
+        out
+    };
+    let g_on = grain_map(&on_a);
+    let g_off = grain_map(&off_a);
+    let mut heat = image::RgbaImage::new(PW, PH);
+    for (i, px) in heat.pixels_mut().enumerate() {
+        let scale = 255.0 / 0.4; // 0,4 de gradient relatif lissé = saturé
+        *px = image::Rgba([
+            (g_on[i] * scale).min(255.0) as u8,
+            (g_off[i] * scale).min(255.0) as u8,
+            0,
+            255,
+        ]);
+    }
+    heat.save(dir.join("noir-dlss-heat.png")).unwrap();
+}
+
+#[test]
+#[ignore]
+fn dump_restir_lamp_dlss() {
+    // Le MUR AU RAS DE LA LAMPE, à travers DLSS-RR : la zone résiduelle
+    // des captures d'Anthony après le kill-naissance — la face du pylône
+    // au-dessus/dessous de sa plaque lumineuse, vue de près. A/B
+    // ReSTIR + carte de chaleur, comme la sonde du spawn.
+    // `cargo test -p engine --test golden -- --ignored dump_restir_lamp_dlss --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU DLSS");
+    let world = engine::world::World::new(
+        engine::raytracer::BrickMaps::default(),
+        &engine::displace::HeightMap::flat(),
+    );
+    let mut lamp = glam::Vec3::new(6.0, 0.5, 6.0);
+    'chunks: for cz in 0..4 {
+        for cx in 0..4 {
+            let c = world.generate(cx, cz);
+            if let Some(l) = c.lights.first() {
+                lamp = glam::Vec3::from(l.corner)
+                    + 0.5 * (glam::Vec3::from(l.edge1) + glam::Vec3::from(l.edge2));
+                break 'chunks;
+            }
+        }
+    }
+    // De biais, à deux mètres, cadrant la face du pylône autour de la
+    // plaque — le champ proche où d² et le cosinus varient d'un ordre
+    // de grandeur à travers la surface de la lampe.
+    let camera = Camera {
+        eye: lamp + glam::Vec3::new(2.2, -0.1, 1.2),
+        target: lamp + glam::Vec3::new(0.0, -0.4, 0.0),
+        ..Camera::default_orbit()
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    const PW: u32 = 1280;
+    const PH: u32 = 720;
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut render = |name: &str, restir: u32, warmup: u32| -> Vec<f64> {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            PW,
+            PH,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: restir,
+                warmup_frames: warmup,
+                dlss: true,
+                ..Default::default()
+            },
+        )
+        .expect("rendu DLSS hors écran");
+        image::RgbaImage::from_raw(PW, PH, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    let off_a = render("lamp-dlss-off", 0, 60);
+    let on_a = render("lamp-dlss-on", 60, 0);
+    let mask: Vec<bool> = off_a.iter().map(|&l| l > 0.01).collect();
+    let hf = |v: &[f64]| {
+        let mut sum = 0.0;
+        let mut rel = 0.0;
+        let mut count = 0usize;
+        for y in 0..PH as usize {
+            for x in 1..PW as usize {
+                let i = y * PW as usize + x;
+                if mask[i] && mask[i - 1] {
+                    let d = (v[i] - v[i - 1]).abs();
+                    sum += d;
+                    rel += d / (0.5 * (v[i] + v[i - 1]) + 1e-3);
+                    count += 1;
+                }
+            }
+        }
+        (sum / count.max(1) as f64, rel / count.max(1) as f64)
+    };
+    let (off_abs, off_rel) = hf(&off_a);
+    let (on_abs, on_rel) = hf(&on_a);
+    eprintln!(
+        "MUR AU RAS DE LA LAMPE via DLSS-RR — GRAIN : absolu sans {:.5} avec {:.5} \
+         ({:.0} %) — RELATIF sans {:.4} avec {:.4} ({:.0} %)",
+        off_abs,
+        on_abs,
+        100.0 * on_abs / off_abs.max(1e-12),
+        off_rel,
+        on_rel,
+        100.0 * on_rel / off_rel.max(1e-12)
+    );
 }
 
 #[test]
