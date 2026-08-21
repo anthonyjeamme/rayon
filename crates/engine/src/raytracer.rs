@@ -292,7 +292,9 @@ struct RtUniforms {
     prev_right: [f32; 3],
     prev_half_h: f32,
     prev_up: [f32; 3],
-    _pad6: f32,
+    /// ReSTIR : bit 0 = réutilisation temporelle, bit 1 = jeter
+    /// l'historique (lampes renumérotées par la résidence).
+    restir: u32,
     prev_forward: [f32; 3],
     _pad7: f32,
 }
@@ -634,6 +636,11 @@ pub struct RayTracer {
     /// plafond le bloque — chaque rayon d'ombre vers lui serait payé
     /// pour rien.
     pub sun_enabled: bool,
+    /// ReSTIR : la réutilisation TEMPORELLE des réservoirs de lumière
+    /// directe. Éteinte par défaut (tests et captures restent purs et
+    /// déterministes) ; le viewer et le banc l'allument. Ne s'applique
+    /// qu'à 1 échantillon/frame, hors accumulation.
+    pub restir_temporal: bool,
     /// Numéro d'image : la graine du hasard (déterministe).
     frame_index: u32,
     /// Dernier temps de scène préparé : évite de re-skinner et de
@@ -1394,6 +1401,17 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 23 : les réservoirs ReSTIR (deux pages ping-pong).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 23,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1555,6 +1573,7 @@ impl RayTracer {
             furnace: Furnace::Off,
             debug_view: DebugView::Off,
             sun_enabled: false,
+            restir_temporal: false,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,
@@ -1606,6 +1625,18 @@ impl RayTracer {
         let accum_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("accumulateur Monte-Carlo"),
             size: (width.max(1) as u64) * (height.max(1) as u64) * 16,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        // Les réservoirs ReSTIR : deux pages ping-pong (16 octets par
+        // pixel et par page — un vec4f, le natif 2560×1417 doit tenir
+        // sous la limite de binding de 128 Mo). Créés à zéro par wgpu :
+        // M = 0 partout, la première fusion temporelle n'a naturellement
+        // pas d'historique — le redimensionnement remet donc aussi
+        // l'historique à neuf.
+        let reservoir_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("réservoirs ReSTIR"),
+            size: (width.max(1) as u64) * (height.max(1) as u64) * 2 * 16,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
@@ -1756,6 +1787,10 @@ impl RayTracer {
                 wgpu::BindGroupEntry {
                     binding: 19,
                     resource: wgpu::BindingResource::TextureView(data_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 23,
+                    resource: reservoir_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -2284,7 +2319,8 @@ impl RayTracer {
         // Le MONDE suit l'œil : au passage d'une frontière de chunk, la
         // résidence change — nouveaux BLAS, assemblage et lampes refaits,
         // et la scène est marquée à reconstruire.
-        if self.update_residency(gpu, queue, camera.eye) {
+        let residency_changed = self.update_residency(gpu, queue, camera.eye);
+        if residency_changed {
             self.last_scene_time = None;
         }
         let time_changed = self.last_scene_time != Some(time_secs);
@@ -2527,7 +2563,16 @@ impl RayTracer {
             prev_right: prev_cam.1.to_array(),
             prev_half_h: prev_cam.5,
             prev_up: prev_cam.2.to_array(),
-            _pad6: 0.0,
+            // La réutilisation temporelle ne vaut qu'à un échantillon
+            // par frame — le régime du temps réel (et de l'instrument
+            // d'accumulation qui mesure son biais). Bit 1 : la résidence
+            // a renuméroté les lampes — l'historique ment, qu'il soit
+            // jeté.
+            restir: if self.restir_temporal && self.samples_per_frame == 1 {
+                1 | ((residency_changed as u32) << 1)
+            } else {
+                0
+            },
             prev_forward: prev_cam.3.to_array(),
             _pad7: 0.0,
         };

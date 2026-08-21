@@ -54,6 +54,16 @@ pub struct OffscreenConfig {
     pub sun: bool,
     /// Intensité du ciel imposée (None = celle de la scène, nocturne).
     pub sky_intensity: Option<f32>,
+    /// ReSTIR temporel : rendre d'abord n − 1 frames de CHAUFFE (temps
+    /// figé, graine qui avance) pour remplir les réservoirs, puis
+    /// l'image mesurée. 0 = éteint (le défaut des tests dorés). Ne vaut
+    /// qu'avec 1 échantillon par frame — comme le temps réel.
+    pub restir_frames: u32,
+    /// MOYENNER n frames dans l'accumulateur (linéaire, en float) avant
+    /// la lecture : l'instrument à biais — une moyenne convergée ne
+    /// souffre ni des étincelles écrêtées ni de la quantification 8
+    /// bits qui faussent toute mesure à 1 spp. 0/1 = une seule frame.
+    pub average_frames: u32,
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -174,7 +184,35 @@ pub fn render_to_rgba_configured(
             if let Some(sky) = config.sky_intensity {
                 raytracer.sky_intensity = sky;
             }
-            raytracer.render(gpu, &mut encoder, &view, camera, time_secs, false);
+            if config.restir_frames > 1 {
+                raytracer.restir_temporal = true;
+                // La chauffe : mêmes scène et caméra, seule la graine
+                // (frame_index) avance — exactement le régime établi
+                // d'une caméra posée dans le viewer.
+                for _ in 0..config.restir_frames - 1 {
+                    let mut warm = gpu.device.create_command_encoder(
+                        &wgpu::CommandEncoderDescriptor {
+                            label: Some("chauffe ReSTIR"),
+                        },
+                    );
+                    raytracer.render(gpu, &mut warm, &view, camera, time_secs, false);
+                    gpu.queue.submit([warm.finish()]);
+                }
+            }
+            // La moyenne : la première frame remet l'accumulateur à zéro,
+            // les suivantes s'y additionnent ; la dernière part dans
+            // l'encodeur de la relecture.
+            let avg = config.average_frames.max(1);
+            for i in 0..avg - 1 {
+                let mut pass = gpu.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("frame moyennée"),
+                    },
+                );
+                raytracer.render(gpu, &mut pass, &view, camera, time_secs, i > 0);
+                gpu.queue.submit([pass.finish()]);
+            }
+            raytracer.render(gpu, &mut encoder, &view, camera, time_secs, avg > 1);
         }
     }
 

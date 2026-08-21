@@ -37,6 +37,8 @@ pub fn run(width: u32, height: u32) -> Result<()> {
     });
     let view = target.create_view(&Default::default());
     let mut raytracer = RayTracer::new(&gpu.device, &gpu.queue, format, width, height);
+    // Comme la fenêtre : le banc mesure le chemin réellement joué.
+    raytracer.restir_temporal = true;
 
     let mut frame = |i: u32| {
         let mut encoder = gpu

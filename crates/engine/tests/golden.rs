@@ -494,6 +494,81 @@ fn dump_furnace_map() {
 /// côte (plus grands que le test) pour voir OÙ ils divergent.
 #[test]
 #[ignore]
+fn dump_restir_ab() {
+    // A/B du ReSTIR temporel, en régime établi : la même image à
+    // 1 échantillon/frame, sans réservoirs puis après 30 frames de
+    // chauffe. Mesure : la luminance moyenne (le biais éventuel) et
+    // l'énergie haute fréquence (le bruit, en différence aux voisins).
+    // `cargo test -p engine --test golden -- --ignored dump_restir_ab --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut stats = Vec::new();
+    // Le biais se mesure sur des MOYENNES CONVERGÉES (accumulateur
+    // linéaire, 300 frames) : à 1 spp brute, étincelles écrêtées et
+    // quantification 8 bits gonflent la moyenne de +5 % — mesuré, y
+    // compris SANS ReSTIR. La vérité : 300 frames accumulées, réservoirs
+    // éteints. En face : la même moyenne, réservoirs vivants.
+    for (name, frames, spp, avg) in [
+        ("restir-truth", 0u32, 1u32, 300u32),
+        ("restir-on-avg", 30, 1, 300),
+        ("restir-off", 0, 1, 1),
+        ("restir-on", 30, 1, 1),
+    ] {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            &camera,
+            TIME,
+            spp,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: frames,
+                average_frames: avg,
+                ..Default::default()
+            },
+        )
+        .expect("rendu hors écran");
+        let img = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels).unwrap();
+        img.save(dir.join(format!("{name}.png"))).unwrap();
+        let lin = |b: u8| -> f64 {
+            let v = b as f64 / 255.0;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum: Vec<f64> = img
+            .pixels()
+            .map(|p| (lin(p.0[0]) + lin(p.0[1]) + lin(p.0[2])) / 3.0)
+            .collect();
+        let mean = lum.iter().sum::<f64>() / lum.len() as f64;
+        let mut hf = 0.0;
+        let mut count = 0usize;
+        for y in 0..HEIGHT as usize {
+            for x in 1..WIDTH as usize {
+                hf += (lum[y * WIDTH as usize + x] - lum[y * WIDTH as usize + x - 1]).abs();
+                count += 1;
+            }
+        }
+        eprintln!(
+            "{name} : luminance moyenne {mean:.5}, bruit HF {:.5}",
+            hf / count as f64
+        );
+        stats.push((mean, hf / count as f64));
+    }
+    eprintln!(
+        "BIAIS (moyennes convergées) : {:+.2} % — bruit HF à 1 spp : {:.1} % du nu",
+        100.0 * (stats[1].0 - stats[0].0) / stats[0].0,
+        100.0 * stats[3].1 / stats[2].1,
+    );
+}
+
+#[test]
+#[ignore]
 fn dump_hw_sw_pair() {
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();

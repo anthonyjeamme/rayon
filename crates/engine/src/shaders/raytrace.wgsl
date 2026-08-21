@@ -62,12 +62,28 @@ struct RtUniforms {
     // caméra bouge.
     prev_eye: vec3f,     prev_half_w: f32,
     prev_right: vec3f,   prev_half_h: f32,
-    prev_up: vec3f,      _pad6: f32,
+    // ReSTIR : bit 0 = réutilisation temporelle active, bit 1 = jeter
+    // l'historique (les index de lampes viennent d'être renumérotés par
+    // un changement de résidence — les réservoirs pointeraient n'importe
+    // où).
+    prev_up: vec3f,      restir: u32,
     prev_forward: vec3f, _pad7: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
 @group(0) @binding(2) var out_tex: texture_storage_2d<rgba8unorm, write>;
+
+// Le RÉSERVOIR d'un pixel (ReSTIR) : l'échantillon de lampe retenu la
+// frame d'avant, et de quoi le remettre en jeu. Deux pages ping-pong
+// dans le même buffer (parité du numéro de frame) : on lit celle d'hier,
+// on écrit celle d'aujourd'hui. UN vec4f par réservoir — 32 octets
+// dépassaient la limite de binding (128 Mo) au banc natif 2560×1417 :
+//   x = (u, v) du point sur le panneau, empaquetés en 2×16 bits
+//       (précision ~1/65535 : des microns sur une lanterne) ;
+//   y = W, le poids de contribution ;
+//   z = M, la CONFIANCE (combien de candidats ce réservoir résume) ;
+//   w = l'index de la lampe.
+@group(0) @binding(23) var<storage, read_write> reservoirs: array<vec4f>;
 
 struct Triangle {
     v0: vec3f,
@@ -1005,6 +1021,90 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
     return false;
 }
 
+// ----------------------------------------------- l'échantillon de lampe -
+
+// Tout ce qu'il faut savoir du point d'ombrage pour évaluer une lampe :
+// le repère local, les couches du matériau, la probabilité du lobe.
+struct ShadePoint {
+    p: vec3f,
+    n: vec3f,
+    tang: vec3f,
+    bitan: vec3f,
+    vl: vec3f,
+    fresnel: vec3f,
+    albedo: vec3f,
+    f0: vec3f,
+    alpha: f32,
+    rough: f32,
+    p_spec: f32,
+    total_w: f32,
+}
+
+// Un échantillon de lampe évalué SANS rayon d'ombre : sa contribution
+// (BRDF complet × cosinus × émission, MIS spéculaire compris), sa cible
+// p̂ (la luminance de cette contribution), et la géométrie du rayon
+// d'ombre qui la validerait. C'est la brique commune du RIS et de la
+// réutilisation temporelle : un réservoir d'hier se REJOUE ici, au point
+// d'aujourd'hui.
+struct LightSample {
+    contrib: vec3f,
+    p_hat: f32,
+    dir: vec3f,
+    dist: f32,
+    // La probabilité de la SÉLECTION PONDÉRÉE en angle solide — le
+    // dénominateur du RIS et le poids MIS face au lobe GGX.
+    sel_w: f32,
+    geom: f32,
+}
+
+fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
+    var out: LightSample;
+    out.p_hat = 0.0;
+    let light = lights[li];
+    let lp = light.corner + light.edge1 * lu + light.edge2 * lv;
+    let cross_e = cross(light.edge1, light.edge2);
+    let area = length(cross_e);
+    let light_n = cross_e / max(area, 1e-6);
+
+    let to_light = lp - sp.p;
+    let dist = length(to_light);
+    let ldir = to_light / max(dist, 1e-6);
+    let cos_surface = dot(sp.n, ldir);
+    // La lampe éclaire des deux côtés (abs) — panneau lumineux.
+    let cos_light = abs(dot(light_n, ldir));
+    if cos_surface <= 0.0 || cos_light <= 0.0 {
+        return out; // p̂ = 0 : le réservoir n'en voudra pas
+    }
+    let ll = vec3f(dot(ldir, sp.tang), dot(ldir, sp.bitan), cos_surface);
+    let hl = normalize(sp.vl + ll);
+    let f_h = fresnel_schlick(sp.f0, max(dot(sp.vl, hl), 0.0));
+    let g2 = 1.0 / (1.0 + smith_lambda(sp.vl, sp.alpha) + smith_lambda(ll, sp.alpha));
+    let f_s = f_h * ggx_d(hl.z, sp.alpha) * g2
+        / max(4.0 * sp.vl.z * ll.z, 1e-6)
+        * ms_compensation(f_h, sp.vl.z, sp.rough);
+    let f_d = (vec3f(1.0) - sp.fresnel) * sp.albedo / 3.14159265;
+
+    // La conversion géométrique surface → angle solide, et le poids MIS
+    // du terme SPÉCULAIRE (contre le lobe GGX) — avec la pdf de la
+    // sélection pondérée : la même formule que le site jumeau (l'impact
+    // direct d'une lampe après rebond), pour que les deux poids d'un
+    // même point somment exactement à 1. Le diffus garde le poids 1.
+    let geom = dist * dist / max(cos_light * area, 1e-6);
+    let sel_w = light_weight(sp.p, li) / max(sp.total_w, 1e-8);
+    let pdf_light = sel_w * geom;
+    let pdf_spec = sp.p_spec * ggx_vndf_pdf(sp.vl, ll, sp.alpha);
+    let w_s = pdf_light * pdf_light
+        / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
+
+    out.contrib = (f_d + f_s * w_s) * cos_surface * light.emission;
+    out.p_hat = luminance(out.contrib);
+    out.dir = ldir;
+    out.dist = dist;
+    out.sel_w = sel_w;
+    out.geom = geom;
+    return out;
+}
+
 // ------------------------------------------------------- le chemin ------
 
 // Suit UN chemin de lumière : caméra → surface → rebond → … → ciel.
@@ -1014,12 +1114,18 @@ fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
 // En mode DLSS le jitter est imposé : le rayon du chemin est EXACTEMENT
 // rd0 — le retracer doublait le rayon le plus coûteux de la frame pour
 // retrouver le même impact au bit près.
+// `res_write` : l'emplacement du réservoir de CE pixel dans la page du
+// jour ; `res_read` : celui d'hier, reprojeté par le motion vector
+// (négatif = pas d'historique). Ne servent qu'au premier rebond, et
+// seulement quand la réutilisation temporelle est active.
 fn trace_path(
     ro_in: vec3f,
     rd_in: vec3f,
     state: ptr<function, u32>,
     first: Hit,
     first_valid: bool,
+    res_write: u32,
+    res_read: i32,
 ) -> vec3f {
     var ro = ro_in;
     var rd = rd_in;
@@ -1300,12 +1406,18 @@ fn trace_path(
                 // Talbot) : c'est ce dénominateur partagé qui garde
                 // l'estimateur sans biais malgré les provenances mixtes.
                 let n_lights = f32(u.light_count);
-                // Le réservoir : la contribution retenue, sa cible p̂
-                // (sa luminance) et la somme des poids RIS.
-                var r_contrib = vec3f(0.0);
-                var r_dir = vec3f(0.0);
-                var r_dist = 0.0;
-                var r_target = 0.0;
+                let sp = ShadePoint(
+                    p, n, tang, bitan, vl,
+                    fresnel, albedo, f0,
+                    alpha, hit.roughness, p_spec, total_w,
+                );
+                // Le réservoir : l'échantillon retenu (lampe + point),
+                // sa contribution, sa cible p̂, la somme des poids.
+                var r_li = 0u;
+                var r_lu = 0.0;
+                var r_lv = 0.0;
+                var r_s: LightSample;
+                r_s.p_hat = 0.0;
                 var w_sum = 0.0;
                 for (var c = 0u; c < m_candidates; c++) {
                     var li = 0u;
@@ -1324,75 +1436,105 @@ fn trace_path(
                     } else {
                         li = min(u32(rand(state) * n_lights), u.light_count - 1u);
                     }
-                    // La probabilité de sélection de CHAQUE stratégie
-                    // pour cette lampe — les deux entrent au dénominateur.
-                    let sel_w = light_weight(p, li) / total_w;
-                    let light = lights[li];
-                    let lp = light.corner + light.edge1 * rand(state)
-                        + light.edge2 * rand(state);
-                    let cross_e = cross(light.edge1, light.edge2);
-                    let area = length(cross_e);
-                    let light_n = cross_e / max(area, 1e-6);
-
-                    let to_light = lp - p;
-                    let dist = length(to_light);
-                    let ldir = to_light / max(dist, 1e-6);
-                    let cos_surface = dot(n, ldir);
-                    // La lampe éclaire des deux côtés (abs) — panneau.
-                    let cos_light = abs(dot(light_n, ldir));
-                    if cos_surface <= 0.0 || cos_light <= 0.0 {
+                    let lu = rand(state);
+                    let lv = rand(state);
+                    let s = eval_light_sample(sp, li, lu, lv);
+                    if s.p_hat <= 0.0 {
                         continue; // poids RIS nul : le réservoir n'en veut pas
                     }
-                    let ll_nee = vec3f(dot(ldir, tang), dot(ldir, bitan), cos_surface);
-                    // Le BRDF complet dans cette direction.
-                    let hl_nee = normalize(vl + ll_nee);
-                    let f_h = fresnel_schlick(f0, max(dot(vl, hl_nee), 0.0));
-                    let g2 = 1.0
-                        / (1.0 + smith_lambda(vl, alpha) + smith_lambda(ll_nee, alpha));
-                    let f_s = f_h * ggx_d(hl_nee.z, alpha) * g2
-                        / max(4.0 * vl.z * ll_nee.z, 1e-6)
-                        * ms_compensation(f_h, vl.z, hit.roughness);
-                    let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
-
-                    // La conversion géométrique surface → angle solide,
-                    // partagée par toutes les probabilités de ce rayon.
-                    let geom = dist * dist / max(cos_light * area, 1e-6);
-                    // Le poids MIS spéculaire (contre le lobe GGX) : il
-                    // utilise la pdf de la SÉLECTION PONDÉRÉE — la même
-                    // formule que le site jumeau, l'impact direct d'une
-                    // lampe après rebond, pour que les deux poids d'un
-                    // même point somment exactement à 1. Le diffus garde
-                    // le poids 1, sa contrepartie vaut zéro.
-                    let pdf_light = sel_w * geom;
-                    let pdf_spec = p_spec * ggx_vndf_pdf(vl, ll_nee, alpha);
-                    let w_s = pdf_light * pdf_light
-                        / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
-
-                    let contrib = (f_d + f_s * w_s) * cos_surface * light.emission;
-                    let p_hat = luminance(contrib);
                     // Le poids RIS : p̂ sur le MÉLANGE des stratégies de
                     // proposition — 1 tirage pondéré + (M−1) uniformes.
                     // Avec M = 1 le mélange se réduit à la pondérée seule
                     // et tout l'estimateur redevient l'ancien, exactement.
-                    let q_mix = (sel_w + f32(m_candidates - 1u) / n_lights) * geom;
-                    let w_ris = p_hat / max(q_mix, 1e-8);
+                    let q_mix = (s.sel_w + f32(m_candidates - 1u) / n_lights) * s.geom;
+                    let w_ris = s.p_hat / max(q_mix, 1e-8);
                     w_sum += w_ris;
                     // Le réservoir garde ce candidat avec la probabilité
                     // w/somme — un seul survivant, sans stocker les autres.
-                    if w_ris > 0.0 && rand(state) * w_sum < w_ris {
-                        r_contrib = contrib;
-                        r_dir = ldir;
-                        r_dist = dist;
-                        r_target = p_hat;
+                    if rand(state) * w_sum < w_ris {
+                        r_li = li;
+                        r_lu = lu;
+                        r_lv = lv;
+                        r_s = s;
                     }
                 }
-                // Le rayon d'ombre, pour le seul survivant. Estimateur
-                // MIS-RIS : contribution × (somme des poids) / p̂ — le
-                // « ÷ M » vit déjà dans le dénominateur de chaque poids.
-                if r_target > 0.0
-                    && !occluded_within(p + n * SHADOW_BIAS, r_dir, r_dist - 2.0 * SHADOW_BIAS)
-                {
-                    radiance += throughput * r_contrib * (w_sum / r_target);
+                // Le réservoir du jour, en convention (W, M) : W = somme
+                // des poids / p̂ (le « ÷ M » du MIS-RIS vit déjà dans
+                // chaque dénominateur), M = la confiance (les candidats
+                // que ce réservoir résume).
+                var r_w = 0.0;
+                if r_s.p_hat > 0.0 {
+                    r_w = w_sum / r_s.p_hat;
+                }
+                var r_m = f32(m_candidates);
+
+                // RÉUTILISATION TEMPORELLE (ReSTIR) : le réservoir que ce
+                // point de surface avait HIER (reprojeté par le motion
+                // vector) se rejoue au point d'AUJOURD'HUI, et les deux
+                // fusionnent — pondérés par leur confiance M. L'historique
+                // résume jusqu'à 20 frames de candidats : M efficace ×120
+                // sans payer un seul candidat de plus. La fusion à
+                // confiance constante est LÉGÈREMENT biaisée aux
+                // désocclusions (l'ombre d'hier assombrit un bord frais
+                // une frame) — le prix standard, que le débruiteur lisse.
+                let temporal = bounce == 0u && (u.restir & 1u) != 0u;
+                if temporal && res_read >= 0 && (u.restir & 2u) == 0u {
+                    let prev = reservoirs[u32(res_read)];
+                    let p_uv = unpack2x16unorm(bitcast<u32>(prev.x));
+                    let p_li = u32(prev.w + 0.5);
+                    let p_w = prev.y;
+                    // Confiance BORNÉE : sans plafond, l'historique
+                    // écraserait chaque frame fraîche pour toujours.
+                    let p_m = min(prev.z, 20.0 * f32(MAX_RIS_CANDIDATES));
+                    if p_m > 0.0 && p_w > 0.0 && p_li < u.light_count {
+                        let s_prev = eval_light_sample(sp, p_li, p_uv.x, p_uv.y);
+                        if s_prev.p_hat > 0.0 {
+                            // Fusion : chaque réservoir pèse
+                            // p̂ × W × M ; le gagnant emporte l'échantillon,
+                            // les confiances s'additionnent.
+                            let w_cur = r_s.p_hat * r_w * r_m;
+                            let w_prev = s_prev.p_hat * p_w * p_m;
+                            let w_total = w_cur + w_prev;
+                            if w_total > 0.0 && rand(state) * w_total < w_prev {
+                                r_li = p_li;
+                                r_lu = p_uv.x;
+                                r_lv = p_uv.y;
+                                r_s = s_prev;
+                            }
+                            r_m = r_m + p_m;
+                            if r_s.p_hat > 0.0 {
+                                r_w = w_total / (r_m * r_s.p_hat);
+                            }
+                        }
+                    }
+                }
+
+                // Le rayon d'ombre, pour le seul survivant. Un échantillon
+                // occlus contribue zéro — mais son réservoir SURVIT tel
+                // quel : le « visibility reuse » (tuer le réservoir
+                // occlus) conditionne l'historique sur la visibilité sans
+                // renormaliser W, et c'est un vrai biais — mesuré ici à
+                // +7,6 % de luminance sur la moyenne convergée (l'ombre
+                // se paie deux fois nulle part). Sans le kill : −0,04 %,
+                // du bruit Monte-Carlo. La cible p̂ reste l'éclairage
+                // SANS ombre ; la visibilité reste un facteur payé au
+                // moment de briller, jamais mémorisé.
+                if r_s.p_hat > 0.0 && r_w > 0.0 {
+                    if !occluded_within(
+                        p + n * SHADOW_BIAS,
+                        r_s.dir,
+                        r_s.dist - 2.0 * SHADOW_BIAS,
+                    ) {
+                        radiance += throughput * r_s.contrib * r_w;
+                    }
+                }
+                if temporal {
+                    reservoirs[res_write] = vec4f(
+                        bitcast<f32>(pack2x16unorm(vec2f(r_lu, r_lv))),
+                        r_w,
+                        r_m,
+                        f32(r_li),
+                    );
                 }
             }
         }
@@ -1652,6 +1794,46 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     let rd0 = normalize(u.forward + cx * u.half_w * u.right + cy * u.half_h * u.up);
     let prim = intersect_scene_alpha(u.eye, rd0);
 
+    // Motion vector : le point touché sait où il était HIER (prev_pos,
+    // résolu par la traversée, transformations d'instance comprises).
+    // Calculé AVANT le chemin : la réutilisation temporelle de ReSTIR
+    // reprojette le réservoir d'hier avec — le G-buffer le range ensuite.
+    var mv = vec2f(0.0);
+    if prim.ok && prim.prev_valid {
+        let cur_pos = u.eye + rd0 * prim.t;
+        mv = screen_pos_prev(prim.prev_pos) - screen_pos(cur_pos);
+    } else if prim.ok {
+        // Le sol : immobile — le mouvement vient de la caméra.
+        let cur_pos = u.eye + rd0 * prim.t;
+        mv = screen_pos_prev(cur_pos) - screen_pos(cur_pos);
+    } else {
+        // Le CIEL. « C'est juste une image » — justement : un motion
+        // vector nul dit au débruiteur « ce pixel n'a pas bougé »,
+        // alors qu'en tournant la caméra la skybox défile à l'écran.
+        // DLSS mélangeait donc chaque pixel de ciel avec l'historique
+        // d'un AUTRE point du ciel : la traînée. Le ciel est un point
+        // à l'infini : on projette un point très loin sur le rayon —
+        // la rotation compte, la translation devient négligeable.
+        let far_pos = u.eye + rd0 * 1e6;
+        mv = screen_pos_prev(far_pos) - screen_pos(far_pos);
+    }
+
+    // Les deux pages du réservoir ReSTIR : on écrit celle du jour
+    // (parité de la frame), on lit celle d'hier — au pixel où CE point
+    // de surface se trouvait, dit le motion vector.
+    let npix = u.size.x * u.size.y;
+    let parity = u.frame_index & 1u;
+    let res_write = select(pixel_index, pixel_index + npix, parity == 1u);
+    var res_read = -1;
+    if (u.restir & 1u) != 0u {
+        let prev_f = vec2f(f32(gid.x) + 0.5, f32(gid.y) + 0.5) + mv;
+        let pxp = vec2i(floor(prev_f));
+        if pxp.x >= 0 && pxp.y >= 0 && pxp.x < i32(u.size.x) && pxp.y < i32(u.size.y) {
+            let idx = u32(pxp.y) * u.size.x + u32(pxp.x);
+            res_read = i32(select(idx + npix, idx, parity == 1u));
+        }
+    }
+
     var sample_sum = vec3f(0.0);
     for (var s = 0u; s < u.samples_per_frame; s++) {
         // Le rayon part d'un point décalé DANS le pixel (pas son centre) :
@@ -1666,7 +1848,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let px = (f32(gid.x) + jx) / f32(u.size.x) * 2.0 - 1.0;
         let py = 1.0 - (f32(gid.y) + jy) / f32(u.size.y) * 2.0;
         let rd = normalize(u.forward + px * u.half_w * u.right + py * u.half_h * u.up);
-        sample_sum += trace_path(u.eye, rd, &state, prim, u.jitter_fixed == 1u);
+        // Seul le premier échantillon touche le réservoir (en temps réel
+        // il n'y en a qu'un ; en accumulation le flag est éteint).
+        let read = select(-1, res_read, s == 0u);
+        sample_sum += trace_path(u.eye, rd, &state, prim, u.jitter_fixed == 1u, res_write, read);
     }
 
     // Le G-buffer pour DLSS : ce que le premier impact révèle de la
@@ -1687,29 +1872,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         }
         textureStore(out_depth, px, vec4f(depth, 0.0, 0.0, 0.0));
 
-        // Motion vectors : le point touché sait où il était HIER
-        // (prev_pos, résolu par la traversée, transformations d'instance
-        // comprises). On projette les deux positions à l'écran ; la
-        // différence, en pixels, est le motion vector.
-        var mv = vec2f(0.0);
-        if prim.ok && prim.prev_valid {
-            let cur_pos = u.eye + rd0 * prim.t;
-            mv = screen_pos_prev(prim.prev_pos) - screen_pos(cur_pos);
-        } else if prim.ok {
-            // Le sol : immobile — le mouvement vient de la caméra.
-            let cur_pos = u.eye + rd0 * prim.t;
-            mv = screen_pos_prev(cur_pos) - screen_pos(cur_pos);
-        } else {
-            // Le CIEL. « C'est juste une image » — justement : un motion
-            // vector nul dit au débruiteur « ce pixel n'a pas bougé »,
-            // alors qu'en tournant la caméra la skybox défile à l'écran.
-            // DLSS mélangeait donc chaque pixel de ciel avec l'historique
-            // d'un AUTRE point du ciel : la traînée. Le ciel est un point
-            // à l'infini : on projette un point très loin sur le rayon —
-            // la rotation compte, la translation devient négligeable.
-            let far_pos = u.eye + rd0 * 1e6;
-            mv = screen_pos_prev(far_pos) - screen_pos(far_pos);
-        }
+        // Motion vectors : calculés en tête de main() (la reprojection
+        // des réservoirs ReSTIR en avait besoin avant le chemin).
         textureStore(out_mv, px, vec4f(mv, 0.0, 0.0));
 
         // Normale + rugosité, albedos : les guides du débruiteur.
