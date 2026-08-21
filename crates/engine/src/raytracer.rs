@@ -562,6 +562,10 @@ pub struct RayTracer {
     dedup_pipeline: wgpu::ComputePipeline,
     /// L'étage spatial ReSTIR (après le rendu, paires réciproques).
     spatial_pipeline: wgpu::ComputePipeline,
+    /// La résolution du cache de radiance (avant le rendu).
+    cache_resolve_pipeline: wgpu::ComputePipeline,
+    /// Le cache de radiance (table de hachage monde, persistante).
+    cache_buffer: wgpu::Buffer,
     blit_pipeline: wgpu::RenderPipeline,
     /// Blit avec tone mapping : pour la sortie HDR de DLSS.
     tonemap_blit_pipeline: wgpu::RenderPipeline,
@@ -605,6 +609,10 @@ pub struct RayTracer {
     /// corrélations héritées du temporel — deux réservoirs frais sont
     /// réellement indépendants, la théorie GRIS s'applique sans excuse.
     pub restir_drop_history: bool,
+    /// Le CACHE DE RADIANCE (bit 3 + passe de résolution) : les chemins
+    /// se terminent au 2ᵉ rebond diffus dans la table de hachage monde.
+    /// ÉTEINT par défaut tant que son biais n'est pas mesuré propre.
+    pub radiance_cache: bool,
     /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
@@ -1441,6 +1449,18 @@ impl RayTracer {
                     },
                     count: None,
                 },
+                // 25 : le cache de radiance (table de hachage monde,
+                // persistante à travers les redimensionnements).
+                wgpu::BindGroupLayoutEntry {
+                    binding: 25,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let compute_pipeline_layout =
@@ -1477,6 +1497,27 @@ impl RayTracer {
             entry_point: Some("spatial_main"),
             compilation_options: Default::default(),
             cache: None,
+        });
+        // La résolution du cache de radiance (repli des accumulateurs,
+        // vieillissement, éviction).
+        let cache_resolve_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("pipeline résolution cache"),
+                layout: Some(&compute_pipeline_layout),
+                module: &compute_shader,
+                entry_point: Some("cache_resolve_main"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        // Le cache de radiance : 2²⁰ cellules de 32 octets, en espace
+        // MONDE — il survit aux redimensionnements de fenêtre (créé ici,
+        // pas dans create_size_dependent) et démarre à zéro (tag 0 =
+        // cellule vide).
+        let cache_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cache de radiance"),
+            size: 1_048_576 * 32,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
         });
 
         // --- Le pipeline de recopie plein écran -------------------------
@@ -1583,6 +1624,7 @@ impl RayTracer {
             &sky_view,
             &base_sampler,
             &sampler,
+            &cache_buffer,
             width,
             height,
         );
@@ -1591,6 +1633,8 @@ impl RayTracer {
             compute_pipeline,
             dedup_pipeline,
             spatial_pipeline,
+            cache_resolve_pipeline,
+            cache_buffer,
             blit_pipeline,
             tonemap_blit_pipeline,
             uniform_buffer,
@@ -1628,6 +1672,7 @@ impl RayTracer {
             restir_temporal: false,
             restir_spatial: false,
             restir_drop_history: false,
+            radiance_cache: false,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,
@@ -1671,6 +1716,7 @@ impl RayTracer {
         sky_view: &wgpu::TextureView,
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
+        cache_buffer: &wgpu::Buffer,
         width: u32,
         height: u32,
     ) -> SizeDependent {
@@ -1858,6 +1904,10 @@ impl RayTracer {
                 wgpu::BindGroupEntry {
                     binding: 24,
                     resource: dup_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 25,
+                    resource: cache_buffer.as_entire_binding(),
                 },
             ],
         });
@@ -2174,6 +2224,7 @@ impl RayTracer {
             &self.sky_view,
             &self.base_sampler,
             &self.sampler,
+            &self.cache_buffer,
             self.width,
             self.height,
         );
@@ -2640,7 +2691,7 @@ impl RayTracer {
                     | ((self.restir_spatial as u32) << 2)
             } else {
                 0
-            },
+            } | ((self.radiance_cache as u32) << 3),
             prev_forward: prev_cam.3.to_array(),
             _pad7: 0.0,
         };
@@ -2660,6 +2711,19 @@ impl RayTracer {
             pass.set_pipeline(&self.dedup_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+        }
+
+        // Passe 0 bis (cache de radiance) : replier les dépôts de la
+        // frame passée dans les valeurs résolues — le rendu qui suit
+        // lit un cache à jour et dépose dans des accumulateurs vides.
+        if (uniforms.restir & 8) != 0 {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("passe résolution cache"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(&self.cache_resolve_pipeline);
+            pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
+            pass.dispatch_workgroups(1_048_576 / 256, 1, 1);
         }
 
         // Passe 1 : le calcul. Un groupe de 8×8 pixels par workgroup.

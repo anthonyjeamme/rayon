@@ -233,6 +233,15 @@ impl ApplicationHandler for App {
                             if state.raytracer.restir_temporal { "ON" } else { "OFF" }
                         );
                     }
+                    // C : cache de radiance on/off — l'A/B des fps et de
+                    // l'éclairage indirect.
+                    Key::Character(c) if c == "c" || c == "C" => {
+                        state.raytracer.radiance_cache = !state.raytracer.radiance_cache;
+                        log::info!(
+                            "cache de radiance : {}",
+                            if state.raytracer.radiance_cache { "ON" } else { "OFF" }
+                        );
+                    }
                     // F1 : cycle DLSS Off → SuperResolution → RayReconstruction.
                     Key::Named(NamedKey::F1) => {
                         let next = match state.dlss_wanted {
@@ -320,6 +329,12 @@ impl State {
         // 99 % du sans-ReSTIR, et il éteint la plaque granuleuse des
         // zones presque entièrement masquées (bas-droite du spawn).
         raytracer.restir_spatial = true;
+        // Le CACHE DE RADIANCE : les chemins se terminent au 2ᵉ rebond
+        // diffus dans la table de hachage monde (biais mesuré −0,07 %,
+        // pièce noire 3 pixels résiduels après traversée de mur pendant
+        // la chauffe — les chemins nés dans la matière ne déposent
+        // rien). Touche C pour l'A/B (fps, éclairage indirect).
+        raytracer.radiance_cache = true;
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(

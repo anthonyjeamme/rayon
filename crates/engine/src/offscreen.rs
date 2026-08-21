@@ -65,6 +65,10 @@ pub struct OffscreenConfig {
     /// INSTRUMENT : jeter l'historique chaque frame (spatial seul,
     /// entrées réellement indépendantes — l'oracle de la fusion).
     pub restir_drop_history: bool,
+    /// Le CACHE DE RADIANCE (terminaison des chemins au 2ᵉ rebond
+    /// diffus). La chauffe (warmup/restir_frames) le remplit — la table
+    /// démarre vide à chaque création de GpuContext.
+    pub radiance_cache: bool,
     /// MOYENNER n frames dans l'accumulateur (linéaire, en float) avant
     /// la lecture : l'instrument à biais — une moyenne convergée ne
     /// souffre ni des étincelles écrêtées ni de la quantification 8
@@ -225,6 +229,7 @@ pub fn render_to_rgba_configured(
             raytracer.restir_temporal = config.restir_frames > 1;
             raytracer.restir_spatial = config.restir_spatial;
             raytracer.restir_drop_history = config.restir_drop_history;
+            raytracer.radiance_cache = config.radiance_cache;
             let drift = glam::Vec3::from(config.drift);
             let cam_at = |i: u32| -> Camera {
                 let mut c = *camera;

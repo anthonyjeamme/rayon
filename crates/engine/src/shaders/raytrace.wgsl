@@ -65,8 +65,9 @@ struct RtUniforms {
     // ReSTIR : bit 0 = réutilisation temporelle active, bit 1 = jeter
     // l'historique (les index de lampes viennent d'être renumérotés par
     // un changement de résidence — les réservoirs pointeraient n'importe
-    // où), bit 2 = tap spatial + carte de duplication (expérimental,
-    // éteint par défaut : +5,2 % de biais mesuré, voir la fusion).
+    // où), bit 2 = étage spatial (paires réciproques + carte de
+    // duplication), bit 3 = cache de radiance (terminaison des chemins
+    // au 2ᵉ rebond diffus dans la table de hachage monde).
     prev_up: vec3f,      restir: u32,
     prev_forward: vec3f, _pad7: f32,
 };
@@ -110,6 +111,122 @@ struct Reservoir {
 // plafond ne fond pas, et la boucle d'amplification repart (mesuré :
 // rayon 16 + fenêtre 9×9 → +5,9 % de biais, collance ×1,6).
 const RESTIR_SPATIAL_RADIUS: f32 = 8.0;
+
+// Le CACHE DE RADIANCE (façon SHaRC, le cache de production NVIDIA) :
+// une table de hachage en espace MONDE. Chaque cellule (voxel de 50 cm)
+// accumule la radiance SORTANTE mesurée aux sommets diffus des chemins ;
+// les chemins suivants, arrivés au 2ᵉ rebond diffus, s'y TERMINENT en
+// lisant la valeur au lieu de continuer à rebondir. Le multi-rebond se
+// construit tout seul, frame après frame : la valeur déposée contient
+// déjà les terminaisons d'hier.
+//   tag       : l'empreinte de la cellule (0 = vide) — deux hachages
+//               indépendants, l'index et l'empreinte, pour détecter les
+//               collisions au lieu de mélanger deux endroits du monde ;
+//   ar/ag/ab  : l'accumulateur de la frame (virgule fixe 1/1024, atomique) ;
+//   an        : le nombre d'échantillons de la frame ;
+//   packed_*  : la radiance RÉSOLUE (f16 : r, g | b, confiance) — l'EMA
+//               que la passe de résolution replie chaque frame ;
+//   age       : frames sans dépôt — l'éviction des cellules mortes.
+struct CacheEntry {
+    tag: atomic<u32>,
+    ar: atomic<u32>,
+    ag: atomic<u32>,
+    ab: atomic<u32>,
+    an: atomic<u32>,
+    packed_rg: u32,
+    packed_bc: u32,
+    age: u32,
+}
+@group(0) @binding(25) var<storage, read_write> radiance_cache: array<CacheEntry>;
+
+// 2²⁰ cellules × 32 o = 32 Mo. Les cellules ACTIVES (traversées par des
+// chemins d'une frame) se comptent en dizaines de milliers : la table
+// est creuse, les collisions rares — et détectées par l'empreinte.
+const CACHE_TABLE_SIZE: u32 = 1048576u;
+const CACHE_CELL_SIZE: f32 = 0.5;
+// La confiance minimale pour qu'une lecture TERMINE un chemin : en
+// dessous, la cellule apprend encore et les chemins continuent de
+// tracer (et de la nourrir).
+const CACHE_MIN_CONFIDENCE: f32 = 32.0;
+
+// L'index et l'empreinte d'un point du monde. Deux mélanges différents
+// des mêmes coordonnées de cellule ; l'empreinte est forcée non nulle
+// (0 veut dire « vide »).
+fn cache_slot(p: vec3f, n: vec3f) -> vec2u {
+    let ci = vec3i(floor(p / CACHE_CELL_SIZE));
+    // bitcast : la conversion u32(i32 négatif) n'est pas définie, les
+    // bits eux-mêmes suffisent au hachage.
+    let c = vec3u(bitcast<u32>(ci.x), bitcast<u32>(ci.y), bitcast<u32>(ci.z));
+    // Le SEAU DE NORMALE (6 faces) entre dans le hachage : une cellule
+    // à cheval sur un mur ne mélange plus ses deux côtés — sans ça, la
+    // pièce noire boirait la lumière du dehors par ses propres murs.
+    let an = abs(n);
+    var axis = 0u;
+    if an.y >= an.x && an.y >= an.z {
+        axis = 1u;
+    } else if an.z >= an.x {
+        axis = 2u;
+    }
+    let bucket = axis * 2u + select(0u, 1u, n[axis] < 0.0);
+    // Deux empreintes INDÉPENDANTES du même mélange à avalanche
+    // complète (graines différentes) : la première version (xor de
+    // produits, un seul tour) laissait ~1 % de fausses correspondances
+    // — 2 419 pixels de plein soleil DANS la pièce noire, mesurés.
+    let h = cache_mix(c, bucket, 0x9e3779b9u);
+    let t = cache_mix(c, bucket, 0x85ebca6bu);
+    return vec2u(h & (CACHE_TABLE_SIZE - 1u), max(t, 1u));
+}
+
+// Un hachage à avalanche complète (finalisateur de Murmur3, multiplic-
+// ateurs de lowbias32) : chaque bit d'entrée retourne ~la moitié des
+// bits de sortie — deux cellules voisines n'ont plus d'empreintes
+// corrélées.
+fn cache_mix(c: vec3u, bucket: u32, seed: u32) -> u32 {
+    var x = c.x * 0x8da6b343u ^ c.y * 0xd8163841u ^ c.z * 0xcb1ab31fu ^ bucket * 0x91e10da5u ^ seed;
+    x = x ^ (x >> 16u);
+    x = x * 0x7feb352du;
+    x = x ^ (x >> 15u);
+    x = x * 0x846ca68bu;
+    x = x ^ (x >> 16u);
+    return x;
+}
+
+// Déposer une radiance sortante dans la cellule du point p. La cellule
+// se réclame par échange atomique sur l'empreinte : vide → à nous,
+// même empreinte → cumul, autre empreinte → collision, on passe (une
+// frame plus tard l'éviction aura peut-être libéré la place).
+fn cache_deposit(p: vec3f, n: vec3f, v: vec3f) {
+    let slot = cache_slot(p, n);
+    // On ne dépose que si la cellule est VRAIMENT à nous : l'échange a
+    // eu lieu, ou l'empreinte en place est déjà la nôtre. L'échange
+    // « weak » peut échouer à tort (old_value = 0 sans avoir échangé) —
+    // déposer quand même polluerait un slot sans empreinte, qu'une
+    // autre cellule hériterait plus tard avec ses accumulateurs pleins.
+    let claim = atomicCompareExchangeWeak(&radiance_cache[slot.x].tag, 0u, slot.y);
+    if !claim.exchanged && claim.old_value != slot.y {
+        return;
+    }
+    let q = clamp(v, vec3f(0.0), vec3f(4000.0)) * 1024.0;
+    atomicAdd(&radiance_cache[slot.x].ar, u32(q.r));
+    atomicAdd(&radiance_cache[slot.x].ag, u32(q.g));
+    atomicAdd(&radiance_cache[slot.x].ab, u32(q.b));
+    atomicAdd(&radiance_cache[slot.x].an, 1u);
+}
+
+// Lire la cellule du point p : la radiance résolue si la cellule est
+// mûre, sinon w = 0 (le chemin continue à tracer).
+fn cache_lookup(p: vec3f, n: vec3f) -> vec4f {
+    let slot = cache_slot(p, n);
+    if atomicLoad(&radiance_cache[slot.x].tag) != slot.y {
+        return vec4f(0.0);
+    }
+    let rg = unpack2x16float(radiance_cache[slot.x].packed_rg);
+    let bc = unpack2x16float(radiance_cache[slot.x].packed_bc);
+    if bc.y < CACHE_MIN_CONFIDENCE {
+        return vec4f(0.0);
+    }
+    return vec4f(rg.x, rg.y, bc.x, 1.0);
+}
 
 struct Triangle {
     v0: vec3f,
@@ -1198,6 +1315,21 @@ fn trace_path(
     // Le chemin s'est-il éteint sous la surface ? C'est une perte RÉELLE
     // du lobe, à ne pas confondre avec un budget de rebonds épuisé.
     var dead = false;
+    // Le carnet du CACHE DE RADIANCE : jusqu'à DEUX sommets diffus
+    // (position, normale, throughput et radiance déjà accumulée à
+    // l'arrivée) — en fin de chemin, ce qui s'est ajouté APRÈS un
+    // sommet, ramené à son throughput, est la radiance sortante qu'on
+    // y dépose. Deux et pas plus : ces tableaux privés vivent dans les
+    // registres de CHAQUE thread du megakernel, cache éteint compris —
+    // le multi-rebond profond s'assemble de toute façon par
+    // rétroaction (le dépôt d'un sommet contient les terminaisons en
+    // cache de sa propre suite).
+    var cache_ok = u.furnace == 0u && (u.restir & 8u) != 0u;
+    var cv_count = 0u;
+    var cv_pos: array<vec3f, 2>;
+    var cv_nrm: array<vec3f, 2>;
+    var cv_thr: array<vec3f, 2>;
+    var cv_snap: array<vec3f, 2>;
     // Le MIS (multiple importance sampling) : les lampes sont comptées
     // par DEUX stratégies — l'échantillonnage direct (viser la lampe) et
     // le rebond BRDF (la toucher en suivant la matière). Chacune excelle
@@ -1241,6 +1373,16 @@ fn trace_path(
             radiance += throughput * sky_radiance(rd);
             escaped = true;
             break;
+        }
+        // Une CAMÉRA DANS LA MATIÈRE (le rayon primaire émerge d'un dos
+        // de surface) produit des chemins absurdes — tunnels à travers
+        // les dalles, rayons d'ombre nés dans la pierre. Les afficher
+        // est sans gravité (une frame bizarre), mais les DÉPOSER
+        // empoisonne le cache pour tout le monde : mesuré dans la pièce
+        // noire, 2 393 pixels de plein soleil après une traversée de
+        // mur pendant la chauffe. Un tel chemin ne touche pas au cache.
+        if bounce == 0u && dot(hit.normal, rd) > 0.0 {
+            cache_ok = false;
         }
 
         // Le glow des textures émissives : de la lumière que la NEE ne
@@ -1397,6 +1539,33 @@ fn trace_path(
             p_spec = w_spec / (w_spec + w_diff);
             if w_diff > 1e-6 && w_spec > 1e-6 {
                 p_spec = clamp(p_spec, 0.05, 0.95);
+            }
+        }
+
+        // Le CACHE DE RADIANCE, aux sommets à dominante diffuse (un lobe
+        // spéculaire est directionnel, une cellule ne l'est pas) :
+        //  - au 2ᵉ rebond et au-delà, une cellule MÛRE termine le chemin
+        //    — sa valeur remplace NEE + tous les rebonds restants (elle
+        //    les contient, dépôts d'hier compris : le multi-rebond
+        //    s'auto-construit) ;
+        //  - sinon, le sommet s'inscrit au carnet : il recevra en dépôt
+        //    tout ce que le chemin ajoute après lui. Le 1ᵉʳ rebond ne
+        //    lit jamais (le direct + ReSTIR y font le travail propre),
+        //    mais il dépose.
+        if cache_ok && p_spec < 0.5 && bounce >= 1u {
+            if bounce >= 2u {
+                let cached = cache_lookup(p, n);
+                if cached.w > 0.0 {
+                    radiance += throughput * cached.rgb;
+                    break;
+                }
+            }
+            if cv_count < 2u {
+                cv_pos[cv_count] = p;
+                cv_nrm[cv_count] = n;
+                cv_thr[cv_count] = throughput;
+                cv_snap[cv_count] = radiance;
+                cv_count++;
             }
         }
 
@@ -1856,6 +2025,20 @@ fn trace_path(
         // reste dans `throughput` EST le rendement du lobe : 1 = parfait.
         // (Sauf si le chemin s'est échappé : le ciel est déjà compté.)
         radiance += throughput;
+    }
+    // Les DÉPÔTS du cache : pour chaque sommet du carnet, ce que le
+    // chemin a rapporté APRÈS lui, ramené à son throughput — un
+    // estimateur sans biais de la radiance sortante du sommet (la
+    // roulette russe est déjà dans les contributions, l'espérance
+    // tient). Canal à throughput nul : rien à dire, on dépose zéro.
+    for (var k = 0u; k < cv_count; k++) {
+        let suffix = radiance - cv_snap[k];
+        let t = max(cv_thr[k], vec3f(1e-6));
+        cache_deposit(
+            cv_pos[k],
+            cv_nrm[k],
+            select(suffix / t, vec3f(0.0), cv_thr[k] < vec3f(1e-6)),
+        );
     }
     return radiance;
 }
@@ -2428,4 +2611,49 @@ fn camera_ray(px: vec2i) -> vec3f {
     let ndcx = (f32(px.x) + 0.5) / f32(u.size.x) * 2.0 - 1.0;
     let ndcy = 1.0 - (f32(px.y) + 0.5) / f32(u.size.y) * 2.0;
     return normalize(u.forward + ndcx * u.half_w * u.right + ndcy * u.half_h * u.up);
+}
+
+// La RÉSOLUTION du cache de radiance (avant le rendu) : replier les
+// accumulateurs de la frame passée dans la valeur résolue (moyenne
+// pondérée par le nombre d'échantillons, confiance plafonnée — une
+// EMA dont le pas s'adapte : cellule jeune = grands pas, cellule mûre
+// = lissage), remettre les accumulateurs à zéro, vieillir et ÉVICTER
+// les cellules qui n'ont rien reçu depuis 300 frames (lumières ou
+// géométrie changées, caméra partie ailleurs — la place se libère).
+@compute @workgroup_size(256)
+fn cache_resolve_main(@builtin(global_invocation_id) gid: vec3u) {
+    let i = gid.x;
+    if i >= CACHE_TABLE_SIZE {
+        return;
+    }
+    if atomicLoad(&radiance_cache[i].tag) == 0u {
+        return;
+    }
+    let n = atomicExchange(&radiance_cache[i].an, 0u);
+    let r = atomicExchange(&radiance_cache[i].ar, 0u);
+    let g = atomicExchange(&radiance_cache[i].ag, 0u);
+    let b = atomicExchange(&radiance_cache[i].ab, 0u);
+    if n == 0u {
+        radiance_cache[i].age += 1u;
+        if radiance_cache[i].age > 300u {
+            atomicStore(&radiance_cache[i].tag, 0u);
+            radiance_cache[i].packed_rg = 0u;
+            radiance_cache[i].packed_bc = 0u;
+            radiance_cache[i].age = 0u;
+        }
+        return;
+    }
+    let fresh = vec3f(f32(r), f32(g), f32(b)) / (1024.0 * f32(n));
+    let rg = unpack2x16float(radiance_cache[i].packed_rg);
+    let bc = unpack2x16float(radiance_cache[i].packed_bc);
+    let old = vec3f(rg.x, rg.y, bc.x);
+    let conf = bc.y;
+    // Confiance plafonnée à 1024 échantillons : au-delà, l'EMA glisse
+    // à pas constant — le cache suit les lumières qui bougent au lieu
+    // de fossiliser sa première impression.
+    let conf_new = min(conf + f32(n), 1024.0);
+    let blended = mix(old, fresh, f32(n) / max(conf + f32(n), 1.0));
+    radiance_cache[i].packed_rg = pack2x16float(blended.rg);
+    radiance_cache[i].packed_bc = pack2x16float(vec2f(blended.b, conf_new));
+    radiance_cache[i].age = 0u;
 }

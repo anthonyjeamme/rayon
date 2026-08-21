@@ -891,6 +891,227 @@ fn dump_restir_dlss() {
 
 #[test]
 #[ignore]
+fn dump_cache_ab() {
+    // Le tableau de bord du CACHE DE RADIANCE : biais convergé (le
+    // cache remplace les rebonds 2+ par une valeur apprise — s'il perd
+    // ou invente de l'énergie indirecte, c'est ici), biais local, et
+    // bruit d'une frame (la promesse : MOINS de bruit indirect, les
+    // rebonds profonds ne re-flottent plus). La chauffe (240 frames)
+    // remplit la table avant toute mesure — un cache froid ne termine
+    // rien (confiance sous le seuil) et mesurerait le chemin nu.
+    // `cargo test -p engine --test golden -- --ignored dump_cache_ab --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera::default_orbit();
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let mut render = |name: &str, warmup: u32, avg: u32, cache: bool| -> Vec<f64> {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                warmup_frames: warmup,
+                average_frames: avg,
+                radiance_cache: cache,
+                ..Default::default()
+            },
+        )
+        .expect("rendu hors écran");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    let truth = render("cache-truth", 0, 300, false);
+    let off_avg2 = render("cache-off-avg2", 301, 300, false);
+    let on_avg = render("cache-on-avg", 240, 300, true);
+    let off_a = render("cache-off", 30, 1, false);
+    let on_a = render("cache-on", 240, 1, true);
+    let mask: Vec<bool> = truth.iter().map(|&t| t > 0.01).collect();
+    let masked = mask.iter().filter(|&&m| m).count().max(1);
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let local = |img: &[f64]| -> (f64, f64) {
+        let mut devs: Vec<f64> = truth
+            .iter()
+            .zip(img.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((t, x), _)| (x - t).abs() / t.max(1e-4))
+            .collect();
+        devs.sort_by(f64::total_cmp);
+        let mean_dev = devs.iter().sum::<f64>() / devs.len() as f64;
+        (mean_dev, devs[devs.len() * 95 / 100])
+    };
+    let rms = |a: &[f64]| {
+        let sum: f64 = truth
+            .iter()
+            .zip(a.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((t, x), _)| (x - t) * (x - t))
+            .sum();
+        (sum / masked as f64).sqrt()
+    };
+    eprintln!(
+        "CACHE DE RADIANCE — biais convergé : {:+.2} %",
+        100.0 * (mean(&on_avg) - mean(&truth)) / mean(&truth)
+    );
+    let (floor_mean, floor_p95) = local(&off_avg2);
+    let (on_mean, on_p95) = local(&on_avg);
+    eprintln!(
+        "biais LOCAL : témoin MC {:.1} % (p95 {:.1} %) — cache {:.1} % (p95 {:.1} %)",
+        100.0 * floor_mean,
+        100.0 * floor_p95,
+        100.0 * on_mean,
+        100.0 * on_p95
+    );
+    eprintln!(
+        "bruit RMS 1 frame : sans {:.5}, avec {:.5} ({:.1} %)",
+        rms(&off_a),
+        rms(&on_a),
+        100.0 * rms(&on_a) / rms(&off_a)
+    );
+    // La carte du biais : rouge = le cache invente, bleu = il perd.
+    let mut heat = image::RgbImage::new(WIDTH, HEIGHT);
+    for (i, px) in heat.pixels_mut().enumerate() {
+        let d = (on_avg[i] - truth[i]) / truth[i].max(1e-4);
+        let r = (d.max(0.0) * 4.0 * 255.0).min(255.0) as u8;
+        let b = ((-d).max(0.0) * 4.0 * 255.0).min(255.0) as u8;
+        *px = image::Rgb([r, if mask[i] { 24 } else { 0 }, b]);
+    }
+    heat.save(dir.join("cache-bias-map.png")).unwrap();
+}
+
+#[test]
+#[ignore]
+fn dump_cache_noire() {
+    // La PIÈCE NOIRE, version cache de radiance : le test de FUITE le
+    // plus dur. La caméra commence DEHORS en plein jour (la chauffe
+    // remplit le cache de cellules très lumineuses), puis dérive à
+    // travers le mur jusqu'au cœur du bunker — la frame mesurée est à
+    // l'intérieur, à 1 échantillon, cache actif. Le danger propre au
+    // cache : un voxel à cheval sur un mur (ou le sol qui continue
+    // dessous) sert sa lumière du dehors à un chemin du dedans. Le
+    // seau de normale coupe les faces opposées ; ce test dit ce qui
+    // reste. Zéro strict attendu ; chaque pixel non noir est chiffré.
+    // `cargo test -p engine --test golden -- --ignored dump_cache_noire --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let center = glam::Vec3::from(engine::world::BUNKER_CENTER);
+    let inside = center + glam::Vec3::new(-1.4, -0.6, -1.1);
+    let outside = center + glam::Vec3::new(14.0, 6.0, 11.0);
+    const WARM: u32 = 150;
+    let drift = (inside - outside) / WARM as f32;
+    let camera = Camera {
+        eye: outside,
+        target: outside + (center - outside).normalize() * 4.0,
+        ..Camera::default_orbit()
+    };
+    let mut shoot = |cache: bool| -> Vec<u8> {
+        engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            &camera,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                sun: true,
+                sky_intensity: Some(1.2),
+                warmup_frames: WARM,
+                radiance_cache: cache,
+                drift: drift.to_array(),
+                ..Default::default()
+            },
+        )
+        .expect("rendu pièce noire cache")
+    };
+    // Le TÉMOIN sans cache : la même trajectoire, le même 1 spp — si
+    // lui aussi fuit, la fuite n'est pas dans le cache.
+    let control = shoot(false);
+    let control_lit = control
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count();
+    eprintln!("témoin SANS cache : {control_lit} pixels non noirs");
+    // Le DISCRIMINANT : cache actif mais chauffe ENTIÈREMENT dedans
+    // (aucune frame n'a vu le soleil). Tout dépôt intérieur vaut zéro —
+    // un pixel brillant ici ne peut venir que de la mécanique du cache
+    // elle-même, pas d'une vraie lumière stockée.
+    let inside_only = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &Camera {
+            eye: inside,
+            target: center,
+            ..Camera::default_orbit()
+        },
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            sun: true,
+            sky_intensity: Some(1.2),
+            warmup_frames: WARM,
+            radiance_cache: true,
+            ..Default::default()
+        },
+    )
+    .expect("rendu pièce noire cache statique");
+    let inside_lit = inside_only
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count();
+    eprintln!("cache, chauffe DEDANS uniquement : {inside_lit} pixels non noirs");
+    let pixels = shoot(true);
+    let lit = pixels
+        .chunks_exact(4)
+        .filter(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+        .count();
+    let max = pixels
+        .chunks_exact(4)
+        .map(|px| px[0].max(px[1]).max(px[2]))
+        .max()
+        .unwrap_or(0);
+    eprintln!(
+        "PIÈCE NOIRE avec cache : {lit} pixels non noirs (sur {}), maximum {max}/255",
+        pixels.len() / 4
+    );
+    if lit != 0 {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut img = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels.clone()).unwrap();
+        for px in img.pixels_mut() {
+            px.0 = [
+                px.0[0].saturating_mul(16),
+                px.0[1].saturating_mul(16),
+                px.0[2].saturating_mul(16),
+                255,
+            ];
+        }
+        img.save(dir.join("cache-noire.png")).unwrap();
+    }
+}
+
+#[test]
+#[ignore]
 fn dump_restir_noir() {
     // L'instrument des POINTS NOIRS COLLANTS. Observation d'Anthony
     // (2026-08-21, DLSS coupé) : un nombre anormal de pixels NOIRS dans
