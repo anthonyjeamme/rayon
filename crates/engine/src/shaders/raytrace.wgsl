@@ -1665,12 +1665,37 @@ fn trace_path(
                 // SANS ombre ; la visibilité reste un facteur payé au
                 // moment de briller, jamais mémorisé.
                 if r_s.p_hat > 0.0 && r_w > 0.0 {
+                    var shade = r_s;
+                    var shade_scale = r_w;
+                    if temporal {
+                        // L'OMBRAGE RETIRE UN POINT FRAIS sur la lampe
+                        // élue, à chaque frame. Le réservoir mémorise SON
+                        // point (la chaîne n'y touche pas), mais briller
+                        // avec lui FIGEAIT aussi le rayon d'ombre : un
+                        // gagnant occlus = un pixel noir incrusté toute
+                        // sa mémoire, une pénombre = un motif stable — le
+                        // poivre-et-sel que le débruiteur garde, vu à
+                        // l'écran. Avec un point frais, la MAGNITUDE
+                        // reste celle, stable, du réservoir (W × p̂ se
+                        // conserve : le ratio p̂mémoire/p̂frais
+                        // renormalise), mais visibilité et pénombre
+                        // RE-FLOTTENT frame après frame — le bruit que
+                        // DLSS fond. Prix : les pénombres se moyennent
+                        // sur le panneau (léger adoucissement).
+                        let fu = rand(state);
+                        let fv = rand(state);
+                        let s2 = eval_light_sample(sp, r_li, fu, fv);
+                        if s2.p_hat > 0.0 {
+                            shade = s2;
+                            shade_scale = r_w * r_s.p_hat / s2.p_hat;
+                        }
+                    }
                     if !occluded_within(
                         p + n * SHADOW_BIAS,
-                        r_s.dir,
-                        r_s.dist - 2.0 * SHADOW_BIAS,
+                        shade.dir,
+                        shade.dist - 2.0 * SHADOW_BIAS,
                     ) {
-                        radiance += throughput * r_s.contrib * r_w;
+                        radiance += throughput * shade.contrib * shade_scale;
                     }
                     // Un gagnant occlus contribue zéro, et son réservoir
                     // survit TEL QUEL. Toute punition liée à la
