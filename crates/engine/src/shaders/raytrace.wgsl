@@ -1477,15 +1477,29 @@ fn trace_path(
                 // confiance constante est LÉGÈREMENT biaisée aux
                 // désocclusions (l'ombre d'hier assombrit un bord frais
                 // une frame) — le prix standard, que le débruiteur lisse.
-                let temporal = bounce == 0u && (u.restir & 1u) != 0u;
+                let restir_on = bounce == 0u && (u.restir & 1u) != 0u;
+                // L'historique ne s'applique qu'aux surfaces à dominante
+                // DIFFUSE. Sur un métal poli, la cible p̂ est une aiguille
+                // (le lobe GGX) : chaque pixel fige SON point brillant sur
+                // la lampe et le garde 20 frames — des paillettes STABLES
+                // que le débruiteur prend pour du signal (vu sur les
+                // pylônes d'acier). Le spéculaire net reste donc au tirage
+                // frais par frame — un bruit qui flotte, que DLSS fond.
+                let temporal = restir_on && p_spec < 0.5;
                 if temporal && res_read >= 0 && (u.restir & 2u) == 0u {
                     let prev = reservoirs[u32(res_read)];
                     let p_uv = unpack2x16unorm(bitcast<u32>(prev.x));
                     let p_li = u32(prev.w + 0.5);
                     let p_w = prev.y;
-                    // Confiance BORNÉE : sans plafond, l'historique
-                    // écraserait chaque frame fraîche pour toujours.
-                    let p_m = min(prev.z, 20.0 * f32(MAX_RIS_CANDIDATES));
+                    // Confiance BORNÉE, et COURTE : ~4 frames de mémoire.
+                    // Sans plafond l'historique écraserait chaque frame
+                    // fraîche pour toujours ; trop long, un gagnant
+                    // OCCLUS (p̂ ignore l'ombre) incruste un pixel noir
+                    // au milieu d'une flaque de lumière pendant toute sa
+                    // mémoire — un poivre-et-sel STABLE que le débruiteur
+                    // prend pour du signal. Mesuré à ×20 sur les sols
+                    // éclairés ; ×4 le ramène sous ce que DLSS-RR fond.
+                    let p_m = min(prev.z, 4.0 * f32(MAX_RIS_CANDIDATES));
                     if p_m > 0.0 && p_w > 0.0 && p_li < u.light_count {
                         let s_prev = eval_light_sample(sp, p_li, p_uv.x, p_uv.y);
                         if s_prev.p_hat > 0.0 {
@@ -1527,8 +1541,19 @@ fn trace_path(
                     ) {
                         radiance += throughput * r_s.contrib * r_w;
                     }
+                    // Un gagnant occlus contribue zéro, et son réservoir
+                    // survit TEL QUEL. Toute punition liée à la
+                    // visibilité — tuer W (+7,6 %) ou tuer M (+6,1 %),
+                    // mesurés — conditionne l'historique sur l'ombre sans
+                    // renormaliser : c'est un biais. L'incrustation de
+                    // pixels noirs se traite par la mémoire COURTE
+                    // (le plafond de confiance, ci-dessus), pas par une
+                    // exécution sommaire.
                 }
-                if temporal {
+                // Même hors merge (surface spéculaire), on écrit le
+                // réservoir FRAIS : la page du jour ne garde jamais de
+                // données périmées pour le pixel voisin de demain.
+                if restir_on {
                     reservoirs[res_write] = vec4f(
                         bitcast<f32>(pack2x16unorm(vec2f(r_lu, r_lv))),
                         r_w,
