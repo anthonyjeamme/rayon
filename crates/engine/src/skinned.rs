@@ -41,6 +41,15 @@ struct Channel {
     values: ChannelValues,
 }
 
+/// Un CLIP : une animation complète (toutes ses pistes) et sa durée.
+/// Le clip 0 vient du fichier du modèle ; les suivants de fichiers
+/// d'animation « sans peau » (Mixamo), recalés sur NOTRE squelette par
+/// le nom des os.
+struct Clip {
+    channels: Vec<Channel>,
+    duration: f32,
+}
+
 /// Un sommet au repos, avec ses attaches au squelette.
 struct SkinVertex {
     position: Vec3,
@@ -79,8 +88,15 @@ pub struct Material {
 
 pub struct SkinnedModel {
     nodes: Vec<Node>,
-    channels: Vec<Channel>,
-    duration: f32,
+    /// Le nom → l'indice de chaque os : la clef du recalage des clips
+    /// venus d'autres fichiers (même rig Mixamo, autres indices).
+    node_by_name: std::collections::HashMap<String, usize>,
+    clips: Vec<Clip>,
+    /// L'enchaînement scénarisé : (clip, durée) bouclés, avec un
+    /// FONDU-ENCHAÎNÉ de `fade` secondes à chaque frontière. Vide :
+    /// le clip 0 tourne en boucle (comportement historique).
+    playlist: Vec<(usize, f32)>,
+    fade: f32,
     /// Les os du skin : indices de nodes + leur « inverse bind matrix »
     /// (le passage du repère du modèle au repère local de l'os, au repos).
     joints: Vec<usize>,
@@ -105,6 +121,76 @@ pub struct SkinnedModel {
     globals: Vec<Mat4>,
     joint_matrices: Vec<Mat4>,
     skinned: Vec<(Vec3, Vec3)>,
+    pose_a: Vec<(Vec3, Quat, Vec3)>,
+    pose_b: Vec<(Vec3, Quat, Vec3)>,
+}
+
+/// Lit une animation glTF en Clip. `map_node` traduit un nœud du fichier
+/// vers NOTRE squelette (identité pour le fichier du modèle, par NOM pour
+/// un fichier d'animation seule) — None : la piste est ignorée.
+fn read_clip(
+    animation: &gltf::animation::Animation,
+    blob: &[u8],
+    map_node: &dyn Fn(&gltf::Node) -> Option<usize>,
+) -> Result<Clip> {
+    let mut channels = Vec::new();
+    let mut duration = 0.0f32;
+    for channel in animation.channels() {
+        let Some(node) = map_node(&channel.target().node()) else {
+            continue;
+        };
+        let reader = channel.reader(|b| match b.source() {
+            gltf::buffer::Source::Bin => Some(blob),
+            gltf::buffer::Source::Uri(_) => None,
+        });
+        let times: Vec<f32> = reader.read_inputs().context("clés de temps")?.collect();
+        duration = duration.max(times.last().copied().unwrap_or(0.0));
+        let values = match reader.read_outputs().context("valeurs d'animation")? {
+            gltf::animation::util::ReadOutputs::Translations(it) => {
+                ChannelValues::Translation(it.map(Vec3::from).collect())
+            }
+            gltf::animation::util::ReadOutputs::Rotations(it) => {
+                ChannelValues::Rotation(it.into_f32().map(Quat::from_array).collect())
+            }
+            gltf::animation::util::ReadOutputs::Scales(it) => {
+                ChannelValues::Scale(it.map(Vec3::from).collect())
+            }
+            // Les « morph targets » (déformation sans squelette) : plus tard.
+            gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
+        };
+        channels.push(Channel {
+            node,
+            times,
+            values,
+        });
+    }
+    Ok(Clip {
+        channels,
+        duration: duration.max(1e-3),
+    })
+}
+
+/// La pose d'un clip au temps `t` (le clip boucle) : les TRS de chaque
+/// os, en partant du repos et en écrasant ce que les pistes animent.
+fn sample_clip(nodes: &[Node], clip: &Clip, time: f32, out: &mut Vec<(Vec3, Quat, Vec3)>) {
+    let t = time % clip.duration;
+    out.clear();
+    out.extend(nodes.iter().map(|n| (n.translation, n.rotation, n.scale)));
+    for channel in &clip.channels {
+        let (k, frac) = keyframe(&channel.times, t);
+        let entry = &mut out[channel.node];
+        match &channel.values {
+            ChannelValues::Translation(v) => {
+                entry.0 = v[k].lerp(v[(k + 1).min(v.len() - 1)], frac);
+            }
+            ChannelValues::Rotation(v) => {
+                entry.1 = v[k].slerp(v[(k + 1).min(v.len() - 1)], frac);
+            }
+            ChannelValues::Scale(v) => {
+                entry.2 = v[k].lerp(v[(k + 1).min(v.len() - 1)], frac);
+            }
+        }
+    }
 }
 
 impl SkinnedModel {
@@ -154,33 +240,13 @@ impl SkinnedModel {
             }
         }
 
-        // --- L'animation : la première du fichier ------------------------
+        // --- L'animation : la première du fichier devient le clip 0 ------
         let animation = doc.animations().next().context("aucune animation")?;
-        let mut channels = Vec::new();
-        let mut duration = 0.0f32;
-        for channel in animation.channels() {
-            let reader = channel.reader(get_buffer);
-            let times: Vec<f32> = reader.read_inputs().context("clés de temps")?.collect();
-            duration = duration.max(times.last().copied().unwrap_or(0.0));
-            let values = match reader.read_outputs().context("valeurs d'animation")? {
-                gltf::animation::util::ReadOutputs::Translations(it) => {
-                    ChannelValues::Translation(it.map(Vec3::from).collect())
-                }
-                gltf::animation::util::ReadOutputs::Rotations(it) => {
-                    ChannelValues::Rotation(it.into_f32().map(Quat::from_array).collect())
-                }
-                gltf::animation::util::ReadOutputs::Scales(it) => {
-                    ChannelValues::Scale(it.map(Vec3::from).collect())
-                }
-                // Les « morph targets » (déformation sans squelette) : plus tard.
-                gltf::animation::util::ReadOutputs::MorphTargetWeights(_) => continue,
-            };
-            channels.push(Channel {
-                node: channel.target().node().index(),
-                times,
-                values,
-            });
-        }
+        let base_clip = read_clip(&animation, &blob, &|n| Some(n.index()))?;
+        let node_by_name: std::collections::HashMap<String, usize> = doc
+            .nodes()
+            .filter_map(|n| n.name().map(|s| (s.to_string(), n.index())))
+            .collect();
 
         // --- Les maillages : TOUS les nœuds mesh + skin (Mixamo découpe
         //     parfois un personnage en plusieurs : corps, poils…) ---------
@@ -358,8 +424,10 @@ impl SkinnedModel {
         let joint_count = joints.len();
         let mut model = Self {
             nodes,
-            channels,
-            duration: duration.max(1e-3),
+            node_by_name,
+            clips: vec![base_clip],
+            playlist: Vec::new(),
+            fade: 0.0,
             joints,
             inverse_bind,
             vertices,
@@ -373,6 +441,8 @@ impl SkinnedModel {
             globals: vec![Mat4::IDENTITY; node_count],
             joint_matrices: vec![Mat4::IDENTITY; joint_count],
             skinned: Vec::new(),
+            pose_a: Vec::new(),
+            pose_b: Vec::new(),
         };
 
         // --- Le placement : mesurer la pose t=0 et poser le modèle debout
@@ -402,9 +472,74 @@ impl SkinnedModel {
             model.vertices.len(),
             model.indices.len() / 3,
             model.joints.len(),
-            model.duration
+            model.clips[0].duration
         );
         Ok(model)
+    }
+
+    /// Ajoute la DERNIÈRE animation d'un .glb « animation seule » (Mixamo
+    /// via Blender exporte en CUMULÉ : walking.glb contient idle PUIS
+    /// walking — la dernière est la sienne). Les pistes sont recalées sur
+    /// notre squelette par le NOM des os ; celles qui ne correspondent à
+    /// rien sont ignorées. Retourne l'indice du clip.
+    pub fn add_clip_from_glb(&mut self, bytes: &[u8]) -> Result<usize> {
+        let gltf_data = gltf::Gltf::from_slice(bytes).context("lecture du .glb d'animation")?;
+        let doc = gltf_data.document;
+        let blob = gltf_data.blob.context("glb sans chunk binaire")?;
+        let animation = doc.animations().last().context("aucune animation")?;
+        let clip = read_clip(&animation, &blob, &|n| {
+            n.name().and_then(|name| self.node_by_name.get(name).copied())
+        })?;
+        if clip.channels.is_empty() {
+            anyhow::bail!("aucun os commun avec le squelette du modèle");
+        }
+        log::info!(
+            "clip ajouté : {} pistes, {:.2}s",
+            clip.channels.len(),
+            clip.duration
+        );
+        self.clips.push(clip);
+        Ok(self.clips.len() - 1)
+    }
+
+    /// Scénarise l'enchaînement : chaque (clip, durée) joue à son tour,
+    /// en boucle, avec un fondu-enchaîné de `fade` secondes à cheval sur
+    /// chaque fin de segment. `fade` doit rester plus court que chaque
+    /// segment. Fonction pure du temps global : déterministe, testable.
+    pub fn set_playlist(&mut self, segments: Vec<(usize, f32)>, fade: f32) {
+        for &(clip, len) in &segments {
+            assert!(clip < self.clips.len(), "clip {clip} inexistant");
+            assert!(len > fade, "segment plus court que le fondu");
+        }
+        self.playlist = segments;
+        self.fade = fade;
+    }
+
+    /// Le programme du moment : (clip courant, clip qui arrive, poids du
+    /// fondu 0..1 — 0 : plein régime). Chaque clip garde SA phase (temps
+    /// global modulo sa durée) : entrer dans un fondu ne le fait pas
+    /// sauter, il tournait déjà.
+    fn program(&self, time: f32) -> (usize, usize, f32) {
+        if self.playlist.is_empty() {
+            return (0, 0, 0.0);
+        }
+        let total: f32 = self.playlist.iter().map(|s| s.1).sum();
+        let mut t = time.rem_euclid(total);
+        for (i, &(clip, len)) in self.playlist.iter().enumerate() {
+            if t < len {
+                let next = self.playlist[(i + 1) % self.playlist.len()].0;
+                let into_fade = t - (len - self.fade);
+                if into_fade > 0.0 && next != clip {
+                    // Lissage (smoothstep) : le fondu démarre et finit à
+                    // vitesse nulle — pas d'à-coup aux frontières.
+                    let w = into_fade / self.fade;
+                    return (clip, next, w * w * (3.0 - 2.0 * w));
+                }
+                return (clip, clip, 0.0);
+            }
+            t -= len;
+        }
+        (self.playlist[0].0, self.playlist[0].0, 0.0)
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -427,37 +562,31 @@ impl SkinnedModel {
         };
     }
 
-    /// La pose au temps `time` (l'animation boucle), en triangles prêts
-    /// pour le raytracer. Fonction pure du temps : déterministe.
+    /// La pose au temps `time` (les clips bouclent, la playlist les
+    /// enchaîne en fondu), en triangles prêts pour le raytracer.
+    /// Fonction pure du temps : déterministe.
     pub fn append_triangles(&mut self, time: f32, out: &mut Vec<Triangle>) {
-        let t = time % self.duration;
-
-        // 1. Échantillonner l'animation : partir des transformations au
-        //    repos, écraser celles que les pistes animent, puis recomposer
-        //    les matrices locales.
-        let mut trs: Vec<(Vec3, Quat, Vec3)> = self
-            .nodes
-            .iter()
-            .map(|n| (n.translation, n.rotation, n.scale))
-            .collect();
-        for channel in &self.channels {
-            let (k, frac) = keyframe(&channel.times, t);
-            let entry = &mut trs[channel.node];
-            match &channel.values {
-                ChannelValues::Translation(v) => {
-                    entry.0 = v[k].lerp(v[(k + 1).min(v.len() - 1)], frac);
-                }
-                ChannelValues::Rotation(v) => {
-                    entry.1 = v[k].slerp(v[(k + 1).min(v.len() - 1)], frac);
-                }
-                ChannelValues::Scale(v) => {
-                    entry.2 = v[k].lerp(v[(k + 1).min(v.len() - 1)], frac);
-                }
+        // 1. Échantillonner : la pose du clip courant, et — en plein
+        //    fondu — celle du suivant, mélangées os par os (lerp pour
+        //    translation et échelle, slerp pour la rotation : glam prend
+        //    le plus court chemin, pas de tour complet surprise).
+        let (a, b, w) = self.program(time);
+        let mut pose_a = std::mem::take(&mut self.pose_a);
+        sample_clip(&self.nodes, &self.clips[a], time, &mut pose_a);
+        if w > 0.0 {
+            let mut pose_b = std::mem::take(&mut self.pose_b);
+            sample_clip(&self.nodes, &self.clips[b], time, &mut pose_b);
+            for (pa, pb) in pose_a.iter_mut().zip(pose_b.iter()) {
+                pa.0 = pa.0.lerp(pb.0, w);
+                pa.1 = pa.1.slerp(pb.1, w);
+                pa.2 = pa.2.lerp(pb.2, w);
             }
+            self.pose_b = pose_b;
         }
-        for (i, (tr, ro, sc)) in trs.iter().enumerate() {
+        for (i, (tr, ro, sc)) in pose_a.iter().enumerate() {
             self.locals[i] = Mat4::from_scale_rotation_translation(*sc, *ro, *tr);
         }
+        self.pose_a = pose_a;
 
         // 2. Du local au global : chaque os hérite de son parent.
         //    ATTENTION : rien ne garantit que les parents précèdent les
@@ -523,7 +652,174 @@ impl SkinnedModel {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Un modèle minuscule : un os, un triangle collé dessus. Le clip 0
+    /// est la pose au repos ; le clip 1 translate l'os de +1 en x.
+    fn tiny() -> SkinnedModel {
+        let rest = Clip {
+            channels: Vec::new(),
+            duration: 1.0,
+        };
+        let pushed = Clip {
+            channels: vec![Channel {
+                node: 0,
+                times: vec![0.0],
+                values: ChannelValues::Translation(vec![Vec3::new(1.0, 0.0, 0.0)]),
+            }],
+            duration: 1.0,
+        };
+        SkinnedModel {
+            nodes: vec![Node {
+                translation: Vec3::ZERO,
+                rotation: Quat::IDENTITY,
+                scale: Vec3::ONE,
+                parent: None,
+            }],
+            node_by_name: Default::default(),
+            clips: vec![rest, pushed],
+            playlist: Vec::new(),
+            fade: 0.0,
+            joints: vec![0],
+            inverse_bind: vec![Mat4::IDENTITY],
+            vertices: [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]
+                .iter()
+                .map(|&p| SkinVertex {
+                    position: Vec3::from(p),
+                    normal: Vec3::Z,
+                    uv: [0.0; 2],
+                    joints: [0; 4],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                })
+                .collect(),
+            indices: vec![0, 1, 2],
+            placement: Mat4::IDENTITY,
+            images: Vec::new(),
+            material_layers: vec![(0.0, 0.0, 0.0, 0.0)],
+            materials: vec![Material {
+                base_image: None,
+                emissive_image: None,
+                normal_image: None,
+                rough_image: None,
+                factor: [1.0; 3],
+                roughness: 0.5,
+                alpha_cut: false,
+            }],
+            tri_material: vec![0],
+            locals: vec![Mat4::IDENTITY],
+            globals: vec![Mat4::IDENTITY],
+            joint_matrices: vec![Mat4::IDENTITY],
+            skinned: Vec::new(),
+            pose_a: Vec::new(),
+            pose_b: Vec::new(),
+        }
+    }
+
+    fn x_at(m: &mut SkinnedModel, t: f32) -> f32 {
+        let mut tris = Vec::new();
+        m.append_triangles(t, &mut tris);
+        tris[0].v0[0]
+    }
+
+    /// Le fondu-enchaîné : plein régime hors fondu, mi-chemin au milieu,
+    /// et JAMAIS de saut — la continuité est toute la promesse.
+    #[test]
+    fn le_fondu_enchaine_sans_saut() {
+        let mut m = tiny();
+        m.set_playlist(vec![(0, 2.0), (1, 2.0)], 0.4);
+        assert_eq!(x_at(&mut m, 1.0), 0.0, "plein régime clip 0");
+        assert_eq!(x_at(&mut m, 2.5), 1.0, "plein régime clip 1");
+        let mid = x_at(&mut m, 1.8);
+        assert!((mid - 0.5).abs() < 1e-5, "mi-fondu : {mid}");
+        // La boucle : après un tour complet, la même pose.
+        assert_eq!(x_at(&mut m, 1.0 + 4.0), x_at(&mut m, 1.0));
+        // La continuité, sur les DEUX frontières de fondu.
+        for edge in [1.6f32, 2.0, 3.6, 4.0] {
+            let before = x_at(&mut m, edge - 1e-3);
+            let after = x_at(&mut m, edge + 1e-3);
+            assert!(
+                (before - after).abs() < 0.02,
+                "saut à t={edge} : {before} → {after}"
+            );
+        }
+    }
+
+    /// Sans playlist, le clip 0 boucle — le comportement historique
+    /// (la chèvre n'a rien demandé).
+    #[test]
+    fn sans_playlist_le_clip_zero_boucle() {
+        let mut m = tiny();
+        assert_eq!(x_at(&mut m, 0.3), 0.0);
+        assert_eq!(x_at(&mut m, 7.7), 0.0);
+    }
+}
+
+#[cfg(test)]
 mod probe {
+    /// Diagnostic : le squelette et les animations des glb du personnage —
+    /// mêmes noms d'os d'un fichier à l'autre ? animation « sur place » ?
+    /// `cargo test -p engine --lib -- --ignored dump_character_clips --nocapture`
+    #[test]
+    #[ignore]
+    fn dump_character_clips() {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/character/");
+        for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
+            let Ok(bytes) = std::fs::read(format!("{root}{file}")) else {
+                eprintln!("{file} absent");
+                continue;
+            };
+            let gltf = gltf::Gltf::from_slice(&bytes).expect("glb illisible");
+            let doc = gltf.document;
+            let blob = gltf.blob.expect("glb sans binaire");
+            eprintln!("=== {file} : {} nœuds, {} animations ===", doc.nodes().len(), doc.animations().len());
+            let names: Vec<&str> = doc.nodes().filter_map(|n| n.name()).take(5).collect();
+            eprintln!("  premiers nœuds : {names:?}");
+            for anim in doc.animations() {
+                let mut duration = 0.0f32;
+                let mut root_range = (glam::Vec3::splat(f32::INFINITY), glam::Vec3::splat(f32::NEG_INFINITY));
+                for channel in anim.channels() {
+                    let reader = channel.reader(|b| match b.source() {
+                        gltf::buffer::Source::Bin => Some(blob.as_slice()),
+                        gltf::buffer::Source::Uri(_) => None,
+                    });
+                    if let Some(times) = reader.read_inputs() {
+                        duration = times.fold(duration, f32::max);
+                    }
+                    // L'amplitude de translation de la HANCHE : « sur
+                    // place » ou l'animation avance-t-elle vraiment ?
+                    let is_hips = channel
+                        .target()
+                        .node()
+                        .name()
+                        .is_some_and(|n| n.to_lowercase().contains("hips"));
+                    if is_hips {
+                        if let Some(gltf::animation::util::ReadOutputs::Translations(it)) =
+                            channel.reader(|b| match b.source() {
+                                gltf::buffer::Source::Bin => Some(blob.as_slice()),
+                                gltf::buffer::Source::Uri(_) => None,
+                            })
+                            .read_outputs()
+                        {
+                            for t in it {
+                                let v = glam::Vec3::from(t);
+                                root_range.0 = root_range.0.min(v);
+                                root_range.1 = root_range.1.max(v);
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "  animation {:?} : {duration:.2}s, hanche min {:?} max {:?}",
+                    anim.name(),
+                    root_range.0,
+                    root_range.1
+                );
+            }
+            eprintln!("  {} maillages skinnés, {} images", doc.nodes().filter(|n| n.mesh().is_some() && n.skin().is_some()).count(), doc.images().len());
+        }
+    }
+
     /// Diagnostic : la liste des primitives et matériaux de chaque glb —
     /// combien de textures base color distinctes le modèle porte VRAIMENT.
     /// `cargo test -p engine --lib -- --ignored dump_glb_materials --nocapture`

@@ -701,7 +701,25 @@ impl RayTracer {
             }
         };
         let mut models = Vec::new();
-        if let Some(m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
+        if let Some(mut m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
+            // Les clips du PERSONNAGE : téléchargés pour le rig de
+            // l'alien (mixamorig1), un fichier par mouvement, recalés
+            // par le nom des os. L'enchaînement scénarisé repos →
+            // marche → course montre les fondus ; la chute (le 4e
+            // fichier) attendra un vrai contrôleur avec de la gravité.
+            let mut clips = Vec::new();
+            for file in ["idle.glb", "walking.glb", "running.glb"] {
+                match std::fs::read(format!("{root}character/{file}")) {
+                    Ok(bytes) => match m.add_clip_from_glb(&bytes) {
+                        Ok(id) => clips.push(id),
+                        Err(err) => log::warn!("character/{file} : {err:#}"),
+                    },
+                    Err(_) => log::warn!("assets/character/{file} absent"),
+                }
+            }
+            if let [idle, walk, run] = clips[..] {
+                m.set_playlist(vec![(idle, 5.0), (walk, 4.0), (run, 3.0)], 0.4);
+            }
             models.push(m);
         }
         if let Some(m) = load("Goat.glb", 1.9, [0.80, 0.74, 0.66]) {
