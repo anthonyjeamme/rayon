@@ -307,9 +307,11 @@ impl State {
         // Les chunks se cuisent en arrière-plan : la frontière de chunk
         // ne fige plus la frame (les tests, eux, restent bloquants).
         raytracer.async_chunks = true;
-        // ReSTIR temporel : les réservoirs de lumière directe se
-        // souviennent d'une frame à l'autre (tests et captures : éteint).
-        raytracer.restir_temporal = true;
+        // ReSTIR temporel : ÉTEINT par défaut. Verdict de l'A/B à
+        // l'écran : même avec 4 frames de mémoire, le bruit des
+        // réservoirs « colle » — et DLSS-RR ne fond que le bruit qui
+        // flotte, le sol devenait granuleux. Il reviendra quand l'étage
+        // SPATIAL décorrélera les voisins (touche R pour l'A/B).
         // Ray Reconstruction (upscaling + débruitage IA) d'entrée si la
         // machine le permet. Touche D pour cycler Off → SR → RR.
         let dlss_wanted = raytracer.set_dlss_mode(

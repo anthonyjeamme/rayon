@@ -64,6 +64,11 @@ pub struct OffscreenConfig {
     /// souffre ni des étincelles écrêtées ni de la quantification 8
     /// bits qui faussent toute mesure à 1 spp. 0/1 = une seule frame.
     pub average_frames: u32,
+    /// CHAUFFE simple : rendre n − 1 frames (graine qui avance) avant
+    /// l'image mesurée, SANS toucher aux réservoirs. Deux appels avec
+    /// n et n + 1 donnent deux frames CONSÉCUTIVES de la même séquence
+    /// déterministe — la matière première de l'autocorrélation du bruit.
+    pub warmup_frames: u32,
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -184,20 +189,20 @@ pub fn render_to_rgba_configured(
             if let Some(sky) = config.sky_intensity {
                 raytracer.sky_intensity = sky;
             }
-            if config.restir_frames > 1 {
-                raytracer.restir_temporal = true;
-                // La chauffe : mêmes scène et caméra, seule la graine
-                // (frame_index) avance — exactement le régime établi
-                // d'une caméra posée dans le viewer.
-                for _ in 0..config.restir_frames - 1 {
-                    let mut warm = gpu.device.create_command_encoder(
-                        &wgpu::CommandEncoderDescriptor {
-                            label: Some("chauffe ReSTIR"),
-                        },
-                    );
-                    raytracer.render(gpu, &mut warm, &view, camera, time_secs, false);
-                    gpu.queue.submit([warm.finish()]);
-                }
+            // La chauffe : mêmes scène et caméra, seule la graine
+            // (frame_index) avance — exactement le régime établi d'une
+            // caméra posée dans le viewer. Avec réservoirs
+            // (restir_frames) ou sans (warmup_frames).
+            raytracer.restir_temporal = config.restir_frames > 1;
+            let warmup = config.restir_frames.max(config.warmup_frames);
+            for _ in 1..warmup {
+                let mut warm = gpu.device.create_command_encoder(
+                    &wgpu::CommandEncoderDescriptor {
+                        label: Some("chauffe"),
+                    },
+                );
+                raytracer.render(gpu, &mut warm, &view, camera, time_secs, false);
+                gpu.queue.submit([warm.finish()]);
             }
             // La moyenne : la première frame remet l'accumulateur à zéro,
             // les suivantes s'y additionnent ; la dernière part dans

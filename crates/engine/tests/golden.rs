@@ -495,27 +495,38 @@ fn dump_furnace_map() {
 #[test]
 #[ignore]
 fn dump_restir_ab() {
-    // A/B du ReSTIR temporel, en régime établi : la même image à
-    // 1 échantillon/frame, sans réservoirs puis après 30 frames de
-    // chauffe. Mesure : la luminance moyenne (le biais éventuel) et
-    // l'énergie haute fréquence (le bruit, en différence aux voisins).
+    // Le tableau de bord du ReSTIR temporel, trois instruments :
+    //  1. BIAIS : moyennes CONVERGÉES (accumulateur linéaire, 300
+    //     frames) — à 1 spp brute, étincelles écrêtées et 8 bits
+    //     gonflent la moyenne de +5 % même sans ReSTIR, mesure invalide ;
+    //  2. BRUIT SPATIAL : l'énergie haute fréquence d'une frame ;
+    //  3. COLLANCE TEMPORELLE : l'autocorrélation du bruit entre deux
+    //     frames consécutives — LA métrique qui prédit ce que DLSS-RR
+    //     sait fondre. Un débruiteur temporel moyenne du bruit
+    //     décorrélé (corr ≈ 0) ; un bruit qui « colle » (corr → 1)
+    //     passe pour du signal et reste à l'écran. C'est l'instrument
+    //     qui manquait : le grain du sol était INVISIBLE aux deux
+    //     premiers (le bruit spatial baissait !).
     // `cargo test -p engine --test golden -- --ignored dump_restir_ab --nocapture`
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let camera = Camera::default_orbit();
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
     std::fs::create_dir_all(&dir).unwrap();
-    let mut stats = Vec::new();
-    // Le biais se mesure sur des MOYENNES CONVERGÉES (accumulateur
-    // linéaire, 300 frames) : à 1 spp brute, étincelles écrêtées et
-    // quantification 8 bits gonflent la moyenne de +5 % — mesuré, y
-    // compris SANS ReSTIR. La vérité : 300 frames accumulées, réservoirs
-    // éteints. En face : la même moyenne, réservoirs vivants.
-    for (name, frames, spp, avg) in [
-        ("restir-truth", 0u32, 1u32, 300u32),
-        ("restir-on-avg", 30, 1, 300),
-        ("restir-off", 0, 1, 1),
-        ("restir-on", 30, 1, 1),
-    ] {
+    let lin = |b: u8| -> f64 {
+        let v = b as f64 / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let luminances = |pixels: &[u8]| -> Vec<f64> {
+        pixels
+            .chunks_exact(4)
+            .map(|p| (lin(p[0]) + lin(p[1]) + lin(p[2])) / 3.0)
+            .collect()
+    };
+    let mut render = |name: &str, restir: u32, warmup: u32, avg: u32| -> Vec<f64> {
         let pixels = engine::offscreen::render_to_rgba_configured(
             &gpu,
             OffscreenMode::RayTraced,
@@ -523,47 +534,103 @@ fn dump_restir_ab() {
             HEIGHT,
             &camera,
             TIME,
-            spp,
+            1,
             engine::offscreen::OffscreenConfig {
-                restir_frames: frames,
+                restir_frames: restir,
+                warmup_frames: warmup,
                 average_frames: avg,
                 ..Default::default()
             },
         )
         .expect("rendu hors écran");
-        let img = image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels).unwrap();
-        img.save(dir.join(format!("{name}.png"))).unwrap();
-        let lin = |b: u8| -> f64 {
-            let v = b as f64 / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        let lum: Vec<f64> = img
-            .pixels()
-            .map(|p| (lin(p.0[0]) + lin(p.0[1]) + lin(p.0[2])) / 3.0)
-            .collect();
-        let mean = lum.iter().sum::<f64>() / lum.len() as f64;
-        let mut hf = 0.0;
-        let mut count = 0usize;
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels.clone())
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        luminances(&pixels)
+    };
+
+    let truth = render("restir-truth", 0, 0, 300);
+    let on_avg = render("restir-on-avg", 30, 0, 300);
+    let off_a = render("restir-off", 0, 30, 1);
+    let off_b = render("restir-off-next", 0, 31, 1);
+    let off_d = render("restir-off-lag4", 0, 34, 1);
+    let on_a = render("restir-on", 30, 0, 1);
+    let on_b = render("restir-on-next", 31, 0, 1);
+    let on_d = render("restir-on-lag4", 34, 0, 1);
+
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let hf = |v: &[f64]| {
+        let mut sum = 0.0;
         for y in 0..HEIGHT as usize {
             for x in 1..WIDTH as usize {
-                hf += (lum[y * WIDTH as usize + x] - lum[y * WIDTH as usize + x - 1]).abs();
-                count += 1;
+                sum += (v[y * WIDTH as usize + x] - v[y * WIDTH as usize + x - 1]).abs();
             }
         }
-        eprintln!(
-            "{name} : luminance moyenne {mean:.5}, bruit HF {:.5}",
-            hf / count as f64
-        );
-        stats.push((mean, hf / count as f64));
-    }
+        sum / ((WIDTH - 1) as f64 * HEIGHT as f64)
+    };
+    // Toutes les mesures de bruit se font sur le SOL ÉCLAIRÉ (les
+    // pixels où la vérité porte une vraie lumière) : le ciel, le noir
+    // et les rayures émissives — sans bruit — diluaient la mesure, et
+    // le plancher de quantification 8 bits corrélait tout le monde
+    // (l'OFF « collait » à +0,13 alors que ses graines sont
+    // indépendantes : c'était le quantum, pas le bruit).
+    let mask: Vec<bool> = truth.iter().map(|&t| t > 0.01).collect();
+    let masked = mask.iter().filter(|&&m| m).count();
+    // L'autocorrélation lag-1 du BRUIT (l'écart à la vérité), par pixel.
+    let autocorr = |a: &[f64], b: &[f64]| {
+        let (mut num, mut da, mut db) = (0.0, 0.0, 0.0);
+        for i in 0..truth.len() {
+            if !mask[i] {
+                continue;
+            }
+            let na = a[i] - truth[i];
+            let nb = b[i] - truth[i];
+            num += na * nb;
+            da += na * na;
+            db += nb * nb;
+        }
+        num / (da * db).sqrt().max(1e-12)
+    };
+    // Le bruit RMS (L2) : sensible aux QUEUES LOURDES — les rares
+    // pixels au poids W énorme que la moyenne des différences (L1)
+    // ne voit presque pas.
+    let rms = |a: &[f64]| {
+        let sum: f64 = truth
+            .iter()
+            .zip(a.iter())
+            .zip(mask.iter())
+            .filter(|(_, &m)| m)
+            .map(|((t, x), _)| (x - t) * (x - t))
+            .sum();
+        (sum / masked as f64).sqrt()
+    };
+
     eprintln!(
-        "BIAIS (moyennes convergées) : {:+.2} % — bruit HF à 1 spp : {:.1} % du nu",
-        100.0 * (stats[1].0 - stats[0].0) / stats[0].0,
-        100.0 * stats[3].1 / stats[2].1,
+        "BIAIS (moyennes convergées) : {:+.2} % — masque « sol éclairé » : {} % des pixels",
+        100.0 * (mean(&on_avg) - mean(&truth)) / mean(&truth),
+        100 * masked / truth.len()
+    );
+    eprintln!(
+        "bruit spatial HF à 1 spp : {:.1} % du nu ({:.5} vs {:.5})",
+        100.0 * hf(&on_a) / hf(&off_a),
+        hf(&on_a),
+        hf(&off_a)
+    );
+    eprintln!(
+        "bruit RMS (masqué, queues lourdes comprises) : sans ReSTIR {:.5}, avec {:.5} ({:.1} %)",
+        rms(&off_a),
+        rms(&on_a),
+        100.0 * rms(&on_a) / rms(&off_a)
+    );
+    eprintln!(
+        "COLLANCE du bruit (autocorr masquée) : lag-1 sans {:+.3} avec {:+.3} — \
+         lag-4 sans {:+.3} avec {:+.3} \
+         — un débruiteur temporel ne fond que ce qui est proche de zéro",
+        autocorr(&off_a, &off_b),
+        autocorr(&on_a, &on_b),
+        autocorr(&off_a, &off_d),
+        autocorr(&on_a, &on_d)
     );
 }
 
