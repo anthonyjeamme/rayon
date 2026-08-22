@@ -711,6 +711,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "dlss_wgpu",
+ "env_logger",
  "glam",
  "gltf",
  "image",

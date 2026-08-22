@@ -16,7 +16,7 @@ pub(crate) struct Assets {
     pub(crate) brick_height: crate::displace::HeightMap,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
-    pub(crate) tree: Vec<Triangle>,
+    pub(crate) tree_lods: Vec<Vec<Triangle>>,
     pub(crate) base_color_view: wgpu::TextureView,
     pub(crate) data_view: wgpu::TextureView,
     pub(crate) base_sampler: wgpu::Sampler,
@@ -315,7 +315,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // + FEUILLAGE découpé — deux matériaux, chargés par primitive. Le
     // maillage est en Z-up : redressé (x, y, z) → (x, z, −y), base
     // recalée à y = 0.
-    let tree = {
+    let tree_lods = {
         let dir = format!("{root}nature/tree");
         let mut tex = |file: &str| -> f32 {
             match image::open(format!("{dir}/Textures/{file}")) {
@@ -372,8 +372,22 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                 // Les amas de 128 : la vue « groupes » et la future
                 // hiérarchie de LOD y comptent.
                 crate::mesh::cluster_reorder(&mut tris);
-                log::info!("arbre : {} triangles", tris.len());
-                tris
+                // Les trois NIVEAUX, comme les murs : le plein, puis
+                // deux décimations par grille. Sur le feuillage, la
+                // décimation ÉCLAIRCIT (les cartons qui s'effondrent
+                // disparaissent) — de loin, la couronne reste dense à
+                // l'œil, et c'est ce qui rend la forêt payable.
+                let mut l1 = crate::mesh::decimate_grid(&tris, 0.35);
+                crate::mesh::cluster_reorder(&mut l1);
+                let mut l2 = crate::mesh::decimate_grid(&tris, 0.9);
+                crate::mesh::cluster_reorder(&mut l2);
+                log::info!(
+                    "arbre en niveaux : {} / {} / {} triangles",
+                    tris.len(),
+                    l1.len(),
+                    l2.len()
+                );
+                vec![tris, l1, l2]
             }
             Err(err) => {
                 log::warn!("arbre non chargé : {err:#}");
@@ -578,7 +592,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         brick_height,
         building_lods,
         flora,
-        tree,
+        tree_lods,
         base_color_view,
         data_view,
         base_sampler,

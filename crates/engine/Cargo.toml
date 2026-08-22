@@ -22,3 +22,4 @@ dlss_wgpu = { path = "../dlss_wgpu" }
 # Uniquement pour les tests de référence (golden tests).
 image = { workspace = true }
 pollster = { workspace = true }
+env_logger = { workspace = true }

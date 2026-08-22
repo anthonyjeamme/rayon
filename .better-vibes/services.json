@@ -50,7 +50,7 @@
     },
     {
       "id": "crates-viewer-cargo-run",
-      "name": "viewer · cargo run",
+      "name": "Graphic Engine",
       "dir": "crates/viewer",
       "command": "cargo run",
       "port": null,

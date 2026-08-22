@@ -145,6 +145,68 @@ pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
     }
 }
 
+/// Le niveau d'un ARBRE, par distance à son pied. Les paliers sont plus
+/// larges que ceux des murs : la couronne se lit de loin, le plein ne
+/// se paie qu'à portée de promenade.
+pub(crate) fn tree_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
+    let p = m.w_axis;
+    let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
+    if d < 35.0 {
+        0
+    } else if d < 90.0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// La FORÊT LOINTAINE : un semis déterministe par cellules de 30 m, de
+/// la lisière de la démo jusqu'à ~800 m — la CHARGE qui éprouve les
+/// niveaux de détail (posée seulement en résidence pleine, jamais dans
+/// les tests). Mêmes barrières que les arbres des chunks : ni cimes
+/// enneigées, ni à-pics.
+pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
+    let mut out = Vec::new();
+    let cell = 30.0f32;
+    let n = 27i32; // ±810 m
+    for tz in -n..n {
+        for tx in -n..n {
+            let r_cell = (tx.abs().max(tz.abs()) as f32 + 0.5) * cell;
+            if r_cell < 60.0 {
+                continue; // la démo sème déjà les siens
+            }
+            if crate::world::hash(tx, tz, 950) % 3 != 0 {
+                continue; // une cellule sur trois porte un arbre
+            }
+            let px = (tx as f32 + crate::world::hashf(tx, tz, 951)) * cell;
+            let pz = (tz as f32 + crate::world::hashf(tx, tz, 952)) * cell;
+            let hy = crate::world::terrain_height(px, pz);
+            if hy > 20.0 {
+                continue;
+            }
+            let e = 1.2;
+            let gx = (crate::world::terrain_height(px + e, pz)
+                - crate::world::terrain_height(px - e, pz))
+                / (2.0 * e);
+            let gz = (crate::world::terrain_height(px, pz + e)
+                - crate::world::terrain_height(px, pz - e))
+                / (2.0 * e);
+            if (gx * gx + gz * gz).sqrt() > 0.5 {
+                continue;
+            }
+            let yaw = crate::world::hashf(tx, tz, 953) * std::f32::consts::TAU;
+            let scale = 0.5 + crate::world::hashf(tx, tz, 954) * 0.35;
+            out.push(
+                glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                    * glam::Mat4::from_rotation_y(yaw)
+                    * glam::Mat4::from_scale(Vec3::splat(scale)),
+            );
+        }
+    }
+    log::info!("forêt lointaine : {} arbres", out.len());
+    out
+}
+
 /// Quel niveau de terrain pour ce chunk, vu de cet œil ? Des paliers
 /// nets — le BLAS étant préconstruit, le swap est gratuit ; le petit
 /// « pop » à la frontière est couvert par les jupes et la distance.
@@ -387,6 +449,17 @@ impl RayTracer {
                 self.static_region.extend_from_slice(&t.tris);
             }
         }
+        // Les ARBRES à poser : ceux des chunks prêts, plus la forêt
+        // lointaine en résidence pleine. La liste ne change qu'ici —
+        // le NIVEAU de chacun, lui, se re-choisit chaque frame.
+        self.tree_instances.clear();
+        for &key in &ready {
+            self.tree_instances
+                .extend_from_slice(&self.chunks_gpu[&key].chunk.trees);
+        }
+        if self.resident_radius < 0 {
+            self.tree_instances.extend_from_slice(&self.far_trees);
+        }
         assert!(
             lights.len() <= LIGHT_CAPACITY,
             "trop de lampes résidentes ({})",
@@ -488,6 +561,7 @@ impl RayTracer {
         let chunk_regions = &self.chunk_regions;
         let chunks_gpu = &self.chunks_gpu;
         let building_slots = &self.building_slots;
+        let tree_slots = &self.tree_slots;
         let tlas = &mut self.tlas;
         let mut idx = self.tlas_flora_end;
         // Le BÂTIMENT : une instance, le niveau que la distance élit —
@@ -504,6 +578,28 @@ impl RayTracer {
                     base += f.tri_count;
                 }
                 let t = &building_slots[lod];
+                if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
+                    tlas[idx] = Some(wgpu::TlasInstance::new(
+                        &t.blas,
+                        to_rows_4x3(m),
+                        ((base as u32) << 1) | 1,
+                        0xFF,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+        // Les ARBRES : chunks + forêt lointaine, chacun élit son niveau
+        // par distance — la charge lointaine ne paie que le décimé.
+        let building_total: usize = building_slots.iter().map(|f| f.tri_count).sum();
+        if !tree_slots.is_empty() {
+            for m in &self.tree_instances {
+                let lod = tree_lod_for(eye, m);
+                let mut base = species_base + flora_total + building_total;
+                for f in tree_slots.iter().take(lod) {
+                    base += f.tri_count;
+                }
+                let t = &tree_slots[lod];
                 if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
                     tlas[idx] = Some(wgpu::TlasInstance::new(
                         &t.blas,

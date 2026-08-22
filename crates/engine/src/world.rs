@@ -60,6 +60,12 @@ pub struct Chunk {
     /// variante et le TLAS les pose. C'est ce qui a sorti l'herbe du
     /// statique cuit : un chunk n'en porte que quelques matrices.
     pub flora: Vec<(u32, glam::Mat4)>,
+    /// Les ARBRES du chunk : des matrices seules — le raytracer possède
+    /// les trois NIVEAUX du maillage et choisit, par distance et par
+    /// instance, lequel le TLAS pose (groupes de maillage v1, comme les
+    /// murs). C'est pour ça qu'ils ne vivent pas dans `flora` : la
+    /// flore est posée une fois, l'arbre se re-choisit chaque frame.
+    pub trees: Vec<glam::Mat4>,
 }
 
 impl Chunk {
@@ -92,14 +98,11 @@ pub struct World {
     /// les maillages vivent chez le raytracer (BLAS partagés), le monde
     /// ne sème que des transformations.
     flora_variants: usize,
-    /// La variante d'ARBRE (index dans les slots de flore du raytracer),
-    /// si l'asset est chargé. Semée clairsemée, anneaux 2-3 seulement.
-    tree_variant: Option<u32>,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
 /// PCG déterministe sur les coordonnées : le hasard FIGÉ du monde.
-fn hash(cx: i32, cz: i32, salt: u32) -> u32 {
+pub(crate) fn hash(cx: i32, cz: i32, salt: u32) -> u32 {
     let mut state = (cx as u32).wrapping_mul(0x9E37_79B9)
         ^ (cz as u32).wrapping_mul(0x85EB_CA6B)
         ^ salt.wrapping_mul(0xC2B2_AE35);
@@ -109,7 +112,7 @@ fn hash(cx: i32, cz: i32, salt: u32) -> u32 {
 }
 
 /// Un flottant [0, 1) tiré du hachage.
-fn hashf(cx: i32, cz: i32, salt: u32) -> f32 {
+pub(crate) fn hashf(cx: i32, cz: i32, salt: u32) -> f32 {
     hash(cx, cz, salt) as f32 * (1.0 / 4_294_967_296.0)
 }
 
@@ -301,7 +304,6 @@ impl World {
         Self {
             brick,
             flora_variants: 0,
-            tree_variant: None,
             cache: HashMap::new(),
         }
     }
@@ -311,12 +313,6 @@ impl World {
     /// première génération.
     pub fn set_flora_variants(&mut self, count: usize) {
         self.flora_variants = count;
-    }
-
-    /// Déclare la variante d'ARBRE (index chez le raytracer), si son
-    /// asset est chargé. À appeler AVANT la première génération.
-    pub fn set_tree_variant(&mut self, variant: Option<u32>) {
-        self.tree_variant = variant;
     }
 
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
@@ -397,6 +393,7 @@ impl World {
                 solid,
                 lights,
                 flora: Vec::new(),
+                trees: Vec::new(),
                 terrain_lods: [Vec::new(), Vec::new(), Vec::new()],
             };
         }
@@ -408,6 +405,7 @@ impl World {
                 solid,
                 lights,
                 flora: Vec::new(),
+                trees: Vec::new(),
                 terrain_lods: [Vec::new(), Vec::new(), Vec::new()],
             };
         }
@@ -599,35 +597,34 @@ impl World {
         // Les ARBRES : clairsemés, anneaux 2-3 seulement — hors du
         // terrain de jeu, et surtout hors de la résidence réduite des
         // tests (l'oracle brute force paierait ~28k triangles par
-        // arbre). Ils habitent les PENTES : la barrière n'est plus une
+        // arbre). Ils habitent les PENTES : la barrière n'est pas une
         // altitude mais la raideur — un pied d'arbre posé sur une crête
-        // flotterait d'un côté.
-        if let Some(tv) = self.tree_variant {
-            if (2..=3).contains(&ring) {
-                for k in 0..hash(cx, cz, 900) % 3 {
-                    let salt = 910 + k;
-                    let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
-                    let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
-                    let hy = terrain_height(px, pz);
-                    let e = 0.8;
-                    let gx = (terrain_height(px + e, pz) - terrain_height(px - e, pz))
-                        / (2.0 * e);
-                    let gz = (terrain_height(px, pz + e) - terrain_height(px, pz - e))
-                        / (2.0 * e);
-                    if (gx * gx + gz * gz).sqrt() > 0.6 {
-                        continue;
-                    }
-                    let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
-                    // Le modèle fait ~27 m : 0,45–0,65 → des arbres de
-                    // 12 à 17 m, sous les crêtes.
-                    let scale = 0.45 + hashf(cx, cz, salt + 60) * 0.2;
-                    flora.push((
-                        tv,
-                        glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
-                            * glam::Mat4::from_rotation_y(yaw)
-                            * glam::Mat4::from_scale(Vec3::splat(scale)),
-                    ));
+        // flotterait d'un côté. Des matrices seules : le raytracer élit
+        // le niveau de détail par instance, chaque frame.
+        let mut trees: Vec<glam::Mat4> = Vec::new();
+        if (2..=3).contains(&ring) {
+            for k in 0..hash(cx, cz, 900) % 3 {
+                let salt = 910 + k;
+                let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
+                let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
+                let hy = terrain_height(px, pz);
+                let e = 0.8;
+                let gx =
+                    (terrain_height(px + e, pz) - terrain_height(px - e, pz)) / (2.0 * e);
+                let gz =
+                    (terrain_height(px, pz + e) - terrain_height(px, pz - e)) / (2.0 * e);
+                if (gx * gx + gz * gz).sqrt() > 0.6 {
+                    continue;
                 }
+                let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
+                // Le modèle fait ~27 m : 0,45–0,65 → des arbres de
+                // 12 à 17 m, sous les crêtes.
+                let scale = 0.45 + hashf(cx, cz, salt + 60) * 0.2;
+                trees.push(
+                    glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                        * glam::Mat4::from_rotation_y(yaw)
+                        * glam::Mat4::from_scale(Vec3::splat(scale)),
+                );
             }
         }
 
@@ -701,6 +698,7 @@ impl World {
             solid,
             lights,
             flora,
+            trees,
             terrain_lods,
         }
     }

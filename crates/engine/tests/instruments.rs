@@ -834,6 +834,77 @@ fn dump_traine_dlss() {
         .unwrap();
 }
 
+/// Le TEST DE CHARGE de la forêt : les comptes (arbres semés, niveaux
+/// de l'arbre — via les logs engine), la géométrie en vue ALBÉDO (la
+/// nuit ne cache rien) depuis le sommet et depuis les plaines, et les
+/// CHRONOS GPU par passe sur la vue qui embrasse tout.
+/// `cargo test -p engine --test instruments -- --ignored dump_foret --nocapture`
+#[test]
+#[ignore]
+fn dump_foret() {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("engine=info"),
+    )
+    .try_init()
+    .ok();
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shoot = |name: &str,
+                 cam: &Camera,
+                 view: Option<engine::raytracer::DebugView>,
+                 print_ms: bool| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                debug_view: view,
+                average_frames: if view.is_some() { 1 } else { 48 },
+                print_pass_ms: print_ms,
+                ..Default::default()
+            },
+        )
+        .expect("rendu forêt");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    // Depuis le bord du plateau, plein cadre sur les plaines : la
+    // forêt lointaine entière — presque tout en niveau 2.
+    let sommet = Camera {
+        eye: glam::Vec3::new(2.0, 4.0, 20.0),
+        target: glam::Vec3::new(60.0, -22.0, 420.0),
+        ..Camera::default_orbit()
+    };
+    // Au milieu des plaines : les arbres proches en plein, les autres
+    // décimés — la mixité des niveaux dans une même vue.
+    let plaines = Camera {
+        eye: glam::Vec3::new(30.0, -23.0, 230.0),
+        target: glam::Vec3::new(160.0, -26.0, 420.0),
+        ..Camera::default_orbit()
+    };
+    shoot(
+        "foret-sommet-albedo",
+        &sommet,
+        Some(engine::raytracer::DebugView::Albedo),
+        false,
+    );
+    shoot(
+        "foret-plaines-albedo",
+        &plaines,
+        Some(engine::raytracer::DebugView::Albedo),
+        false,
+    );
+    // Le rendu éclairé + les chronos par passe : LA mesure de charge.
+    shoot("foret-sommet", &sommet, None, true);
+}
+
 #[test]
 #[ignore]
 fn dump_batiment() {

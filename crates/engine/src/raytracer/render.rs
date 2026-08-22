@@ -6,7 +6,7 @@ use glam::Vec3;
 
 use crate::camera::Camera;
 
-use super::accel::{blas_entry, building_lod_for, terrain_lod_for, CharacterSlot};
+use super::accel::{blas_entry, building_lod_for, terrain_lod_for, tree_lod_for, CharacterSlot};
 use super::*;
 
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
@@ -232,7 +232,10 @@ impl RayTracer {
                     self.flora_slots.iter().map(|f| f.tri_count).sum();
                 let building_total: usize =
                     self.building_slots.iter().map(|f| f.tri_count).sum();
-                let total = static_len + species_total + flora_total + building_total;
+                let tree_total: usize =
+                    self.tree_slots.iter().map(|f| f.tri_count).sum();
+                let total =
+                    static_len + species_total + flora_total + building_total + tree_total;
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
@@ -254,7 +257,12 @@ impl RayTracer {
                     // local, après la région des espèces — immobiles.
                     let mut off =
                         ((static_len + species_total) * std::mem::size_of::<Triangle>()) as u64;
-                    for f in self.flora_slots.iter().chain(self.building_slots.iter()) {
+                    for f in self
+                        .flora_slots
+                        .iter()
+                        .chain(self.building_slots.iter())
+                        .chain(self.tree_slots.iter())
+                    {
                         if f.tri_count > 0 {
                             queue.write_buffer(
                                 &self.triangle_buffer,
@@ -417,6 +425,30 @@ impl RayTracer {
                         };
                         bake_building(&mut current);
                         bake_building(&mut prev);
+                    }
+                }
+                // Les ARBRES, cuits chacun au niveau que la voie
+                // matérielle pose (même œil) — chunks et forêt
+                // lointaine confondus (celle-ci n'existe qu'en
+                // résidence pleine, où aucun oracle ne tourne).
+                if !self.tree_slots.is_empty() {
+                    for m in &self.tree_instances {
+                        let rot = glam::Mat3::from_mat4(*m);
+                        let lod = tree_lod_for(camera.eye, m);
+                        let bake_tree = |out: &mut Vec<Triangle>| {
+                            for t in &self.tree_slots[lod].tris {
+                                let mut w = *t;
+                                w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                                w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                                w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                                out.push(w);
+                            }
+                        };
+                        bake_tree(&mut current);
+                        bake_tree(&mut prev);
                     }
                 }
                 // L'horizon, en résidence pleine (aucun test n'y va).
