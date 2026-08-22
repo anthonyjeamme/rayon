@@ -1378,7 +1378,26 @@ fn trace_path(
     // l'a réveillé, +24 % sur la bande de ciel, mesuré à la carte.)
     var escaped = false;
 
-    for (var bounce = 0u; bounce < max_bounces; bounce++) {
+    // Le SPLIT DE L'EAU : au rayon primaire, l'eau ne tire PAS au sort
+    // reflet/réfraction — elle trace LES DEUX, pondérées par le Fresnel
+    // exact (F et 1−F : l'espérance ne change pas d'un iota). Le tirage
+    // équilibré restait un pile ou face : à 1 échantillon par frame,
+    // chaque pixel d'eau livrait au débruiteur SOIT le ciel SOIT le
+    // fond — deux populations que DLSS ne sait pas fondre, il élit la
+    // dominante (vu au bac : « que le fond » à l'aplomb, « que le
+    // ciel » de côté — le bain d'étain). Ici les deux couches existent
+    // dans CHAQUE frame : le ciel se reflète ET on voit le fond, sans
+    // bruit de sélection. Le prix — un second segment de chemin pour
+    // les pixels d'eau seulement. La branche reflet attend son tour
+    // dans ces registres ; le segment 2 la rejoue à la fin du premier.
+    var split_valid = false;
+    var split_ro = vec3f(0.0);
+    var split_rd = vec3f(0.0);
+    var split_thr = vec3f(0.0);
+    var seg_start = 0u;
+
+    loop { // un segment de chemin par tour : le principal, puis le reflet
+    for (var bounce = seg_start; bounce < max_bounces; bounce++) {
         var hit: Hit;
         if bounce == 0u && first_valid {
             hit = first;
@@ -1500,16 +1519,32 @@ fn trace_path(
                 // l'espérance est EXACTE, seule la répartition du bruit
                 // change — les deux couches existent à chaque angle,
                 // c'est ce que l'œil attend de l'eau.
-                let q = clamp(f, 0.25, 0.75);
-                if rand(state) < q {
-                    rd = reflect(rd, n);
-                    ro = p + n * SHADOW_BIAS;
-                    throughput *= f / q;
-                } else {
+                if hit.transmission > 1.5 && bounce == 0u {
+                    // L'EAU au rayon primaire : le SPLIT (voir la
+                    // déclaration en tête de fonction). La branche
+                    // reflet part avec le poids F — sa contribution
+                    // visible (le ciel, la lumière directe du premier
+                    // impact) se calcule AVANT toute roulette russe :
+                    // déterministe, zéro bruit de sélection.
+                    split_valid = true;
+                    split_rd = reflect(rd, n);
+                    split_ro = p + n * SHADOW_BIAS;
+                    split_thr = throughput * f;
                     rd = normalize(refr);
                     ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
-                    // la teinte du verre, et le poids du tirage
-                    throughput *= hit.albedo * ((1.0 - f) / (1.0 - q));
+                    throughput *= hit.albedo * (1.0 - f);
+                } else {
+                    let q = clamp(f, 0.25, 0.75);
+                    if rand(state) < q {
+                        rd = reflect(rd, n);
+                        ro = p + n * SHADOW_BIAS;
+                        throughput *= f / q;
+                    } else {
+                        rd = normalize(refr);
+                        ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
+                        // la teinte du verre, et le poids du tirage
+                        throughput *= hit.albedo * ((1.0 - f) / (1.0 - q));
+                    }
                 }
             }
             prev_pdf = -1.0; // delta : la NEE ne concurrence jamais
@@ -2090,17 +2125,14 @@ fn trace_path(
             throughput /= p_survive;
         }
     }
-    if u.furnace == 2u && !dead && !escaped {
-        // Après l'unique rebond mesuré, le ciel blanc uniforme. Ce qui
-        // reste dans `throughput` EST le rendement du lobe : 1 = parfait.
-        // (Sauf si le chemin s'est échappé : le ciel est déjà compté.)
-        radiance += throughput;
-    }
-    // Les DÉPÔTS du cache : pour chaque sommet du carnet, ce que le
-    // chemin a rapporté APRÈS lui, ramené à son throughput — un
-    // estimateur sans biais de la radiance sortante du sommet (la
-    // roulette russe est déjà dans les contributions, l'espérance
-    // tient). Canal à throughput nul : rien à dire, on dépose zéro.
+    // Fin de SEGMENT — les DÉPÔTS du cache, MAINTENANT : pour chaque
+    // sommet du carnet, ce que le chemin a rapporté APRÈS lui, ramené à
+    // son throughput — un estimateur sans biais de la radiance sortante
+    // du sommet (la roulette russe est déjà dans les contributions,
+    // l'espérance tient). Déposer PAR SEGMENT est vital : la branche
+    // reflet du split n'est PAS la suite de ces sommets — comptée dans
+    // leur suffixe, elle inventerait de l'énergie dans le cache. Canal
+    // à throughput nul : rien à dire, on dépose zéro.
     for (var k = 0u; k < cv_count; k++) {
         let suffix = radiance - cv_snap[k];
         let t = max(cv_thr[k], vec3f(1e-6));
@@ -2109,6 +2141,30 @@ fn trace_path(
             cv_nrm[k],
             select(suffix / t, vec3f(0.0), cv_thr[k] < vec3f(1e-6)),
         );
+    }
+    cv_count = 0u;
+    if !split_valid {
+        break;
+    }
+    // Le segment 2 : la branche REFLET de l'eau, depuis ses registres.
+    // Il démarre à bounce = 1 — le reflet est déjà un rebond : pas de
+    // ReSTIR ni de M = 6 (le domaine du réservoir de ce pixel est la
+    // surface de l'eau, pas ce que son reflet touche), roulette russe
+    // active dès le premier impact, APRÈS son éclairage direct.
+    ro = split_ro;
+    rd = split_rd;
+    throughput = split_thr;
+    prev_pdf = -1.0; // rebond delta : un impact direct de lampe compte plein
+    escaped = false;
+    seg_start = 1u;
+    split_valid = false;
+    } // fin des segments
+
+    if u.furnace == 2u && !dead && !escaped {
+        // Après l'unique rebond mesuré, le ciel blanc uniforme. Ce qui
+        // reste dans `throughput` EST le rendement du lobe : 1 = parfait.
+        // (Sauf si le chemin s'est échappé : le ciel est déjà compté.)
+        radiance += throughput;
     }
     return radiance;
 }
@@ -2396,17 +2452,35 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             diffuse = prim.albedo * (1.0 - prim.metallic) * (1.0 - prim.reflectivity);
             specular = mix(vec3f(prim.reflectivity), prim.albedo, prim.metallic);
             // Une surface TRANSMISSIVE (verre, eau) : ce que le pixel
-            // montre est un mélange reflet/derrière — pour le débruiteur
-            // c'est une surface spéculaire, pas une matière diffuse à
-            // F0 2 % (il prenait le reflet du ciel pour du bruit et
-            // l'eau virait à l'étain).
+            // montre est un mélange reflet/derrière. Depuis le split de
+            // l'eau, ce mélange est STABLE et ses proportions sont
+            // connues — le Fresnel exact de l'incidence : F de reflet
+            // (spéculaire), (1 − F) de derrière teinté (diffus). Le
+            // débruiteur reçoit les vraies parts au lieu d'un « tout
+            // spéculaire » forfaitaire qui écrasait la couche minoritaire.
             if prim.transmission > 0.5 {
-                specular = vec3f(0.5);
-                diffuse = vec3f(0.0);
+                let f_w = fresnel_schlick(vec3f(0.04), max(dot(-rd0, n), 0.0)).x;
+                specular = vec3f(f_w);
+                diffuse = prim.albedo * (1.0 - f_w);
             }
             // Clampée : les triangles de LAMPE transportent leur aire
             // dans ce champ (pour le MIS) — le débruiteur n'a pas à la voir.
             roughness = clamp(prim.roughness, 0.0, 1.0);
+            // Une LAMPE : ses champs matière transportent l'INDEX
+            // (reflectivity) et l'AIRE (roughness) pour le MIS — pas des
+            // albédos. Sans ce garde-fou, le débruiteur recevait
+            // « albédo spéculaire = index », « rugosité = aire » : des
+            // guides absurdes sur chaque lanterne — et des traînées de
+            // lumières au moindre mouvement (le saut d'Anthony). Une
+            // lampe est de l'émission pure : sa CHROMATICITÉ en albédo
+            // diffus (la démodulation reste stable), zéro spéculaire,
+            // rugosité pleine.
+            if prim.emission.r + prim.emission.g + prim.emission.b > 0.0 {
+                let peak = max(prim.emission.r, max(prim.emission.g, prim.emission.b));
+                diffuse = prim.emission / max(peak, 1e-4);
+                specular = vec3f(0.0);
+                roughness = 1.0;
+            }
         }
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));

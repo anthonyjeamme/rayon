@@ -977,6 +977,128 @@ fn dump_bac() {
 
 #[test]
 #[ignore]
+fn dump_bac_dlss() {
+    // Le bac VU PAR L'ŒIL : 1 spp à travers DLSS Ray Reconstruction,
+    // une seule frame après chauffe — le régime exact du viewer, celui
+    // où l'eau virait au « bain d'étain » pendant que les moyennes
+    // 64 frames juraient que tout allait bien. C'est la sonde du split
+    // de l'eau : les deux couches doivent exister dans UNE frame.
+    // `cargo test -p engine --test golden -- --ignored dump_bac_dlss --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shoot = |name: &str, cam: &Camera| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                restir_frames: 90,
+                restir_spatial: true,
+                radiance_cache: true,
+                dlss: true,
+                resident_radius: Some(1),
+                ..Default::default()
+            },
+        )
+        .expect("rendu bac DLSS");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    shoot(
+        "bac-dlss",
+        &Camera {
+            eye: glam::Vec3::new(6.2, 0.4, 6.0),
+            target: glam::Vec3::new(9.0, -0.8, 9.0),
+            ..Camera::default_orbit()
+        },
+    );
+    shoot(
+        "bac-dessus-dlss",
+        &Camera {
+            eye: glam::Vec3::new(9.0, 1.6, 8.2),
+            target: glam::Vec3::new(9.0, -0.8, 9.0),
+            ..Camera::default_orbit()
+        },
+    );
+    shoot(
+        "bac-rasant-dlss",
+        &Camera {
+            eye: glam::Vec3::new(7.3, -0.38, 7.3),
+            target: glam::Vec3::new(9.6, -0.72, 9.6),
+            ..Camera::default_orbit()
+        },
+    );
+}
+
+#[test]
+#[ignore]
+fn dump_traine_dlss() {
+    // La sonde des TRAÎNÉES au saut : caméra qui MONTE vite (la dérive
+    // verticale du saut), lanternes contre le ciel, 1 spp à travers
+    // DLSS Ray Reconstruction — la frame capturée doit montrer des
+    // lampes nettes, pas des comètes. C'est la note d'Anthony : « quand
+    // on saute, les lumières font des traînées, surtout sur le skybox ».
+    // `cargo test -p engine --test golden -- --ignored dump_traine_dlss --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Contre-plongée sur la PREMIÈRE lanterne du monde : cadrée contre
+    // le ciel — c'est là que la traînée se voit.
+    let world = engine::world::World::new(
+        engine::raytracer::BrickMaps::default(),
+        &engine::displace::HeightMap::flat(),
+    );
+    let mut lamp = glam::Vec3::new(6.0, 0.5, 6.0);
+    'chunks: for cz in 0..4 {
+        for cx in 0..4 {
+            let c = world.generate(cx, cz);
+            if let Some(l) = c.lights.first() {
+                lamp = glam::Vec3::from(l.corner)
+                    + 0.5 * (glam::Vec3::from(l.edge1) + glam::Vec3::from(l.edge2));
+                break 'chunks;
+            }
+        }
+    }
+    let camera = Camera {
+        eye: lamp + glam::Vec3::new(0.3, -1.7, 2.4),
+        target: lamp + glam::Vec3::new(0.0, 0.9, 0.0),
+        ..Camera::default_orbit()
+    };
+    let pixels = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            restir_frames: 60,
+            restir_spatial: true,
+            radiance_cache: true,
+            dlss: true,
+            resident_radius: Some(1),
+            // ~4,3 m/s vertical à 60 fps — l'ordre de grandeur du saut.
+            drift: [0.0, 0.072, 0.0],
+            ..Default::default()
+        },
+    )
+    .expect("rendu traînées");
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(dir.join("traine-dlss.png"))
+        .unwrap();
+}
+
+#[test]
+#[ignore]
 fn dump_batiment() {
     // La ruine industrielle glTF (assets/buildings), vue du spawn.
     // `cargo test -p engine --test golden -- --ignored dump_batiment --nocapture`
