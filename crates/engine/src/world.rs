@@ -301,8 +301,8 @@ impl World {
                 Vec3::new(cx0 + r, y, cz0 + r),
                 Vec3::new(cx0 - r, y, cz0 + r),
             );
-            solid.push(Triangle::flat(a, b, c, water, 0.02).glass());
-            solid.push(Triangle::flat(a, c, d, water, 0.02).glass());
+            solid.push(Triangle::flat(a, b, c, water, 0.02).water());
+            solid.push(Triangle::flat(a, c, d, water, 0.02).water());
         };
         // Un chunk sur huit en porte un ; le chunk du SPAWN en a un
         // GARANTI (Anthony veut voir l'eau sans chercher).

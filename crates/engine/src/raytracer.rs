@@ -144,6 +144,16 @@ impl Triangle {
         self
     }
 
+    /// En fait de l'EAU : du verre dont la normale ONDULE (le shader
+    /// reconnaît le marqueur transmission = 2 et ajoute des ridules
+    /// analytiques animées par le temps de la scène — la géométrie
+    /// reste plate, reflets et caustiques dansent).
+    pub fn water(mut self) -> Self {
+        self.transmission = 2.0;
+        self.reflectivity = 0.02; // F0 de l'eau (IOR 1,33)
+        self
+    }
+
     pub fn with_uvs(mut self, uv0: [f32; 2], uv1: [f32; 2], uv2: [f32; 2]) -> Self {
         self.uv0 = uv0;
         self.uv1 = uv1;

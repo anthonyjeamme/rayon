@@ -1436,6 +1436,28 @@ fn trace_path(
         if hit.transmission > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
             let p = ro + rd * hit.t;
             var n = hit.normal;
+            // L'EAU (marqueur transmission = 2) : des RIDULES analytiques
+            // — la géométrie reste plate, la normale ondule. Trois
+            // trains de vagues sinusoïdales (longueurs 30 à 90 cm,
+            // amplitudes 8 à 20 mm), la normale est le gradient exact :
+            // n = normalize(N + (-∂H/∂x, 0, -∂H/∂z)). Le Fresnel et la
+            // réfraction suivent : reflets qui dansent, caustiques
+            // vraies sur le damier du fond. Animées par le temps de la
+            // scène — déterministes dans les tests (temps figé).
+            if hit.transmission > 1.5 {
+                let xz = p.xz;
+                var slope = vec2f(0.0);
+                // (direction × 2π/λ, amplitude, pulsation). Pentes
+                // douces (~0,05 typique) : à 0,012 × 14 le bac zébrait
+                // comme de la tôle ondulée — vu sur capture.
+                let k1 = vec2f(0.86, 0.51) * 10.5;
+                slope += k1 * 0.004 * cos(dot(k1, xz) - 2.0 * u.time);
+                let k2 = vec2f(-0.57, 0.82) * 18.0;
+                slope += k2 * 0.0022 * cos(dot(k2, xz) - 3.1 * u.time + 1.7);
+                let k3 = vec2f(0.29, -0.96) * 5.7;
+                slope += k3 * 0.008 * cos(dot(k3, xz) - 1.3 * u.time + 4.0);
+                n = normalize(n + vec3f(-slope.x, 0.0, -slope.y));
+            }
             // De quel côté du verre sommes-nous ? La normale géométrique
             // le dit AVANT d'être retournée face au rayon.
             let entering = dot(rd, hit.normal) < 0.0;
