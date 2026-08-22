@@ -21,9 +21,16 @@ use crate::raytracer::{BrickMaps, QuadLight, Triangle};
 
 /// Côté d'un chunk, en mètres.
 pub const CHUNK_SIZE: f32 = 12.0;
-/// Rayon de résidence, en chunks : 2 → un carré de 5 × 5 autour de la
-/// caméra, soit 60 m de monde éclairé. Le reste n'existe pas (encore).
+/// Rayon de résidence, en chunks — ne sert plus qu'aux TESTS (les
+/// oracles réduisent la scène). Le monde de démo, lui, est résident en
+/// entier (rayon négatif = tout).
 pub const RESIDENT_RADIUS: i32 = 2;
+
+/// Le monde de DÉMO est BORNÉ : un carré de (2×DEMO_RING+1)² chunks,
+/// TOUS résidents en permanence — plus de streaming, plus d'infini.
+/// L'anneau extérieur porte des MONTAGNES qui ferment l'horizon avant
+/// qu'on ne voie le bord du monde.
+pub const DEMO_RING: i32 = 4;
 
 /// Le BUNKER de la pièce noire : un chunk réservé qui ne contient
 /// qu'une boîte de pierre TOTALEMENT close. Dehors : plein soleil et
@@ -75,7 +82,6 @@ pub struct World {
     /// l'origine, face +z), puis posée par translation/rotation. La
     /// subdivision adaptative coûte des secondes : on ne la paie qu'au
     /// démarrage, jamais au passage d'une frontière de chunk.
-    ruin: Vec<Triangle>,
     /// Le BÂTIMENT glTF (assets/buildings) : maillage local, base à
     /// y = 0, posé près du spawn. Vide si l'asset manque.
     building: Vec<Triangle>,
@@ -101,54 +107,67 @@ fn hashf(cx: i32, cz: i32, salt: u32) -> f32 {
     hash(cx, cz, salt) as f32 * (1.0 / 4_294_967_296.0)
 }
 
+/// Bruit de VALEUR 2D : un flottant haché à chaque nœud de la grille
+/// entière, interpolé en quintique (dérivées continues — les normales
+/// du terrain en héritent). Déterministe comme tout le monde.
+fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
+    let (xf, zf) = (x.floor(), z.floor());
+    let (xi, zi) = (xf as i32, zf as i32);
+    let (fx, fz) = (x - xf, z - zf);
+    let sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let sz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+    let a = hashf(xi, zi, salt);
+    let b = hashf(xi + 1, zi, salt);
+    let c = hashf(xi, zi + 1, salt);
+    let d = hashf(xi + 1, zi + 1, salt);
+    a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
+}
+
+/// Somme d'octaves de bruit de valeur — le relief à toutes les échelles.
+fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
+    let mut sum = 0.0;
+    let mut amp = 0.5;
+    let mut freq = 1.0;
+    let mut total = 0.0;
+    for o in 0..octaves {
+        sum += amp * vnoise(x * freq, z * freq, salt + o * 37);
+        total += amp;
+        amp *= 0.5;
+        freq *= 2.03; // pas exactement 2 : casse les alignements de grille
+    }
+    sum / total
+}
+
+/// L'ALTITUDE du terrain au-dessus du niveau historique du sol
+/// (y = −1), en mètres. Trois zones concentriques :
+/// - le TERRAIN DE JEU (≲ 18 m) : presque plat — bosses ≤ ~15 cm, et
+///   RIEN autour du spawn (le personnage, le bac et le bâtiment posent
+///   leurs bases à plat) ;
+/// - les COLLINES (18–40 m) : le relief s'installe ;
+/// - les MONTAGNES (40–54 m, l'anneau extérieur) : crêtes « ridged »
+///   (1 − |bruit signé|, écrasé au carré — des arêtes, pas des dunes)
+///   jusqu'à ~18 m — elles ferment l'horizon de la démo.
+pub fn terrain_height(x: f32, z: f32) -> f32 {
+    let r = x.abs().max(z.abs());
+    // Les bosses douces, partout hors spawn.
+    let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;
+    // Les crêtes des montagnes.
+    let n = fbm(x * 0.035, z * 0.035, 910, 4) * 2.0 - 1.0;
+    let ridge = (1.0 - n.abs()).powi(2);
+    let flat_fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
+    let m = ((r - 24.0) / 26.0).clamp(0.0, 1.0);
+    let m2 = m * m;
+    gentle * (0.15 + 3.2 * m2) * flat_fade + ridge * 17.0 * m2
+}
+
 impl World {
-    pub fn new(brick: BrickMaps, height: &crate::displace::HeightMap) -> Self {
-        // La ruine locale : 6,4 m × 3,4 m, mêmes cartes que le mur
-        // d'origine mais un seuil d'erreur plus lâche (3 cm) — un pan de
-        // ruine par-ci par-là n'a pas besoin de la finesse d'un mur de
-        // premier plan, et le budget triangles est multiplié par le
-        // nombre de ruines résidentes.
-        let surface = crate::displace::displace_adaptive(
-            &crate::displace::Displacement {
-                corner: Vec3::ZERO,
-                edge_u: Vec3::new(6.4, 0.0, 0.0),
-                edge_v: Vec3::new(0.0, 3.4, 0.0),
-                tile: 3.2,
-                amplitude: 0.06,
-                vertices_per_meter: 40.0,
-                range: (0.45, 0.80),
-                height,
-            },
-            &crate::displace::Adaptive {
-                max_error: 0.030,
-                base_cell: 0.25,
-                max_level: 4,
-            },
-        );
-        let mut ruin = Vec::new();
-        for tri in surface.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
-            let mut t = Triangle::smooth(
-                surface.positions[i0],
-                surface.positions[i1],
-                surface.positions[i2],
-                surface.normals[i0],
-                surface.normals[i1],
-                surface.normals[i2],
-                [1.0, 1.0, 1.0],
-                0.0,
-            )
-            .with_uvs(surface.uvs[i0], surface.uvs[i1], surface.uvs[i2])
-            .with_roughness(0.85);
-            t.textured = brick.base;
-            t.normal_tex = brick.normal;
-            t.rough_tex = brick.roughness;
-            ruin.push(t);
-        }
-        log::info!("ruine de briques déplacée : {} triangles", ruin.len());
+    pub fn new(brick: BrickMaps, _height: &crate::displace::HeightMap) -> Self {
+        // (La ruine de briques tessellée a vécu — la subdivision
+        // adaptative coûtait des secondes de démarrage. Le paramètre
+        // `_height` reste dans la signature : le module displace et ses
+        // tests vivent toujours, et un futur décor pourra le reprendre.)
         Self {
             brick,
-            ruin,
             building: Vec::new(),
             flora_variants: 0,
             cache: HashMap::new(),
@@ -178,6 +197,17 @@ impl World {
     /// la scène (le brute force teste chaque triangle par rayon sous le
     /// TDR de Windows : 25 chunks avec l'herbe le dépassent).
     pub fn resident_around_radius(eye: Vec3, radius: i32) -> Vec<(i32, i32)> {
+        // Rayon NÉGATIF : le monde de démo ENTIER, quel que soit l'œil —
+        // la résidence ne change jamais, le streaming n'existe plus.
+        if radius < 0 {
+            let mut out = Vec::new();
+            for z in -DEMO_RING..=DEMO_RING {
+                for x in -DEMO_RING..=DEMO_RING {
+                    out.push((x, z));
+                }
+            }
+            return out;
+        }
         let cx = (eye.x / CHUNK_SIZE).floor() as i32;
         let cz = (eye.z / CHUNK_SIZE).floor() as i32;
         let mut out = Vec::new();
@@ -238,6 +268,87 @@ impl World {
             };
         }
 
+        // LE MONDE EST BORNÉ : au-delà de l'anneau des montagnes, rien.
+        let ring = cx.abs().max(cz.abs());
+        if ring > DEMO_RING {
+            return Chunk {
+                solid,
+                lights,
+                flora: Vec::new(),
+            };
+        }
+
+        // LE TERRAIN : un patch de 48×48 cellules (25 cm) sur la
+        // fonction d'altitude GLOBALE — les sommets de bord tombent sur
+        // les mêmes coordonnées monde que ceux du chunk voisin, la
+        // couture est exacte par construction. Normales au gradient
+        // (différences centrées), couleur par pente et altitude :
+        // prairie, terre, roche aux pentes, neige aux sommets.
+        {
+            const CELLS: usize = 48;
+            let step = CHUNK_SIZE / CELLS as f32;
+            let h_at = |i: usize, j: usize| -> Vec3 {
+                let x = origin.x + i as f32 * step;
+                let z = origin.z + j as f32 * step;
+                Vec3::new(x, -1.0 + terrain_height(x, z), z)
+            };
+            let n_at = |p: Vec3| -> Vec3 {
+                let e = 0.18;
+                let dx = terrain_height(p.x + e, p.z) - terrain_height(p.x - e, p.z);
+                let dz = terrain_height(p.x, p.z + e) - terrain_height(p.x, p.z - e);
+                Vec3::new(-dx, 2.0 * e, -dz).normalize()
+            };
+            let mut grid = Vec::with_capacity((CELLS + 1) * (CELLS + 1));
+            for j in 0..=CELLS {
+                for i in 0..=CELLS {
+                    let p = h_at(i, j);
+                    grid.push((p, n_at(p)));
+                }
+            }
+            let albedo_of = |p: Vec3, n: Vec3| -> [f32; 3] {
+                let h = p.y + 1.0;
+                let prairie = [0.16, 0.24, 0.12];
+                let terre = [0.27, 0.23, 0.18];
+                let roche = [0.33, 0.31, 0.29];
+                let neige = [0.78, 0.80, 0.84];
+                let t = (h / 7.0).clamp(0.0, 1.0);
+                let mut c = [
+                    prairie[0] + (terre[0] - prairie[0]) * t,
+                    prairie[1] + (terre[1] - prairie[1]) * t,
+                    prairie[2] + (terre[2] - prairie[2]) * t,
+                ];
+                if n.y < 0.78 {
+                    c = roche;
+                }
+                if h > 10.0 {
+                    let s = ((h - 10.0) / 3.0).clamp(0.0, 1.0);
+                    for (ci, ni) in c.iter_mut().zip(neige) {
+                        *ci += (ni - *ci) * s;
+                    }
+                }
+                c
+            };
+            for j in 0..CELLS {
+                for i in 0..CELLS {
+                    let (pa, na) = grid[j * (CELLS + 1) + i];
+                    let (pb, nb) = grid[j * (CELLS + 1) + i + 1];
+                    let (pc, nc) = grid[(j + 1) * (CELLS + 1) + i + 1];
+                    let (pd, nd) = grid[(j + 1) * (CELLS + 1) + i];
+                    let center = (pa + pc) * 0.5;
+                    let alb = albedo_of(center, (na + nc).normalize());
+                    solid.push(
+                        Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03)
+                            .with_roughness(0.92),
+                    );
+                    solid.push(
+                        Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03)
+                            .with_roughness(0.92),
+                    );
+                }
+            }
+        }
+        let playfield = ring <= 1;
+
         // Une boîte posée au sol : le legos de tout le chunk.
         let push_box = |center: Vec3, half: Vec3, yaw: f32, albedo: [f32; 3],
                             steel: bool,
@@ -258,7 +369,13 @@ impl World {
 
         // Les PYLÔNES : 2 à 4, sur une sous-grille 2×2 tremblée — jamais
         // au bord (une lanterne déportée doit rester dans son chunk).
-        let count = 2 + (hash(cx, cz, 1) % 3) as usize;
+        // TERRAIN DE JEU seulement : les collines et les montagnes
+        // restent sauvages.
+        let count = if playfield {
+            2 + (hash(cx, cz, 1) % 3) as usize
+        } else {
+            0
+        };
         for p in 0..count {
             let (gx, gz) = ((p % 2) as f32, (p / 2 % 2) as f32);
             let jx = hashf(cx, cz, 10 + p as u32) * 3.0 - 1.5;
@@ -365,7 +482,7 @@ impl World {
                 w.n2 = (rot * Vec3::from(t.n2)).to_array();
                 solid.push(w);
             }
-        } else if hash(cx, cz, 14) % 8 == 0 {
+        } else if playfield && hash(cx, cz, 14) % 8 == 0 {
             let bx = origin.x + 4.0 + hashf(cx, cz, 15) * 4.0;
             let bz = origin.z + 4.0 + hashf(cx, cz, 16) * 4.0;
             let inner = 1.0 + hashf(cx, cz, 17) * 0.8;
@@ -382,7 +499,7 @@ impl World {
         // reste — même semis exactement qu'à l'époque cuite (mêmes
         // hachages, mêmes transformations).
         let mut flora: Vec<(u32, glam::Mat4)> = Vec::new();
-        if self.flora_variants > 0 {
+        if self.flora_variants > 0 && ring <= 2 {
             for cl in 0..3u32 {
                 let fx = origin.x + 2.4 + hashf(cx, cz, 100 + cl) * 7.2;
                 let fz = origin.z + 2.4 + hashf(cx, cz, 110 + cl) * 7.2;
@@ -399,12 +516,19 @@ impl World {
                             continue;
                         }
                     }
+                    // L'herbe ÉPOUSE le terrain — mais pas les pentes
+                    // raides ni les hauteurs (les collines restent nues,
+                    // la roche encore plus).
+                    let hy = terrain_height(px, pz);
+                    if hy > 1.2 {
+                        continue;
+                    }
                     let var = (hash(cx, cz, salt + 400) as usize) % self.flora_variants;
                     let yaw = hashf(cx, cz, salt + 600) * std::f32::consts::TAU;
                     let scale = 2.0 + hashf(cx, cz, salt + 800) * 1.2;
                     flora.push((
                         var as u32,
-                        glam::Mat4::from_translation(Vec3::new(px, -1.0, pz))
+                        glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
                             * glam::Mat4::from_rotation_y(yaw)
                             * glam::Mat4::from_scale(Vec3::splat(scale)),
                     ));
@@ -412,33 +536,14 @@ impl World {
             }
         }
 
-        // Une RUINE de briques, un chunk sur six : le pan pré-déplacé,
-        // posé le long d'une direction cardinale hachée.
-        if hash(cx, cz, 2) % 6 == 0 {
-            let quarter = (hash(cx, cz, 3) % 4) as f32 * std::f32::consts::FRAC_PI_2;
-            let rot = glam::Mat3::from_rotation_y(quarter);
-            let place = origin
-                + Vec3::new(
-                    1.6 + hashf(cx, cz, 4) * 2.0,
-                    0.0,
-                    1.6 + hashf(cx, cz, 5) * 2.0,
-                );
-            for t in &self.ruin {
-                let mut w = *t;
-                w.v0 = (place + rot * Vec3::from(t.v0)).to_array();
-                w.v1 = (place + rot * Vec3::from(t.v1)).to_array();
-                w.v2 = (place + rot * Vec3::from(t.v2)).to_array();
-                w.n0 = (rot * Vec3::from(t.n0)).to_array();
-                w.n1 = (rot * Vec3::from(t.n1)).to_array();
-                w.n2 = (rot * Vec3::from(t.n2)).to_array();
-                solid.push(w);
-            }
-        }
+        // (La ruine de briques tessellée a vécu : les murs Megascans —
+        // le bâtiment glTF — suffisent, et la subdivision coûtait des
+        // secondes au démarrage pour un pan de mur.)
 
         // Un CUBE D'OR un chunk sur huit ; un BLOC DE VERRE (avec son
-        // accent de couleur derrière) sur un autre huitième. Les vitrines
-        // des matériaux vivent dans le monde, pas dans une scène de démo.
-        let relic = hash(cx, cz, 6) % 8;
+        // accent de couleur derrière) sur un autre huitième — sur le
+        // terrain de jeu seulement.
+        let relic = if playfield { hash(cx, cz, 6) % 8 } else { 99 };
         let rx = origin.x + 4.0 + hashf(cx, cz, 7) * 4.0;
         let rz = origin.z + 4.0 + hashf(cx, cz, 8) * 4.0;
         if relic == 3 {

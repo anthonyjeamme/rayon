@@ -467,9 +467,9 @@ struct CharacterSlot {
 const LIGHT_CAPACITY: usize = 256;
 
 /// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
-// La flore instanciée peuple le TLAS : ~36 bouquets × 25 chunks
-// résidents, plus les chunks et les personnages — large marge.
-const MAX_TLAS_INSTANCES: u32 = 2048;
+// La flore instanciée peuple le TLAS : ~36 bouquets par chunk d'herbe
+// (anneaux ≤ 2 de la démo), plus les 81 chunks et les personnages.
+const MAX_TLAS_INSTANCES: u32 = 4096;
 
 /// Où le personnage contrôlé apparaît (le viewer part du même point —
 /// à l'écart des pylônes, jamais à moins de 1,5 m du bord d'un chunk).
@@ -1966,7 +1966,9 @@ impl RayTracer {
             restir_spatial: false,
             restir_drop_history: false,
             radiance_cache: false,
-            resident_radius: crate::world::RESIDENT_RADIUS,
+            // −1 : le monde de démo ENTIER, résident en permanence —
+            // plus aucun streaming. Les tests réduisent (0 ou 1).
+            resident_radius: -1,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,

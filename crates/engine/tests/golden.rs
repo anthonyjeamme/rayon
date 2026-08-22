@@ -1039,6 +1039,54 @@ fn dump_bac_dlss() {
 
 #[test]
 #[ignore]
+fn dump_montagnes() {
+    // Le PAYSAGE de la démo : depuis le terrain de jeu, plein cadre sur
+    // l'anneau de montagnes — le relief, les couleurs par pente et
+    // altitude, l'horizon fermé.
+    // `cargo test -p engine --test golden -- --ignored dump_montagnes --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut shoot = |name: &str, cam: &Camera| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                average_frames: 48,
+                ..Default::default()
+            },
+        )
+        .expect("rendu paysage");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    shoot(
+        "montagnes",
+        &Camera {
+            eye: glam::Vec3::new(0.6, 0.6, 10.0),
+            target: glam::Vec3::new(-8.0, 8.0, -46.0),
+            ..Camera::default_orbit()
+        },
+    );
+    shoot(
+        "montagnes-vallee",
+        &Camera {
+            eye: glam::Vec3::new(2.0, 4.5, 2.0),
+            target: glam::Vec3::new(30.0, 10.0, 42.0),
+            ..Camera::default_orbit()
+        },
+    );
+}
+
+#[test]
+#[ignore]
 fn dump_traine_dlss() {
     // La sonde des TRAÎNÉES au saut : caméra qui MONTE vite (la dérive
     // verticale du saut), lanternes contre le ciel, 1 spp à travers

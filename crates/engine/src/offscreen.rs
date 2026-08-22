@@ -256,7 +256,7 @@ pub fn render_to_rgba_configured(
             raytracer.radiance_cache = config.radiance_cache;
             raytracer.resident_radius = config
                 .resident_radius
-                .unwrap_or(crate::world::RESIDENT_RADIUS);
+                .unwrap_or(-1); // défaut : le monde de démo entier
             let drift = glam::Vec3::from(config.drift);
             let cam_at = |i: u32| -> Camera {
                 let mut c = *camera;

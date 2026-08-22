@@ -360,7 +360,6 @@ const RAY_FLAG_TERMINATE_ON_FIRST_HIT: u32 = 0x4u;
 
 // ---------------------------------------------------------------- scène --
 
-const GROUND_Y: f32 = -1.0;
 const SHADOW_BIAS: f32 = 4e-3;
 
 // Distance minimale d'un impact le long d'un rayon. QUASI nulle, et
@@ -750,12 +749,6 @@ fn hit_aabb(ro: vec3f, inv_rd: vec3f, aabb_min: vec3f, aabb_max: vec3f, t_max: f
     return t_enter;
 }
 
-fn hit_ground(ro: vec3f, rd: vec3f) -> f32 {
-    if abs(rd.y) < 1e-5 {
-        return -1.0;
-    }
-    return (GROUND_Y - ro.y) / rd.y;
-}
 
 // La boucle chaude : positions seules, et RIEN d'autre. Les attributs de
 // l'impact retenu sont résolus une fois la traversée terminée.
@@ -976,23 +969,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
     }
 
-    let t = hit_ground(ro, rd);
-    if t > RAY_T_MIN && t < best.t {
-        let p = ro + rd * t;
-        best.ok = true;
-        best.t = t;
-        best.normal = vec3f(0.0, 1.0, 0.0);
-        let checker = (i32(floor(p.x)) + i32(floor(p.z))) % 2;
-        best.albedo = select(vec3f(0.85), vec3f(0.25), checker == 0);
-        best.reflectivity = 0.08;
-        best.metallic = 0.0;
-        best.roughness = 0.3;
-        best.emission = vec3f(0.0);
-        best.glow = vec3f(0.0); // le sol peut battre un impact déjà résolu
-        best.transmission = 0.0;
-        best.masked_out = false;
-        best.tri = -1;
-    }
+    // (Le sol analytique en damier a vécu : le TERRAIN est un maillage
+    // comme les autres, généré par chunk sur la fonction d'altitude.)
 
     // L'impact retenu est un triangle des voies LOGICIELLES (la voie
     // matérielle a déjà tout résolu dans sa branche) : lecture unique des
@@ -1063,11 +1041,6 @@ fn intersect_scene_alpha(ro: vec3f, rd: vec3f) -> Hit {
 // et on s'arrête là. C'est ~2× moins cher, et les rayons d'ombre sont
 // majoritaires dans une scène éclairée par des lampes.
 fn occluded_within(ro: vec3f, rd: vec3f, t_max: f32) -> bool {
-    let tg = hit_ground(ro, rd);
-    if tg > RAY_T_MIN && tg < t_max {
-        return true;
-    }
-
     if u.traversal == 2u {
         // Rayon d'ombre matériel : « premier impact et stop ».
         var rq: ray_query;
