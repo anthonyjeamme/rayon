@@ -467,7 +467,9 @@ struct CharacterSlot {
 const LIGHT_CAPACITY: usize = 256;
 
 /// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
-const MAX_TLAS_INSTANCES: u32 = 64;
+// La flore instanciée peuple le TLAS : ~36 bouquets × 25 chunks
+// résidents, plus les chunks et les personnages — large marge.
+const MAX_TLAS_INSTANCES: u32 = 2048;
 
 /// Où le personnage contrôlé apparaît (le viewer part du même point —
 /// à l'écart des pylônes, jamais à moins de 1,5 m du bord d'un chunk).
@@ -548,6 +550,22 @@ struct ChunkGpu {
     chunk: std::sync::Arc<crate::world::Chunk>,
     vertex_buffer: wgpu::Buffer,
     index_buffer: wgpu::Buffer,
+    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: wgpu::Blas,
+    tri_count: usize,
+}
+
+/// Une VARIANTE de flore : le maillage LOCAL (attributs du groupé +
+/// cuisson des oracles) et son BLAS — construit UNE fois à la création,
+/// posé par le TLAS dans chaque chunk résident. C'est l'architecture du
+/// personnage étendue au décor : la densité ne coûte plus que des
+/// matrices.
+struct FloraGpu {
+    tris: Vec<Triangle>,
+    /// Gardés vivants par symétrie avec ChunkGpu (le BLAS est déjà
+    /// construit, ils ne servent plus qu'à d'éventuels rebuilds).
+    _vertex_buffer: wgpu::Buffer,
+    _index_buffer: wgpu::Buffer,
     size: wgpu::BlasTriangleGeometrySizeDescriptor,
     blas: wgpu::Blas,
     tri_count: usize,
@@ -665,6 +683,12 @@ pub struct RayTracer {
     static_region: Vec<Triangle>,
     /// Les espèces de la horde : un modèle skinné + son BLAS chacun.
     slots: Vec<CharacterSlot>,
+    /// Les variantes de FLORE : maillage local + BLAS partagé chacune —
+    /// instanciées par le TLAS dans chaque chunk résident.
+    flora_slots: Vec<FloraGpu>,
+    /// La fin de la région [chunks | flore] du TLAS : les personnages
+    /// commencent là (réécrits chaque frame par refresh_tlas_instances).
+    tlas_flora_end: usize,
     /// Les instances de la horde : (espèce, transformation monde).
     instances: Vec<(u32, glam::Mat4)>,
     /// Les transformations de la frame PRÉCÉDENTE — les motion vectors
@@ -1078,9 +1102,13 @@ impl RayTracer {
         // chunks viendront à la demande (update_residency, dans render).
         let mut world = crate::world::World::new(brick, &brick_height);
         world.set_building(building);
-        world.set_flora(flora);
+        // Le monde ne sème que des matrices : les maillages de flore
+        // restent ici (BLAS partagés, attributs du groupé, cuisson des
+        // oracles).
+        world.set_flora_variants(flora.len());
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
+        let flora_count: usize = flora.iter().map(|v| v.len()).sum();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
         // [statique | espèces locales], où la horde ne coûte qu'une fois
         // chaque espèce (le TLAS place les instances). La scène CUITE des
@@ -1091,8 +1119,9 @@ impl RayTracer {
         // contraint donc plus que les oracles, jamais la scène rendue —
         // c'est la porte d'entrée de l'openworld.
         // Au départ, aucun chunk résident : la capacité initiale couvre
-        // les espèces ; la première résidence fera grandir les buffers.
-        let grouped_count = models_count.max(64);
+        // les espèces et la flore ; la première résidence fera grandir
+        // les buffers.
+        let grouped_count = (models_count + flora_count).max(64);
         let triangle_count = grouped_count;
 
         // Le tableau de textures : une couche par image, toutes à la même
@@ -1311,6 +1340,31 @@ impl RayTracer {
             })
             .collect();
 
+        // Un BLAS par VARIANTE de flore, construit UNE fois : le TLAS
+        // en posera des centaines d'instances — l'herbe ne se cuit plus
+        // dans les chunks, elle ne coûte qu'une matrice par bouquet.
+        let flora_slots: Vec<FloraGpu> = flora
+            .into_iter()
+            .map(|tris| {
+                let tri_count = tris.len();
+                let (vertex_buffer, index_buffer, size, blas) =
+                    make_blas("BLAS flore", tri_count.max(1), false);
+                let flat: Vec<[f32; 3]> =
+                    tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                if !flat.is_empty() {
+                    queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
+                }
+                FloraGpu {
+                    tris,
+                    _vertex_buffer: vertex_buffer,
+                    _index_buffer: index_buffer,
+                    size,
+                    blas,
+                    tri_count,
+                }
+            })
+            .collect();
+
         // Le TLAS : chunks résidents + horde, remplis par
         // update_residency (le décor N'EXISTE PAS encore à la création).
         let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -1344,6 +1398,23 @@ impl RayTracer {
                         },
                     ]),
                 })
+                // La flore : ses sommets LOCAUX sont déjà montés, son
+                // BLAS se construit ici une fois pour toutes.
+                .chain(flora_slots.iter().map(|f| wgpu::BlasBuildEntry {
+                    blas: &f.blas,
+                    geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                        wgpu::BlasTriangleGeometry {
+                            size: &f.size,
+                            vertex_buffer: &f._vertex_buffer,
+                            first_vertex: 0,
+                            vertex_stride: 12,
+                            index_buffer: Some(&f._index_buffer),
+                            first_index: Some(0),
+                            transform_buffer: None,
+                            transform_buffer_offset: None,
+                        },
+                    ]),
+                }))
                 .collect();
             encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
             queue.submit([encoder.finish()]);
@@ -1874,6 +1945,8 @@ impl RayTracer {
             chunks_gpu: std::collections::HashMap::new(),
             static_region: Vec::new(),
             slots,
+            flora_slots,
+            tlas_flora_end: 0,
             instances_prev: instances.clone(),
             instances,
             character_clips,
@@ -2281,11 +2354,20 @@ impl RayTracer {
         }
         self.light_count = lights.len() as u32;
 
-        // Le TLAS : les chunks à l'identité, puis la horde. custom_data
-        // encode (base d'attributs << 1) | skinné : plus d'offsets
-        // câblés dans le shader, chaque instance porte le sien.
+        // Le TLAS : les chunks à l'identité, puis la FLORE instanciée,
+        // puis la horde. custom_data encode (base d'attributs << 1) |
+        // local : plus d'offsets câblés dans le shader, chaque instance
+        // porte le sien.
+        let species_total: usize = self.slots.iter().map(|s| s.tri_count).sum();
+        let mut flora_bases = Vec::with_capacity(self.flora_slots.len());
+        let mut fb = self.static_region.len() + species_total;
+        for f in &self.flora_slots {
+            flora_bases.push(fb);
+            fb += f.tri_count;
+        }
         let tlas = &mut self.tlas;
         let chunks_gpu = &self.chunks_gpu;
+        let flora_slots = &self.flora_slots;
         let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
         let mut idx = 0usize;
         for (base, key) in &bases {
@@ -2302,6 +2384,27 @@ impl RayTracer {
             idx += 1;
         }
         self.tlas_chunk_slots = idx;
+        // La flore : une instance TLAS par bouquet — le bit « local »
+        // levé, le shader applique object_to_world aux normales et aux
+        // positions d'hier, exactement comme pour le personnage.
+        for (_, key) in &bases {
+            for (var, m) in &chunks_gpu[key].chunk.flora {
+                let f = &flora_slots[*var as usize];
+                if f.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                    // Marge pour la horde : mieux vaut des bouquets en
+                    // moins qu'un dépassement du TLAS.
+                    continue;
+                }
+                tlas[idx] = Some(wgpu::TlasInstance::new(
+                    &f.blas,
+                    to_rows_4x3(m),
+                    ((flora_bases[*var as usize] as u32) << 1) | 1,
+                    0xFF,
+                ));
+                idx += 1;
+            }
+        }
+        self.tlas_flora_end = idx;
         self.refresh_tlas_instances();
         self.resident = ready;
         true
@@ -2323,7 +2426,7 @@ impl RayTracer {
             })
             .collect();
         let tlas = &mut self.tlas;
-        let mut idx = self.tlas_chunk_slots;
+        let mut idx = self.tlas_flora_end;
         for (slot_index, m) in &self.instances {
             tlas[idx] = Some(wgpu::TlasInstance::new(
                 &self.slots[*slot_index as usize].blas,
@@ -2733,7 +2836,15 @@ impl RayTracer {
                 // porte sa transformation de CETTE frame.
                 self.refresh_tlas_instances();
                 let static_len = self.static_region.len();
-                let total = static_len + self.current_triangles.len();
+                // La région des espèces se mesure aux CAPACITÉS des
+                // slots (tri_count), pas aux poses du moment : les bases
+                // d'attributs de la flore dans le TLAS sont calculées
+                // ainsi — les deux doivent tomber au même octet.
+                let species_total: usize =
+                    self.slots.iter().map(|s| s.tri_count).sum();
+                let flora_total: usize =
+                    self.flora_slots.iter().map(|f| f.tri_count).sum();
+                let total = static_len + species_total + flora_total;
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
@@ -2751,6 +2862,25 @@ impl RayTracer {
                         0,
                         bytemuck::cast_slice(&self.static_region),
                     );
+                    // Les attributs de la FLORE, en local, après la
+                    // région des espèces — immobiles eux aussi.
+                    let mut off =
+                        ((static_len + species_total) * std::mem::size_of::<Triangle>()) as u64;
+                    for f in &self.flora_slots {
+                        if f.tri_count > 0 {
+                            queue.write_buffer(
+                                &self.triangle_buffer,
+                                off,
+                                bytemuck::cast_slice(&f.tris),
+                            );
+                            queue.write_buffer(
+                                &self.prev_triangle_buffer,
+                                off,
+                                bytemuck::cast_slice(&f.tris),
+                            );
+                        }
+                        off += (f.tri_count * std::mem::size_of::<Triangle>()) as u64;
+                    }
                     self.hw_static_valid = true;
                 }
                 let tail_off = (static_len * std::mem::size_of::<Triangle>()) as u64;
@@ -2845,6 +2975,34 @@ impl RayTracer {
                 // La scène d'hier se cuit avec les transformations
                 // d'HIER : les motion vectors du personnage en dépendent.
                 bake(true, &self.static_region, &self.slots, &self.instances_prev, &mut prev);
+                // La FLORE cuite en monde, recette du shader (mat3 de
+                // l'object_to_world sur les normales — l'échelle uniforme
+                // se lave à la normalisation) : l'oracle juge donc
+                // l'instanciation EXACTEMENT, comme pour le personnage.
+                // La flore ne bouge pas : les deux pages reçoivent les
+                // mêmes transformations.
+                let bake_flora = |out: &mut Vec<Triangle>| {
+                    for key in &self.resident {
+                        let Some(cg) = self.chunks_gpu.get(key) else {
+                            continue;
+                        };
+                        for (var, m) in &cg.chunk.flora {
+                            let rot = glam::Mat3::from_mat4(*m);
+                            for t in &self.flora_slots[*var as usize].tris {
+                                let mut w = *t;
+                                w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                                w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                                w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                                out.push(w);
+                            }
+                        }
+                    }
+                };
+                bake_flora(&mut current);
+                bake_flora(&mut prev);
                 self.current_triangles = current;
                 self.prev_triangles = prev;
 

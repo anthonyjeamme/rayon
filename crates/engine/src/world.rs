@@ -42,6 +42,11 @@ pub struct Chunk {
     /// Les lampes du chunk. Leur géométrie visible est ajoutée par
     /// l'assemblage (l'index global n'est connu qu'à ce moment-là).
     pub lights: Vec<QuadLight>,
+    /// La FLORE du chunk : des INSTANCES (variante, transformation
+    /// monde), plus des triangles — le raytracer possède un BLAS par
+    /// variante et le TLAS les pose. C'est ce qui a sorti l'herbe du
+    /// statique cuit : un chunk n'en porte que quelques matrices.
+    pub flora: Vec<(u32, glam::Mat4)>,
 }
 
 impl Chunk {
@@ -74,9 +79,10 @@ pub struct World {
     /// Le BÂTIMENT glTF (assets/buildings) : maillage local, base à
     /// y = 0, posé près du spawn. Vide si l'asset manque.
     building: Vec<Triangle>,
-    /// L'HERBE (assets/nature) : les variantes de bouquets, base à
-    /// y = 0 — semées par hachage dans chaque chunk.
-    flora: Vec<Vec<Triangle>>,
+    /// L'HERBE (assets/nature) : le NOMBRE de variantes de bouquets —
+    /// les maillages vivent chez le raytracer (BLAS partagés), le monde
+    /// ne sème que des transformations.
+    flora_variants: usize,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -144,7 +150,7 @@ impl World {
             brick,
             ruin,
             building: Vec::new(),
-            flora: Vec::new(),
+            flora_variants: 0,
             cache: HashMap::new(),
         }
     }
@@ -155,10 +161,11 @@ impl World {
         self.building = building;
     }
 
-    /// Installe les variantes d'herbe. À appeler AVANT la première
-    /// génération.
-    pub fn set_flora(&mut self, flora: Vec<Vec<Triangle>>) {
-        self.flora = flora;
+    /// Déclare le nombre de variantes d'herbe disponibles (leurs
+    /// maillages restent chez le raytracer). À appeler AVANT la
+    /// première génération.
+    pub fn set_flora_variants(&mut self, count: usize) {
+        self.flora_variants = count;
     }
 
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
@@ -224,7 +231,11 @@ impl World {
                     );
                 }
             }
-            return Chunk { solid, lights };
+            return Chunk {
+                solid,
+                lights,
+                flora: Vec::new(),
+            };
         }
 
         // Une boîte posée au sol : le legos de tout le chunk.
@@ -362,13 +373,16 @@ impl World {
             basin = Some((Vec3::new(bx, 0.0, bz), inner));
         }
 
-        // L'HERBE : UN foyer par chunk mais un VRAI tapis — une dizaine
+        // L'HERBE : trois foyers par chunk, un VRAI tapis — une dizaine
         // de bouquets qui se CHEVAUCHENT dans un disque de 2 m (Anthony :
         // « de l'herbe dense !! », pas des souches éparses). Variante,
-        // cap et taille hachés ; jamais dans l'eau du bac. Le budget
-        // reste sous le TDR des oracles grâce à leur résidence réduite
-        // (3×3 chunks).
-        if !self.flora.is_empty() {
+        // cap et taille hachés ; jamais dans l'eau du bac. Le chunk
+        // n'émet que des INSTANCES (variante, matrice) : les triangles
+        // vivent une seule fois chez le raytracer, le TLAS fait le
+        // reste — même semis exactement qu'à l'époque cuite (mêmes
+        // hachages, mêmes transformations).
+        let mut flora: Vec<(u32, glam::Mat4)> = Vec::new();
+        if self.flora_variants > 0 {
             for cl in 0..3u32 {
                 let fx = origin.x + 2.4 + hashf(cx, cz, 100 + cl) * 7.2;
                 let fz = origin.z + 2.4 + hashf(cx, cz, 110 + cl) * 7.2;
@@ -385,24 +399,15 @@ impl World {
                             continue;
                         }
                     }
-                    let var = (hash(cx, cz, salt + 400) as usize) % self.flora.len();
+                    let var = (hash(cx, cz, salt + 400) as usize) % self.flora_variants;
                     let yaw = hashf(cx, cz, salt + 600) * std::f32::consts::TAU;
                     let scale = 2.0 + hashf(cx, cz, salt + 800) * 1.2;
-                    let rot = glam::Mat3::from_rotation_y(yaw) * scale;
-                    let place = Vec3::new(px, -1.0, pz);
-                    for t in &self.flora[var] {
-                        let mut w = *t;
-                        w.v0 = (place + rot * Vec3::from(t.v0)).to_array();
-                        w.v1 = (place + rot * Vec3::from(t.v1)).to_array();
-                        w.v2 = (place + rot * Vec3::from(t.v2)).to_array();
-                        // Échelle UNIFORME : la rotation seule suffit aux
-                        // normales.
-                        let nr = glam::Mat3::from_rotation_y(yaw);
-                        w.n0 = (nr * Vec3::from(t.n0)).to_array();
-                        w.n1 = (nr * Vec3::from(t.n1)).to_array();
-                        w.n2 = (nr * Vec3::from(t.n2)).to_array();
-                        solid.push(w);
-                    }
+                    flora.push((
+                        var as u32,
+                        glam::Mat4::from_translation(Vec3::new(px, -1.0, pz))
+                            * glam::Mat4::from_rotation_y(yaw)
+                            * glam::Mat4::from_scale(Vec3::splat(scale)),
+                    ));
                 }
             }
         }
@@ -492,7 +497,7 @@ impl World {
             ));
         }
 
-        Chunk { solid, lights }
+        Chunk { solid, lights, flora }
     }
 
     /// Les couches de texture des briques (pour les tests).
