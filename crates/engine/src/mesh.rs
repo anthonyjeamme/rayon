@@ -298,17 +298,31 @@ pub fn decimate_grid(
     out
 }
 
+/// Les lampes ponctuelles du glTF (KHR_lights_punctual) réduites en
+/// petits PANNEAUX : notre échantillonnage direct ne connaît que les
+/// QuadLights. Le côté du panneau, et la conversion de l'intensité
+/// déclarée (des candelas d'outil-auteur, pas nos unités) vers notre
+/// radiance — calée pour qu'une applique du Bistro (300) pèse
+/// quelques-unes de nos lanternes de village (~2).
+const PUNCTUAL_QUAD_SIDE: f32 = 0.30;
+const PUNCTUAL_INTENSITY_SCALE: f32 = 0.02;
+
 /// Charge une SCÈNE glTF complète (le Bistro) : parcourt l'ARBRE des
 /// nœuds avec leurs transformations — ce que les chargeurs d'assets
 /// simples ignorent —, résout les matériaux (diffuse PBR ou
 /// SpecGloss, découpe alpha, transmission des vitres, glossiness) et
 /// charge LUI-MÊME les images référencées : `add_layer` monte chaque
 /// image dans le tableau commun et rend son numéro de couche.
+/// Rend aussi les LAMPES de la scène (KHR_lights_punctual, les points
+/// seulement — la directionnelle du fichier, c'est notre soleil).
 /// Rendu en espace LOCAL de la scène : l'appelant pose l'instance.
 pub fn load_gltf_scene(
     path: &str,
     add_layer: &mut dyn FnMut(image::RgbaImage) -> f32,
-) -> anyhow::Result<Vec<crate::raytracer::Triangle>> {
+) -> anyhow::Result<(
+    Vec<crate::raytracer::Triangle>,
+    Vec<crate::raytracer::QuadLight>,
+)> {
     use anyhow::Context;
     let doc = gltf::Gltf::open(path).with_context(|| format!("ouverture de {path}"))?;
     let dir = std::path::Path::new(path)
@@ -348,6 +362,7 @@ pub fn load_gltf_scene(
     };
 
     let mut tris = Vec::new();
+    let mut lights = Vec::new();
     let scene = doc.scenes().next().context("scène absente")?;
     let mut stack: Vec<(gltf::Node, glam::Mat4)> = scene
         .nodes()
@@ -357,6 +372,23 @@ pub fn load_gltf_scene(
         let m = parent * glam::Mat4::from_cols_array_2d(&node.transform().matrix());
         for child in node.children() {
             stack.push((child, m));
+        }
+        if let Some(light) = node.light() {
+            if matches!(light.kind(), gltf::khr_lights_punctual::Kind::Point) {
+                let p = m.transform_point3(glam::Vec3::ZERO);
+                let c = light.color();
+                let s = light.intensity() * PUNCTUAL_INTENSITY_SCALE
+                    / (PUNCTUAL_QUAD_SIDE * PUNCTUAL_QUAD_SIDE);
+                let h = PUNCTUAL_QUAD_SIDE * 0.5;
+                // Panneau horizontal centré sur le point ; l'évaluation
+                // est deux-faces, l'orientation exacte importe peu.
+                lights.push(crate::raytracer::QuadLight::new(
+                    p - glam::Vec3::new(h, 0.0, h),
+                    glam::Vec3::new(PUNCTUAL_QUAD_SIDE, 0.0, 0.0),
+                    glam::Vec3::new(0.0, 0.0, PUNCTUAL_QUAD_SIDE),
+                    [c[0] * s, c[1] * s, c[2] * s],
+                ));
+            }
         }
         let Some(mesh) = node.mesh() else { continue };
         // Les normales par la rotation seule : l'échelle uniforme se
@@ -430,11 +462,23 @@ pub fn load_gltf_scene(
                     t.transmission = 1.0;
                     t.reflectivity = 0.04;
                 }
+                // Matière qui BRILLE (ampoules, guirlandes, enseignes) :
+                // le marqueur -1 fait du champ emission un GLOW constant
+                // — la surface reste de la matière, le chemin continue.
+                // Une émission NUE en ferait une lampe : le chemin s'y
+                // arrêterait et le MIS lirait des champs détournés
+                // (aire, index) qui n'existent pas ici. La texture
+                // émissive éventuelle est ignorée (le facteur suffit).
+                let e = mat.emissive_factor();
+                if e != [0.0, 0.0, 0.0] {
+                    t.emission = e;
+                    t.emissive_tex = -1.0;
+                }
                 tris.push(t);
             }
         }
     }
-    Ok(tris)
+    Ok((tris, lights))
 }
 
 /// ÉCLAIRCIT un feuillage SANS le déformer : les triangles sont

@@ -991,6 +991,16 @@ fn dump_bistro() {
         [sp[0] + 5.0, sp[1] + 5.0, sp[2] + 5.0],
         false,
     );
+    // L'INTÉRIEUR du café : la salle se lit dans le glTF à l'amas de
+    // plafonniers bas (y≈2,5, intensité 164) — x∈[−13,−4], z∈[4,16] en
+    // local. C'est la vue des LAMPES : sans elles, il y fait nuit noire
+    // en plein jour (constat d'Anthony, 2026-08-23).
+    shoot(
+        "bistro-cafe",
+        [sp[0] - 5.0, sp[1] + 1.6, sp[2] + 14.5],
+        [sp[0] - 11.5, sp[1] + 2.2, sp[2] + 6.5],
+        false,
+    );
 }
 
 #[test]

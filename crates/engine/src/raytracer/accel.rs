@@ -21,8 +21,9 @@ pub(crate) struct CharacterSlot {
 
 /// Capacité du buffer de lampes : fixe, pour ne jamais rattacher les
 /// bind groups au passage d'une frontière de chunk. 25 chunks résidents
-/// × ~3 lampes laissent une marge confortable.
-pub(crate) const LIGHT_CAPACITY: usize = 256;
+/// × ~3 lampes, plus les ~96 appliques d'une scène invitée (le Bistro)
+/// — de la marge.
+pub(crate) const LIGHT_CAPACITY: usize = 512;
 
 /// Plafond d'instances du TLAS : chunks + bouquets d'herbe + horizon
 /// (~1700), et la FORÊT (quelques milliers d'arbres) — de la marge
@@ -469,6 +470,23 @@ impl RayTracer {
         }
         if self.resident_radius < 0 {
             self.tree_instances.extend_from_slice(&self.far_trees);
+        }
+        // Les LAMPES de la scène invitée, à la suite des lanternes —
+        // en résidence pleine seulement, comme sa géométrie. Aucun
+        // triangle émissif ne leur correspond (les ampoules brillent
+        // par leur GLOW de matériau) : un rayon BRDF ne peut pas les
+        // toucher, le MIS des lampes ne les concerne donc jamais.
+        if self.resident_radius < 0 && self.scene_slot.is_some() {
+            let m = self.scene_instance;
+            let rot = glam::Mat3::from_mat4(m);
+            lights.extend(self.scene_lights.iter().map(|l| {
+                QuadLight::new(
+                    m.transform_point3(Vec3::from(l.corner)),
+                    rot * Vec3::from(l.edge1),
+                    rot * Vec3::from(l.edge2),
+                    l.emission,
+                )
+            }));
         }
         assert!(
             lights.len() <= LIGHT_CAPACITY,

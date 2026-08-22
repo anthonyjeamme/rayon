@@ -966,9 +966,18 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 albedo *= mix(texel.rgb, far, ground_fade);
                 alpha = texel.a;
             }
+            var emission = tri.emission;
             if tri.emissive_tex > 0.5 {
                 glow = EMISSIVE_BOOST
                     * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+            } else if tri.emissive_tex < -0.5 {
+                // Marqueur -1 : GLOW constant (ampoules, guirlandes du
+                // Bistro) — la matière brille mais RESTE de la matière,
+                // le chemin continue. Émission nue = lampe : le chemin
+                // s'y arrêterait, et le MIS lirait l'aire et l'index
+                // détournés qu'une vraie lampe transporte.
+                glow = tri.emission;
+                emission = vec3f(0.0);
             }
             var roughness = tri.roughness;
             var rough_layer = tri.rough_tex;
@@ -993,7 +1002,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.metallic = tri.metallic;
             best.transmission = tri.transmission;
             best.roughness = roughness;
-            best.emission = tri.emission;
+            best.emission = emission;
             best.glow = glow;
             best.prev_pos = prev_pos;
             best.prev_valid = true;
@@ -1099,9 +1108,15 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             alpha = texel.a;
         }
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
+        var emission = tri.emission;
         if tri.emissive_tex > 0.5 {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+        } else if tri.emissive_tex < -0.5 {
+            // Marqueur -1 : GLOW constant — même contrat que la voie
+            // matérielle ci-dessus (matière qui brille, pas une lampe).
+            best.glow = tri.emission;
+            emission = vec3f(0.0);
         }
         var normal_layer = tri.normal_tex;
         if gmask > 0.5 {
@@ -1124,7 +1139,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.roughness *= textureSampleLevel(
                 data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
         }
-        best.emission = tri.emission;
+        best.emission = emission;
         let prev = prev_triangles[u32(best.tri)];
         best.prev_pos = prev.v0 * w0 + prev.v1 * best.bu + prev.v2 * best.bv;
         best.prev_valid = true;

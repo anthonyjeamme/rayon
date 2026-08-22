@@ -23,6 +23,9 @@ pub(crate) struct Assets {
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
     /// La scène invitée (RAYON_SCENE), déjà en espace scène.
     pub(crate) scene: Vec<Triangle>,
+    /// Ses LAMPES (KHR_lights_punctual → petits panneaux), en espace
+    /// scène elles aussi — la pose les transformera à l'assemblage.
+    pub(crate) scene_lights: Vec<crate::raytracer::QuadLight>,
     pub(crate) base_color_view: wgpu::TextureView,
     pub(crate) data_view: wgpu::TextureView,
     pub(crate) base_sampler: wgpu::Sampler,
@@ -510,8 +513,8 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // ou un chemin. Matériaux et images résolus par
     // mesh::load_gltf_scene ; le raytracer la pose dans la clairière
     // des plaines — résidence pleine seulement, jamais dans les tests.
-    let scene = match &scene_path {
-        None => Vec::new(),
+    let (scene, scene_lights) = match &scene_path {
+        None => (Vec::new(), Vec::new()),
         Some(p) => {
             let path = if p == "bistro" || p == "1" {
                 format!("{root}bistro/bistro.gltf")
@@ -533,18 +536,19 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                 layers.len() as f32
             };
             match crate::mesh::load_gltf_scene(&path, &mut add) {
-                Ok(mut tris) => {
+                Ok((mut tris, lights)) => {
                     crate::mesh::cluster_reorder(&mut tris);
                     log::info!(
-                        "scène {path} : {} triangles, {} couches au total",
+                        "scène {path} : {} triangles, {} lampes, {} couches au total",
                         tris.len(),
+                        lights.len(),
                         layers.len()
                     );
-                    tris
+                    (tris, lights)
                 }
                 Err(err) => {
                     log::warn!("scène non chargée : {err:#}");
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 }
             }
         }
@@ -727,6 +731,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         flora,
         tree_lods,
         scene,
+        scene_lights,
         base_color_view,
         data_view,
         base_sampler,

@@ -133,6 +133,10 @@ pub struct RayTracer {
     scene_slot: Option<FloraGpu>,
     /// Sa pose (figée à la création).
     scene_instance: glam::Mat4,
+    /// Ses LAMPES en espace scène (les points KHR_lights_punctual du
+    /// glTF, réduits en panneaux) : l'assemblage les transforme par la
+    /// pose et les ajoute à la suite des lanternes des chunks.
+    scene_lights: Vec<QuadLight>,
     /// L'HORIZON : les tuiles de terrain lointain (clipmap statique,
     /// espace monde). Posées seulement en résidence pleine (< 0) —
     /// jamais dans les tests.
@@ -276,6 +280,7 @@ impl RayTracer {
             flora,
             tree_lods,
             scene,
+            scene_lights,
             base_color_view,
             data_view,
             base_sampler,
@@ -595,6 +600,7 @@ impl RayTracer {
             far_trees,
             scene_slot,
             scene_instance,
+            scene_lights,
             far_terrain,
             far_bases: Vec::new(),
             tlas_flora_end: 0,
