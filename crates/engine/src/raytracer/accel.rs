@@ -1,0 +1,515 @@
+//! Les structures d'ACCÉLÉRATION et la résidence : fabrique de BLAS,
+//! GPU des chunks, flore/bâtiments/horizon instanciés, sélection des
+//! niveaux de détail, et l'écriture des instances du TLAS.
+
+use glam::Vec3;
+
+use super::*;
+
+/// Une espèce de la horde : le modèle animé, sa pose de la frame (espace
+/// LOCAL, pieds à l'origine — le TLAS place les instances), et son BLAS.
+pub(crate) struct CharacterSlot {
+    pub(crate) model: crate::skinned::SkinnedModel,
+    pub(crate) local: Vec<Triangle>,
+    pub(crate) local_prev: Vec<Triangle>,
+    pub(crate) tri_count: usize,
+    pub(crate) blas_vertex_buffer: wgpu::Buffer,
+    pub(crate) blas_index_buffer: wgpu::Buffer,
+    pub(crate) blas_size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    pub(crate) blas: wgpu::Blas,
+}
+
+/// Capacité du buffer de lampes : fixe, pour ne jamais rattacher les
+/// bind groups au passage d'une frontière de chunk. 25 chunks résidents
+/// × ~3 lampes laissent une marge confortable.
+pub(crate) const LIGHT_CAPACITY: usize = 256;
+
+/// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
+// La flore instanciée peuple le TLAS : ~36 bouquets par chunk d'herbe
+// (anneaux ≤ 2 de la démo), plus les 81 chunks et les personnages.
+pub(crate) const MAX_TLAS_INSTANCES: u32 = 4096;
+/// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
+pub(crate) fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
+    let t = m.transpose().to_cols_array();
+    t[..12].try_into().unwrap()
+}
+
+/// La fabrique de BLAS : buffers de sommets/indices identité + la
+/// structure du pilote, prête à construire. Partagée entre la horde
+/// (à la création) et les chunks (à chaque changement de résidence).
+pub(crate) fn make_blas_raw(
+    device: &wgpu::Device,
+    label: &str,
+    count: usize,
+    fast_build: bool,
+) -> (
+    wgpu::Buffer,
+    wgpu::Buffer,
+    wgpu::BlasTriangleGeometrySizeDescriptor,
+    wgpu::Blas,
+) {
+    let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: (count * 3 * 12) as u64, // 3 sommets × vec3<f32>
+        usage: wgpu::BufferUsages::BLAS_INPUT | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let identity_indices: Vec<u32> = (0..(count * 3) as u32).collect();
+    let index_buffer = wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some(label),
+            contents: bytemuck::cast_slice(&identity_indices),
+            usage: wgpu::BufferUsages::BLAS_INPUT,
+        },
+    );
+    let size = wgpu::BlasTriangleGeometrySizeDescriptor {
+        vertex_format: wgpu::VertexFormat::Float32x3,
+        vertex_count: (count * 3) as u32,
+        index_format: Some(wgpu::IndexFormat::Uint32),
+        index_count: Some((count * 3) as u32),
+        flags: wgpu::AccelerationStructureGeometryFlags::OPAQUE,
+    };
+    let blas = device.create_blas(
+        &wgpu::CreateBlasDescriptor {
+            label: Some(label),
+            flags: if fast_build {
+                wgpu::AccelerationStructureFlags::PREFER_FAST_BUILD
+            } else {
+                wgpu::AccelerationStructureFlags::PREFER_FAST_TRACE
+            },
+            update_mode: wgpu::AccelerationStructureUpdateMode::Build,
+        },
+        wgpu::BlasGeometrySizeDescriptors::Triangles {
+            descriptors: vec![size.clone()],
+        },
+    );
+    (vertex_buffer, index_buffer, size, blas)
+}
+
+/// Le GPU d'un chunk résident : sa géométrie porte son propre BLAS,
+/// référencé par le TLAS tant que le chunk est dans la résidence.
+pub(crate) struct ChunkGpu {
+    pub(crate) chunk: std::sync::Arc<crate::world::Chunk>,
+    pub(crate) vertex_buffer: wgpu::Buffer,
+    pub(crate) index_buffer: wgpu::Buffer,
+    pub(crate) size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    pub(crate) blas: wgpu::Blas,
+    pub(crate) tri_count: usize,
+    /// Les GROUPES de terrain : un BLAS par niveau de détail,
+    /// préconstruits — la sélection par distance ne fait que choisir
+    /// lequel le TLAS pose, chaque frame, sans rien reconstruire.
+    pub(crate) terrain: [TerrainLodGpu; 3],
+}
+
+/// Un niveau de terrain d'un chunk : son BLAS, prêt. Les triangles
+/// vivent dans le Chunk (assemblage des attributs + cuisson oracle).
+pub(crate) struct TerrainLodGpu {
+    pub(crate) _vertex_buffer: wgpu::Buffer,
+    pub(crate) _index_buffer: wgpu::Buffer,
+    pub(crate) size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    pub(crate) blas: wgpu::Blas,
+    pub(crate) tri_count: usize,
+}
+
+/// Les MURS : les poses des instances du bâtiment — (x, z, cap), le
+/// pied recalé sur le terrain. Plusieurs exemplaires : chacun élit SON
+/// niveau de détail par sa propre distance, et la mixité se voit.
+pub(crate) fn building_transforms() -> Vec<glam::Mat4> {
+    [
+        (3.0f32, -6.5f32, 0.35f32), // l'historique, face au spawn
+        (-16.0, 9.0, 1.2),
+        (22.0, 14.0, 2.4),
+        (-24.0, -18.0, 4.0),
+        (14.0, -30.0, 5.5),
+        (38.0, -44.0, 0.9), // sur les pentes : le niveau lointain
+    ]
+    .into_iter()
+    .map(|(x, z, yaw)| {
+        let y = -1.0 + crate::world::terrain_height(x, z);
+        glam::Mat4::from_translation(Vec3::new(x, y, z)) * glam::Mat4::from_rotation_y(yaw)
+    })
+    .collect()
+}
+
+/// Le niveau d'un bâtiment, par distance à son pied.
+pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
+    let p = m.w_axis;
+    let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
+    if d < 20.0 {
+        0
+    } else if d < 45.0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Quel niveau de terrain pour ce chunk, vu de cet œil ? Des paliers
+/// nets — le BLAS étant préconstruit, le swap est gratuit ; le petit
+/// « pop » à la frontière est couvert par les jupes et la distance.
+pub(crate) fn terrain_lod_for(key: (i32, i32), eye: Vec3) -> usize {
+    let cx = (key.0 as f32 + 0.5) * crate::world::CHUNK_SIZE;
+    let cz = (key.1 as f32 + 0.5) * crate::world::CHUNK_SIZE;
+    let d = ((eye.x - cx).powi(2) + (eye.z - cz).powi(2)).sqrt();
+    if d < 30.0 {
+        0
+    } else if d < 60.0 {
+        1
+    } else {
+        2
+    }
+}
+
+/// Une VARIANTE de flore : le maillage LOCAL (attributs du groupé +
+/// cuisson des oracles) et son BLAS — construit UNE fois à la création,
+/// posé par le TLAS dans chaque chunk résident. C'est l'architecture du
+/// personnage étendue au décor : la densité ne coûte plus que des
+/// matrices.
+pub(crate) struct FloraGpu {
+    pub(crate) tris: Vec<Triangle>,
+    /// Gardés vivants par symétrie avec ChunkGpu (le BLAS est déjà
+    /// construit, ils ne servent plus qu'à d'éventuels rebuilds).
+    pub(crate) _vertex_buffer: wgpu::Buffer,
+    pub(crate) _index_buffer: wgpu::Buffer,
+    pub(crate) size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    pub(crate) blas: wgpu::Blas,
+    pub(crate) tri_count: usize,
+}
+
+impl RayTracer {
+    /// Fait suivre la résidence des chunks à l'œil. Retourne vrai si
+    /// elle a changé — attributs, lampes et instances du TLAS ont alors
+    /// été refaits, et l'appelant doit reconstruire la scène de frame.
+    ///
+    /// En mode asynchrone, la résidence effective est « désirés ∩
+    /// prêts » : la frontière ne fige plus la frame, les chunks
+    /// manquants se demandent au chargeur et l'assemblage se refait à
+    /// chaque livraison. La toute première résidence reste bloquante
+    /// même en asynchrone : on n'ouvre pas le viewer sur un monde vide.
+    pub(crate) fn update_residency(
+        &mut self,
+        gpu: &crate::gpu::GpuContext,
+        queue: &wgpu::Queue,
+        eye: Vec3,
+    ) -> bool {
+        let desired = crate::world::World::resident_around_radius(eye, self.resident_radius);
+        self.loader.drain();
+        let blocking = !self.async_chunks || self.chunks_gpu.is_empty();
+        for &key in &desired {
+            if blocking {
+                self.loader.get_now(key);
+            } else {
+                self.loader.request(key);
+            }
+        }
+        let ready: Vec<(i32, i32)> = desired
+            .iter()
+            .copied()
+            .filter(|&k| self.loader.get(k).is_some())
+            .collect();
+        if ready == self.resident {
+            return false;
+        }
+
+        // Les chunks partis rendent leur GPU (BLAS compris) ; les
+        // livrés construisent le leur.
+        self.chunks_gpu.retain(|k, _| desired.contains(k));
+        let mut fresh: Vec<(i32, i32)> = Vec::new();
+        for &key in &ready {
+            if self.chunks_gpu.contains_key(&key) {
+                continue;
+            }
+            let chunk = self.loader.get(key).expect("chunk prêt").clone();
+            let tri_count = chunk.triangle_count();
+            let (vertex_buffer, index_buffer, size, blas) =
+                make_blas_raw(&gpu.device, "BLAS chunk", tri_count.max(1), false);
+            // Les positions seules comptent pour le BLAS : l'index de
+            // lampe des attributs sera global, celui-ci est indifférent.
+            let geo = chunk.geometry(0);
+            let flat: Vec<[f32; 3]> =
+                geo.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+            if !flat.is_empty() {
+                queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
+            }
+            // Les trois niveaux de terrain : un BLAS chacun, montés ici,
+            // construits avec la fournée.
+            let terrain = std::array::from_fn(|l| {
+                let tris = &chunk.terrain_lods[l];
+                let (vb, ib, size, blas) = make_blas_raw(
+                    &gpu.device,
+                    "BLAS terrain",
+                    tris.len().max(1),
+                    false,
+                );
+                let flat: Vec<[f32; 3]> =
+                    tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                if !flat.is_empty() {
+                    queue.write_buffer(&vb, 0, bytemuck::cast_slice(&flat));
+                }
+                TerrainLodGpu {
+                    _vertex_buffer: vb,
+                    _index_buffer: ib,
+                    size,
+                    blas,
+                    tri_count: tris.len(),
+                }
+            });
+            self.chunks_gpu.insert(
+                key,
+                ChunkGpu {
+                    chunk,
+                    vertex_buffer,
+                    index_buffer,
+                    size,
+                    blas,
+                    tri_count,
+                    terrain,
+                },
+            );
+            fresh.push(key);
+        }
+        if !fresh.is_empty() {
+            let mut encoder =
+                gpu.device
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("construction BLAS chunks"),
+                    });
+            let entries: Vec<wgpu::BlasBuildEntry> = fresh
+                .iter()
+                .flat_map(|k| {
+                    let c = &self.chunks_gpu[k];
+                    std::iter::once(wgpu::BlasBuildEntry {
+                        blas: &c.blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                            wgpu::BlasTriangleGeometry {
+                                size: &c.size,
+                                vertex_buffer: &c.vertex_buffer,
+                                first_vertex: 0,
+                                vertex_stride: 12,
+                                index_buffer: Some(&c.index_buffer),
+                                first_index: Some(0),
+                                transform_buffer: None,
+                                transform_buffer_offset: None,
+                            },
+                        ]),
+                    })
+                    .chain(c.terrain.iter().map(|t| wgpu::BlasBuildEntry {
+                        blas: &t.blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                            wgpu::BlasTriangleGeometry {
+                                size: &t.size,
+                                vertex_buffer: &t._vertex_buffer,
+                                first_vertex: 0,
+                                vertex_stride: 12,
+                                index_buffer: Some(&t._index_buffer),
+                                first_index: Some(0),
+                                transform_buffer: None,
+                                transform_buffer_offset: None,
+                            },
+                        ]),
+                    }))
+                })
+                .collect();
+            encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
+            queue.submit([encoder.finish()]);
+        }
+
+        // L'assemblage : les attributs des chunks bout à bout, les
+        // lampes renumérotées GLOBALEMENT au passage (le triangle de
+        // lampe porte l'index de SA lampe dans le buffer résident).
+        self.static_region.clear();
+        self.chunk_regions.clear();
+        let mut lights: Vec<QuadLight> = Vec::new();
+        let mut bases: Vec<(usize, (i32, i32))> = Vec::new();
+        for &key in &ready {
+            let slot = &self.chunks_gpu[&key];
+            bases.push((self.static_region.len(), key));
+            let light_base = lights.len();
+            let props_start = self.static_region.len();
+            self.static_region.extend(slot.chunk.geometry(light_base));
+            let props_end = self.static_region.len();
+            // Les trois niveaux de terrain, bout à bout : le TLAS ne
+            // posera qu'UN des trois, mais leurs attributs vivent tous
+            // dans le groupé (le swap de niveau est alors gratuit).
+            let lod_ranges = std::array::from_fn(|l| {
+                let start = self.static_region.len();
+                self.static_region.extend_from_slice(&slot.chunk.terrain_lods[l]);
+                start..self.static_region.len()
+            });
+            self.chunk_regions.push((key, props_start..props_end, lod_ranges));
+            lights.extend_from_slice(&slot.chunk.lights);
+        }
+        // L'HORIZON — en résidence PLEINE seulement (les tests, à
+        // résidence réduite, ne le voient jamais : le brute force paie
+        // chaque triangle par rayon). Ses attributs suivent les chunks.
+        self.far_bases.clear();
+        if self.resident_radius < 0 {
+            for t in &self.far_terrain {
+                self.far_bases.push(self.static_region.len());
+                self.static_region.extend_from_slice(&t.tris);
+            }
+        }
+        assert!(
+            lights.len() <= LIGHT_CAPACITY,
+            "trop de lampes résidentes ({})",
+            lights.len()
+        );
+        if !lights.is_empty() {
+            queue.write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
+        }
+        self.light_count = lights.len() as u32;
+
+        // Le TLAS : les chunks à l'identité, puis la FLORE instanciée,
+        // puis la horde. custom_data encode (base d'attributs << 1) |
+        // local : plus d'offsets câblés dans le shader, chaque instance
+        // porte le sien.
+        let species_total: usize = self.slots.iter().map(|s| s.tri_count).sum();
+        let mut flora_bases = Vec::with_capacity(self.flora_slots.len());
+        let mut fb = self.static_region.len() + species_total;
+        for f in &self.flora_slots {
+            flora_bases.push(fb);
+            fb += f.tri_count;
+        }
+        let tlas = &mut self.tlas;
+        let chunks_gpu = &self.chunks_gpu;
+        let flora_slots = &self.flora_slots;
+        let far_slots = &self.far_terrain;
+        let far_bases = &self.far_bases;
+        let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
+        let mut idx = 0usize;
+        for (base, key) in &bases {
+            let slot = &chunks_gpu[key];
+            if slot.tri_count == 0 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &slot.blas,
+                identity,
+                (*base as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        self.tlas_chunk_slots = idx;
+        // La flore : une instance TLAS par bouquet — le bit « local »
+        // levé, le shader applique object_to_world aux normales et aux
+        // positions d'hier, exactement comme pour le personnage.
+        for (_, key) in &bases {
+            for (var, m) in &chunks_gpu[key].chunk.flora {
+                let f = &flora_slots[*var as usize];
+                if f.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                    // Marge pour la horde : mieux vaut des bouquets en
+                    // moins qu'un dépassement du TLAS.
+                    continue;
+                }
+                tlas[idx] = Some(wgpu::TlasInstance::new(
+                    &f.blas,
+                    to_rows_4x3(m),
+                    ((flora_bases[*var as usize] as u32) << 1) | 1,
+                    0xFF,
+                ));
+                idx += 1;
+            }
+        }
+        // L'horizon : posé une fois, il ne bouge jamais (far_bases est
+        // vide en résidence réduite — le zip ne produit alors rien).
+        for (t, base) in far_slots.iter().zip(far_bases.iter()) {
+            if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &t.blas,
+                identity,
+                (*base as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        self.tlas_flora_end = idx;
+        self.refresh_tlas_instances(eye);
+        self.resident = ready;
+        true
+    }
+
+    /// (Ré)écrit les instances par-FRAME du TLAS, après [chunks |
+    /// flore] : le TERRAIN (le niveau de détail choisi par distance —
+    /// les groupes de maillage v1) puis les PERSONNAGES. À chaque frame
+    /// en voie matérielle.
+    pub(crate) fn refresh_tlas_instances(&mut self, eye: Vec3) {
+        let mut species_base = self.static_region.len();
+        let species_bases: Vec<usize> = self
+            .slots
+            .iter()
+            .map(|s| {
+                let b = species_base;
+                species_base += s.tri_count;
+                b
+            })
+            .collect();
+        let flora_total: usize = self.flora_slots.iter().map(|f| f.tri_count).sum();
+        let chunk_regions = &self.chunk_regions;
+        let chunks_gpu = &self.chunks_gpu;
+        let building_slots = &self.building_slots;
+        let tlas = &mut self.tlas;
+        let mut idx = self.tlas_flora_end;
+        // Le BÂTIMENT : une instance, le niveau que la distance élit —
+        // la même mécanique que le terrain, sur un maillage quelconque.
+        if !building_slots.is_empty() {
+            for m in &self.building_instances {
+                // Chaque mur élit SON niveau — deux murs dans la même
+                // vue peuvent différer : c'est la mixité voulue.
+                let lod = building_lod_for(eye, m);
+                // `species_base` a fini sa course à static + espèces :
+                // la région du bâtiment commence après la flore.
+                let mut base = species_base + flora_total;
+                for f in building_slots.iter().take(lod) {
+                    base += f.tri_count;
+                }
+                let t = &building_slots[lod];
+                if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
+                    tlas[idx] = Some(wgpu::TlasInstance::new(
+                        &t.blas,
+                        to_rows_4x3(m),
+                        ((base as u32) << 1) | 1,
+                        0xFF,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
+        // Le terrain : UN niveau par chunk, celui que la distance élit.
+        // Le swap est gratuit (BLAS préconstruits, attributs déjà
+        // montés) — c'est toute l'architecture : choisir, pas refaire.
+        let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
+        for (key, _props, lods) in chunk_regions {
+            let Some(cg) = chunks_gpu.get(key) else {
+                continue;
+            };
+            let lod = terrain_lod_for(*key, eye);
+            let t = &cg.terrain[lod];
+            if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &t.blas,
+                identity,
+                (lods[lod].start as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        for (slot_index, m) in &self.instances {
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &self.slots[*slot_index as usize].blas,
+                to_rows_4x3(m),
+                ((species_bases[*slot_index as usize] as u32) << 1) | 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
+        for i in idx..MAX_TLAS_INSTANCES as usize {
+            tlas[i] = None;
+        }
+    }
+}
