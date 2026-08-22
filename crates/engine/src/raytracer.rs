@@ -990,14 +990,27 @@ impl RayTracer {
                 rough,
             ) {
                 Ok(mut vars) => {
-                    // Le pack est en CENTIMÈTRES (bornes ±27) : sans ça,
-                    // de l'herbe de six mètres — vu sur capture.
+                    // Le pack est en CENTIMÈTRES et en Z-UP (export
+                    // Houdini/UE) : posé tel quel, l'herbe de six mètres
+                    // puis l'herbe COUCHÉE qui traverse le damier — vus
+                    // sur captures. Redressement (x, y, z) → (x, −z, y),
+                    // échelle ×0,01, et la base se recale à y = 0 APRÈS
+                    // la rotation (le recalage du chargeur portait sur le
+                    // mauvais axe).
                     for var in &mut vars {
+                        let mut min_y = f32::INFINITY;
                         for t in var.iter_mut() {
                             for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
-                                v[0] *= 0.01;
-                                v[1] *= 0.01;
-                                v[2] *= 0.01;
+                                *v = [v[0] * 0.01, -v[2] * 0.01, v[1] * 0.01];
+                                min_y = min_y.min(v[1]);
+                            }
+                            for n in [&mut t.n0, &mut t.n1, &mut t.n2] {
+                                *n = [n[0], -n[2], n[1]];
+                            }
+                        }
+                        for t in var.iter_mut() {
+                            for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                                v[1] -= min_y;
                             }
                         }
                     }
