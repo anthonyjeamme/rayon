@@ -54,7 +54,9 @@ pub(crate) struct RtUniforms {
     /// l'historique (lampes renumérotées par la résidence).
     restir: u32,
     prev_forward: [f32; 3],
-    _pad7: f32,
+    /// La couche de la texture du SOL (0 = sol non texturé) : le
+    /// shader coupe sa lecture au-delà du fondu de distance.
+    ground_layer: f32,
 }
 
 impl RayTracer {
@@ -557,7 +559,9 @@ impl RayTracer {
             static_tri_count: self.static_region.len() as u32,
             char0_tri_count: self.slots.first().map_or(0, |s| s.tri_count) as u32,
             debug_view: self.debug_view as u32,
-            sky_textured: self.sky_textured as u32,
+            // En PLEINE JOURNÉE, l'image du couchant s'efface devant le
+            // ciel procédural bleu (le repli est devenu le beau temps).
+            sky_textured: (self.sky_textured && !self.sky_day) as u32,
             prev_eye: prev_cam.0.to_array(),
             prev_half_w: prev_cam.4,
             prev_right: prev_cam.1.to_array(),
@@ -575,7 +579,7 @@ impl RayTracer {
                 0
             } | ((self.radiance_cache as u32) << 3),
             prev_forward: prev_cam.3.to_array(),
-            _pad7: 0.0,
+            ground_layer: self.ground_layer,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

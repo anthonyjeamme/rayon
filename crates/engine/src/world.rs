@@ -98,6 +98,10 @@ pub struct World {
     /// les maillages vivent chez le raytracer (BLAS partagés), le monde
     /// ne sème que des transformations.
     flora_variants: usize,
+    /// Les cartes du SOL (couleur/relief/rugosité de la prairie) —
+    /// zéros par défaut : terrain aux couleurs unies (les tests du
+    /// monde n'ont pas de tableau de textures).
+    ground: BrickMaps,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -138,7 +142,7 @@ fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
 /// y est exacte. Entre résolutions différentes, les JUPES (un rideau
 /// vertical d'un mètre sous chaque bord) masquent les fissures en T —
 /// le vieux remède des terrains à LOD, honnête et robuste.
-pub fn terrain_patch(origin: Vec3, size: f32, cells: usize) -> Vec<Triangle> {
+pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -> Vec<Triangle> {
     let step = size / cells as f32;
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
@@ -155,30 +159,28 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize) -> Vec<Triangle> {
             grid.push((p, n_at(x, z)));
         }
     }
-    let albedo_of = |p: Vec3, n: Vec3| -> [f32; 3] {
+    // La couleur de la face, et « est-ce de la PRAIRIE ? » — la prairie
+    // porte la texture du sol, la roche et la neige gardent leur teinte.
+    let albedo_of = |p: Vec3, n: Vec3| -> ([f32; 3], bool) {
         let h = p.y + 1.0;
         let prairie = [0.16, 0.24, 0.12];
         let terre = [0.27, 0.23, 0.18];
         let roche = [0.33, 0.31, 0.29];
-        let neige = [0.78, 0.80, 0.84];
         let t = (h / 7.0).clamp(0.0, 1.0);
         let mut c = [
             prairie[0] + (terre[0] - prairie[0]) * t,
             prairie[1] + (terre[1] - prairie[1]) * t,
             prairie[2] + (terre[2] - prairie[2]) * t,
         ];
+        let mut grassy = true;
         if n.y < 0.78 {
             c = roche;
+            grassy = false;
         }
-        // La neige aux SOMMETS seulement : les chaînes de l'horizon
-        // culminent vers 90 m — une ligne à 10 m blanchissait tout.
-        if h > 26.0 {
-            let s = ((h - 26.0) / 12.0).clamp(0.0, 1.0);
-            for (ci, ni) in c.iter_mut().zip(neige) {
-                *ci += (ni - *ci) * s;
-            }
-        }
-        c
+        // (La neige a vécu : posée PAR FACE, elle faisait des carrés de
+        // 48 m sur les tuiles grossières de l'horizon. Elle reviendra
+        // avec des couleurs par sommet — ou un critère au pixel.)
+        (c, grassy)
     };
     // L'ordre d'émission fait les AMAS : les cellules sortent par blocs
     // de 8×8 — 128 triangles exactement, un meshlet à la Nanite. Un amas
@@ -196,15 +198,28 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize) -> Vec<Triangle> {
                     let (pc, nc) = grid[(j + 1) * (cells + 1) + i + 1];
                     let (pd, nd) = grid[(j + 1) * (cells + 1) + i];
                     let center = (pa + pc) * 0.5;
-                    let alb = albedo_of(center, (na + nc).normalize());
-                    out.push(
-                        Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03)
-                            .with_roughness(0.92),
-                    );
-                    out.push(
-                        Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03)
-                            .with_roughness(0.92),
-                    );
+                    let (alb, grassy) = albedo_of(center, (na + nc).normalize());
+                    let mut t1 = Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03)
+                        .with_roughness(0.92);
+                    let mut t2 = Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03)
+                        .with_roughness(0.92);
+                    // La PRAIRIE porte la texture du sol : UV planaires
+                    // MONDE (x, z — continues entre faces, chunks et
+                    // niveaux de détail), répétée tous les 2,5 m. La
+                    // teinte passe au neutre, la carte fait la couleur.
+                    if grassy && ground.base > 0.0 {
+                        let uv = |p: Vec3| -> [f32; 2] { [p.x / 2.5, p.z / 2.5] };
+                        t1 = t1.with_uvs(uv(pa), uv(pc), uv(pb));
+                        t2 = t2.with_uvs(uv(pa), uv(pd), uv(pc));
+                        for t in [&mut t1, &mut t2] {
+                            t.albedo = [1.0, 1.0, 1.0];
+                            t.textured = ground.base;
+                            t.normal_tex = ground.normal;
+                            t.rough_tex = ground.roughness;
+                        }
+                    }
+                    out.push(t1);
+                    out.push(t2);
                 }
             }
         }
@@ -304,6 +319,7 @@ impl World {
         Self {
             brick,
             flora_variants: 0,
+            ground: BrickMaps::default(),
             cache: HashMap::new(),
         }
     }
@@ -313,6 +329,12 @@ impl World {
     /// première génération.
     pub fn set_flora_variants(&mut self, count: usize) {
         self.flora_variants = count;
+    }
+
+    /// Déclare les cartes du SOL (couches du tableau de textures). À
+    /// appeler AVANT la première génération.
+    pub fn set_ground_maps(&mut self, maps: BrickMaps) {
+        self.ground = maps;
     }
 
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
@@ -416,9 +438,9 @@ impl World {
         // d'altitude : entre chunks de même niveau la couture est
         // exacte, entre niveaux les jupes couvrent.
         let terrain_lods = [
-            terrain_patch(origin, CHUNK_SIZE, 48),
-            terrain_patch(origin, CHUNK_SIZE, 16),
-            terrain_patch(origin, CHUNK_SIZE, 8),
+            terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
+            terrain_patch(origin, CHUNK_SIZE, 16, self.ground),
+            terrain_patch(origin, CHUNK_SIZE, 8, self.ground),
         ];
         let playfield = ring <= 1;
 

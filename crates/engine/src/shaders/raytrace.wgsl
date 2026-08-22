@@ -69,7 +69,10 @@ struct RtUniforms {
     // duplication), bit 3 = cache de radiance (terminaison des chemins
     // au 2ᵉ rebond diffus dans la table de hachage monde).
     prev_up: vec3f,      restir: u32,
-    prev_forward: vec3f, _pad7: f32,
+    prev_forward: vec3f,
+    // La couche de la texture du SOL (0 = pas de sol texturé) : le
+    // shader coupe sa lecture au loin — voir GROUND_FAR_COLOR.
+    ground_layer: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -378,6 +381,12 @@ const RAY_T_MIN: f32 = 0.0;
 // cos θ). Réglée à l'œil — le four blanc ne teste pas le soleil, il est
 // éteint dans ce mode.
 const SUN_ENERGY: vec3f = vec3f(1.9, 1.72, 1.42);
+// La couleur MOYENNE (linéaire) de la carte du sol : ce que la prairie
+// devient au-delà du fondu de distance. Sans mipmaps, chaque pixel
+// lointain lisait un texel incohérent de la carte répétée tous les
+// 2,5 m — le cache texture s'effondrait (mesuré ×13 sur le noyau).
+// Les vrais mipmaps restent le remède définitif.
+const GROUND_FAR_COLOR: vec3f = vec3f(0.038, 0.031, 0.003);
 // Rayon angulaire (élargi) du disque solaire : c'est LUI qui fait les
 // ombres douces — plus la lampe est grosse, plus la pénombre est large.
 const SUN_ANGULAR_RADIUS: f32 = 0.06;
@@ -447,8 +456,18 @@ fn sky_radiance(rd: vec3f) -> vec3f {
         return u.sky_intensity
             * textureSampleLevel(sky_tex, base_sampler, vec2f(uu, vv), 0.0).rgb;
     }
-    let t = clamp(0.5 * (rd.y + 1.0), 0.0, 1.0);
-    return u.sky_intensity * mix(vec3f(0.30, 0.36, 0.46), vec3f(0.07, 0.13, 0.30), t);
+    // Le ciel PROCÉDURAL de plein jour : zénith bleu, horizon laiteux,
+    // voile gris-bleu sous l'horizon (la terre lointaine dans la brume).
+    // C'est l'ambiance « pleine journée » — l'image équirectangulaire,
+    // elle, porte le crépuscule (sky_textured).
+    let t = clamp(rd.y, -1.0, 1.0);
+    let zenith = vec3f(0.30, 0.50, 0.88);
+    let horizon = vec3f(0.80, 0.87, 0.97);
+    let ground = vec3f(0.40, 0.42, 0.46);
+    if t >= 0.0 {
+        return u.sky_intensity * mix(horizon, zenith, pow(t, 0.55));
+    }
+    return u.sky_intensity * mix(horizon, ground, clamp(-t * 3.0, 0.0, 1.0));
 }
 
 // ------------------------------------------------------------- hasard ----
@@ -858,7 +877,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             // perte d'énergie CONNUE des shading normals (~3 % ici), un
             // artefact de modélisation, pas de transport. Les fours sont
             // des instruments : ils mesurent le transport seul.
-            if tri.normal_tex > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
+            let ground_fade = select(
+                0.0,
+                smoothstep(45.0, 75.0, hit.t),
+                u.ground_layer > 0.5 && tri.textured == u.ground_layer,
+            );
+            if tri.normal_tex > 0.5 && ground_fade < 0.99
+                && (u.furnace == 0u || u.furnace == 3u) {
                 n = apply_normal_map(tri, n, uv);
             }
             if skinned {
@@ -878,8 +903,11 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             var glow = vec3f(0.0);
             var alpha = 1.0;
             if tri.textured > 0.5 {
-                let texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
-                albedo *= texel.rgb;
+                var texel = vec4f(1.0);
+                if ground_fade < 1.0 {
+                    texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                }
+                albedo *= mix(texel.rgb, GROUND_FAR_COLOR, ground_fade);
                 alpha = texel.a;
             }
             if tri.emissive_tex > 0.5 {
@@ -887,7 +915,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                     * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
             }
             var roughness = tri.roughness;
-            if tri.rough_tex > 0.5 {
+            if tri.rough_tex > 0.5 && ground_fade < 0.99 {
                 roughness *= textureSampleLevel(
                     data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
             }
@@ -991,9 +1019,17 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.glow = vec3f(0.0);
         let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
         var alpha = 1.0;
+        let ground_fade = select(
+            0.0,
+            smoothstep(45.0, 75.0, best.t),
+            u.ground_layer > 0.5 && tri.textured == u.ground_layer,
+        );
         if tri.textured > 0.5 {
-            let texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
-            albedo *= texel.rgb;
+            var texel = vec4f(1.0);
+            if ground_fade < 1.0 {
+                texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+            }
+            albedo *= mix(texel.rgb, GROUND_FAR_COLOR, ground_fade);
             alpha = texel.a;
         }
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
@@ -1001,7 +1037,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
         }
-        if tri.normal_tex > 0.5 && (u.furnace == 0u || u.furnace == 3u) {
+        if tri.normal_tex > 0.5 && ground_fade < 0.99
+            && (u.furnace == 0u || u.furnace == 3u) {
             best.normal = apply_normal_map(tri, best.normal, uv);
         }
         best.albedo = albedo;
@@ -1009,7 +1046,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.metallic = tri.metallic;
         best.transmission = tri.transmission;
         best.roughness = tri.roughness;
-        if tri.rough_tex > 0.5 {
+        if tri.rough_tex > 0.5 && ground_fade < 0.99 {
             best.roughness *= textureSampleLevel(
                 data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
         }

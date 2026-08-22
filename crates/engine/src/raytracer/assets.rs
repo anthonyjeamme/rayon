@@ -14,6 +14,8 @@ pub(crate) struct Assets {
     pub(crate) character_clips: Option<[usize; 4]>,
     pub(crate) brick: BrickMaps,
     pub(crate) brick_height: crate::displace::HeightMap,
+    /// Les cartes du SOL (prairie) — le même trio couleur/relief/rugosité.
+    pub(crate) ground: BrickMaps,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
@@ -309,6 +311,43 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
+    // Le SOL (Megascans wild_grass, assets/textures) : la prairie cesse
+    // d'être une couleur plate — couleur, relief et rugosité, en UV
+    // planaires monde posés par terrain_patch. Trois cartes utiles du
+    // pack ; AO, Cavity, Gloss, Specular, Bump et Displacement ne
+    // servent pas à un path tracer (l'occlusion se calcule en vrai).
+    let ground = {
+        let dir = format!("{root}textures/wild_grass_sfknaeoa_4k");
+        let mut tex = |file: &str| -> f32 {
+            match image::open(format!("{dir}/{file}")) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                        rgba
+                    } else {
+                        image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    };
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("sol : {file} absente — prairie unie");
+                    0.0
+                }
+            }
+        };
+        BrickMaps {
+            base: tex("Wild_Grass_sfknaeoa_4K_BaseColor.jpg"),
+            normal: tex("Wild_Grass_sfknaeoa_4K_Normal.jpg"),
+            roughness: tex("Wild_Grass_sfknaeoa_4K_Roughness.jpg"),
+        }
+    };
+
     // L'ARBRE (HighPoly Tree Pack, assets/nature/tree) : un seul modèle,
     // converti du FBX en GLB (FBX2glTF --binary — le buffer embarqué en
     // data-URI d'un .gltf ne se lit pas, appris à la dure), TRONC plein
@@ -377,9 +416,9 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                 // décimation ÉCLAIRCIT (les cartons qui s'effondrent
                 // disparaissent) — de loin, la couronne reste dense à
                 // l'œil, et c'est ce qui rend la forêt payable.
-                let mut l1 = crate::mesh::decimate_grid(&tris, 0.35);
+                let mut l1 = crate::mesh::decimate_grid(&tris, 0.5);
                 crate::mesh::cluster_reorder(&mut l1);
-                let mut l2 = crate::mesh::decimate_grid(&tris, 0.9);
+                let mut l2 = crate::mesh::decimate_grid(&tris, 0.7);
                 crate::mesh::cluster_reorder(&mut l2);
                 log::info!(
                     "arbre en niveaux : {} / {} / {} triangles",
@@ -590,6 +629,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         character_clips,
         brick,
         brick_height,
+        ground,
         building_lods,
         flora,
         tree_lods,

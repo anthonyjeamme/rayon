@@ -146,14 +146,15 @@ pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
 }
 
 /// Le niveau d'un ARBRE, par distance à son pied. Les paliers sont plus
-/// larges que ceux des murs : la couronne se lit de loin, le plein ne
-/// se paie qu'à portée de promenade.
+/// larges que ceux des murs : la couronne se lit de loin — en plein
+/// jour, l'éclaircissement du décimé se voyait à 90 m, les paliers ont
+/// été repoussés (et le niveau 2 densifié) à l'œil.
 pub(crate) fn tree_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
     let p = m.w_axis;
     let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
-    if d < 35.0 {
+    if d < 50.0 {
         0
-    } else if d < 90.0 {
+    } else if d < 160.0 {
         1
     } else {
         2

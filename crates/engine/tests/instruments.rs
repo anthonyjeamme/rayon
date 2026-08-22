@@ -189,6 +189,7 @@ fn dump_restir_ab() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 restir_frames: restir,
                 warmup_frames: warmup,
                 average_frames: avg,
@@ -427,6 +428,7 @@ fn dump_restir_dlss() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 restir_frames: restir,
                 warmup_frames: warmup,
                 dlss: true,
@@ -785,6 +787,7 @@ fn dump_traine_dlss() {
         TIME,
         1,
         engine::offscreen::OffscreenConfig {
+                night: true,
             restir_frames: 60,
             restir_spatial: true,
             radiance_cache: true,
@@ -819,6 +822,7 @@ fn dump_traine_dlss() {
         TIME,
         1,
         engine::offscreen::OffscreenConfig {
+                night: true,
             restir_frames: 60,
             restir_spatial: true,
             radiance_cache: true,
@@ -1024,6 +1028,7 @@ fn dump_cache_ab() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 warmup_frames: warmup,
                 average_frames: avg,
                 radiance_cache: cache,
@@ -1151,6 +1156,7 @@ fn dump_cache_noire() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 sun: true,
                 sky_intensity: Some(1.2),
                 warmup_frames: WARM,
@@ -1186,6 +1192,7 @@ fn dump_cache_noire() {
         TIME,
         1,
         engine::offscreen::OffscreenConfig {
+                night: true,
             sun: true,
             sky_intensity: Some(1.2),
             warmup_frames: WARM,
@@ -1289,6 +1296,7 @@ fn dump_restir_noir() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 restir_frames: restir,
                 warmup_frames: warmup,
                 average_frames: avg,
@@ -1430,6 +1438,7 @@ fn dump_restir_noir_dlss() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 restir_frames: restir,
                 warmup_frames: warmup,
                 restir_spatial: spatial,
@@ -1623,6 +1632,7 @@ fn dump_restir_lamp_dlss() {
             TIME,
             1,
             engine::offscreen::OffscreenConfig {
+                night: true,
                 restir_frames: restir,
                 warmup_frames: warmup,
                 dlss: true,

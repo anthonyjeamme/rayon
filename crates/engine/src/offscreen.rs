@@ -49,10 +49,15 @@ pub struct OffscreenConfig {
     /// sont déterministes : une capture en fait une référence utilisable
     /// dans un test.
     pub debug_view: Option<crate::raytracer::DebugView>,
-    /// Allumer le SOLEIL (éteint par défaut : la scène est nocturne).
-    /// Le test de la pièce noire s'en sert : plein jour dehors.
+    /// Forcer le SOLEIL allumé (il l'est déjà par défaut : la scène
+    /// est en pleine journée — le flag survit pour la pièce noire, qui
+    /// veut du plein jour dehors même en ambiance nuit).
     pub sun: bool,
-    /// Intensité du ciel imposée (None = celle de la scène, nocturne).
+    /// L'AMBIANCE NUIT d'origine : couchant équirectangulaire à 0,25,
+    /// soleil éteint, les lampes reines — le décor des instruments
+    /// ReSTIR et traînées, qui mesurent des signaux de lampes.
+    pub night: bool,
+    /// Intensité du ciel imposée (None = celle de la scène).
     pub sky_intensity: Option<f32>,
     /// ReSTIR temporel : rendre d'abord n − 1 frames de CHAUFFE (temps
     /// figé, graine qui avance) pour remplir les réservoirs, puis
@@ -230,7 +235,18 @@ pub fn render_to_rgba_configured(
             if let Some(view) = config.debug_view {
                 raytracer.debug_view = view;
             }
-            raytracer.sun_enabled = config.sun;
+            // L'AMBIANCE : la scène naît en pleine journée ; `night`
+            // restaure le crépuscule des instruments (lampes reines) ;
+            // `sun` force le soleil par-dessus (la pièce noire éclaire
+            // son dehors avec).
+            if config.night {
+                raytracer.sky_day = false;
+                raytracer.sky_intensity = crate::raytracer::NIGHT_SKY_INTENSITY;
+                raytracer.sun_enabled = false;
+            }
+            if config.sun {
+                raytracer.sun_enabled = true;
+            }
             if let Some(sky) = config.sky_intensity {
                 raytracer.sky_intensity = sky;
             }

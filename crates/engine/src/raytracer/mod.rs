@@ -183,10 +183,14 @@ pub struct RayTracer {
     pub furnace: Furnace,
     /// Ce que l'image montre : le rendu, ou une vue de diagnostic.
     pub debug_view: DebugView,
-    /// Le soleil. Éteint par défaut : la scène est une pièce dont le
-    /// plafond le bloque — chaque rayon d'ombre vers lui serait payé
-    /// pour rien.
+    /// Le soleil. ALLUMÉ par défaut depuis que la scène est un monde
+    /// ouvert en pleine journée (le bunker de la pièce noire vérifie
+    /// qu'il ne fuit pas à travers les murs).
     pub sun_enabled: bool,
+    /// PLEINE JOURNÉE : le ciel procédural bleu remplace l'image
+    /// équirectangulaire (un couchant) — qui reste disponible en
+    /// repassant à false pour l'ambiance crépuscule.
+    pub sky_day: bool,
     /// ReSTIR : la réutilisation TEMPORELLE des réservoirs de lumière
     /// directe. Éteinte par défaut (tests et captures restent purs et
     /// déterministes) ; le viewer et le banc l'allument. Ne s'applique
@@ -212,6 +216,9 @@ pub struct RayTracer {
     sky_view: wgpu::TextureView,
     /// 1 = ciel texturé chargé, 0 = repli en dégradé.
     sky_textured: bool,
+    /// La couche de la texture du SOL (0 = absente) — le shader coupe
+    /// sa lecture au loin (fondu vers la couleur moyenne).
+    ground_layer: f32,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -255,6 +262,7 @@ impl RayTracer {
             character_clips,
             brick,
             brick_height,
+            ground,
             building_lods,
             flora,
             tree_lods,
@@ -286,6 +294,7 @@ impl RayTracer {
         // oracles). Le BÂTIMENT aussi a quitté le monde : c'est une
         // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
+        world.set_ground_maps(ground);
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         let flora_count: usize = flora.iter().map(|v| v.len()).sum();
@@ -401,7 +410,7 @@ impl RayTracer {
                             continue; // couvert par la coquille plus fine
                         }
                         let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
-                        let mut tris = crate::world::terrain_patch(origin, size, cells);
+                        let mut tris = crate::world::terrain_patch(origin, size, cells, ground);
                         crate::mesh::cluster_reorder(&mut tris);
                         tiles.push(FloraGpu::upload(device, queue, "BLAS horizon", tris));
                     }
@@ -578,12 +587,13 @@ impl RayTracer {
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
             order: Vec::new(),
-            sky_intensity: NIGHT_SKY_INTENSITY,
+            sky_intensity: DAY_SKY_INTENSITY,
             traversal: Traversal::Hardware,
             samples_per_frame: 1,
             furnace: Furnace::Off,
             debug_view: DebugView::Off,
-            sun_enabled: false,
+            sun_enabled: true,
+            sky_day: true,
             restir_temporal: false,
             restir_spatial: false,
             restir_drop_history: false,
@@ -601,6 +611,7 @@ impl RayTracer {
             energy_lut_view,
             sky_view,
             sky_textured,
+            ground_layer: ground.base,
             base_sampler,
             compute_layout: pipes.compute_layout,
             blit_layout: pipes.blit_layout,

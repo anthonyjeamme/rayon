@@ -242,7 +242,13 @@ impl QuadLight {
 /// 2026-08-22 : « il fait nuit ») : le ciel éclaire vraiment le sol et
 /// les faces hautes, les lanternes gardent leurs flaques chaudes.
 /// L'ancienne nuit : 0.05 — un souffle qui silhouettait sans éclairer.
-pub(crate) const NIGHT_SKY_INTENSITY: f32 = 0.25;
+pub const NIGHT_SKY_INTENSITY: f32 = 0.25;
+
+/// PLEINE JOURNÉE (demande d'Anthony, 2026-08-22 : « met pleine journée
+/// l'ambiance générale ») : le ciel procédural bleu à cette intensité +
+/// le soleil — l'image équirectangulaire, un couchant, reste disponible
+/// pour l'ambiance crépuscule (sky_day = false).
+pub const DAY_SKY_INTENSITY: f32 = 1.2;
 
 /// Les couches du mur de briques dans le tableau de textures
 /// (numéro + 1, 0 = carte absente). Un vrai matériau PBR : la couleur
