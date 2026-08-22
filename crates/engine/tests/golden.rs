@@ -891,6 +891,40 @@ fn dump_restir_dlss() {
 
 #[test]
 #[ignore]
+fn dump_bac() {
+    // Le BAC À EAU du spawn, cadré de trois quarts : reflets des
+    // lanternes et du ciel sur la nappe, damier du fond par réfraction.
+    // `cargo test -p engine --test golden -- --ignored dump_bac --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera {
+        eye: glam::Vec3::new(6.2, 0.4, 6.0),
+        target: glam::Vec3::new(9.0, -0.8, 9.0),
+        ..Camera::default_orbit()
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pixels = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            average_frames: 64,
+            ..Default::default()
+        },
+    )
+    .expect("rendu bac");
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(dir.join("bac.png"))
+        .unwrap();
+}
+
+#[test]
+#[ignore]
 fn dump_cache_ab() {
     // Le tableau de bord du CACHE DE RADIANCE : biais convergé (le
     // cache remplace les rebonds 2+ par une valeur apprise — s'il perd

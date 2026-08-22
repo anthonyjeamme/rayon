@@ -265,6 +265,56 @@ impl World {
             }
         }
 
+        // Un BAC À EAU : quatre margelles de pierre et une nappe d'eau —
+        // du verre en nappe mince (transmission) : le Fresnel fait les
+        // REFLETS (rasant = miroir, aplomb = transparent), la réfraction
+        // teinte et montre le damier du fond. Le sol global sert de
+        // fond ; l'eau chevauche légèrement les margelles (aucune
+        // couture d'epsilon entre nappe et pierre).
+        let push_basin = |center_xz: Vec3, inner: f32, solid: &mut Vec<Triangle>| {
+            let th = 0.16;
+            let wall_h = 0.40;
+            let stone = [0.38, 0.37, 0.36];
+            let cx0 = center_xz.x;
+            let cz0 = center_xz.z;
+            for (dx, dz, hx, hz) in [
+                (inner + th * 0.5, 0.0, th * 0.5, inner + th),
+                (-(inner + th * 0.5), 0.0, th * 0.5, inner + th),
+                (0.0, inner + th * 0.5, inner, th * 0.5),
+                (0.0, -(inner + th * 0.5), inner, th * 0.5),
+            ] {
+                push_box(
+                    Vec3::new(cx0 + dx, -1.0 + wall_h * 0.5, cz0 + dz),
+                    Vec3::new(hx, wall_h * 0.5, hz),
+                    0.0,
+                    stone,
+                    false,
+                    solid,
+                );
+            }
+            let y = -1.0 + wall_h - 0.12; // la nappe, 12 cm sous la margelle
+            let r = inner + th * 0.5;
+            let water = [0.62, 0.86, 0.88];
+            let (a, b, c, d) = (
+                Vec3::new(cx0 - r, y, cz0 - r),
+                Vec3::new(cx0 + r, y, cz0 - r),
+                Vec3::new(cx0 + r, y, cz0 + r),
+                Vec3::new(cx0 - r, y, cz0 + r),
+            );
+            solid.push(Triangle::flat(a, b, c, water, 0.02).glass());
+            solid.push(Triangle::flat(a, c, d, water, 0.02).glass());
+        };
+        // Un chunk sur huit en porte un ; le chunk du SPAWN en a un
+        // GARANTI (Anthony veut voir l'eau sans chercher).
+        if (cx, cz) == (0, 0) {
+            push_basin(origin + Vec3::new(9.0, 0.0, 9.0), 1.2, &mut solid);
+        } else if hash(cx, cz, 14) % 8 == 0 {
+            let bx = origin.x + 4.0 + hashf(cx, cz, 15) * 4.0;
+            let bz = origin.z + 4.0 + hashf(cx, cz, 16) * 4.0;
+            let inner = 1.0 + hashf(cx, cz, 17) * 0.8;
+            push_basin(Vec3::new(bx, 0.0, bz), inner, &mut solid);
+        }
+
         // Une RUINE de briques, un chunk sur six : le pan pré-déplacé,
         // posé le long d'une direction cardinale hachée.
         if hash(cx, cz, 2) % 6 == 0 {

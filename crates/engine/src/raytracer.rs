@@ -237,9 +237,11 @@ impl QuadLight {
 }
 
 /// L'intensité du ciel est un choix de SCÈNE : l'image est 8 bits [0,1],
-/// sa vraie radiance n'y est pas. La nuit : un souffle — assez pour
-/// silhouetter les pylônes contre l'horizon, pas assez pour éclairer.
-const NIGHT_SKY_INTENSITY: f32 = 0.05;
+/// sa vraie radiance n'y est pas. Le CRÉPUSCULE (demande d'Anthony,
+/// 2026-08-22 : « il fait nuit ») : le ciel éclaire vraiment le sol et
+/// les faces hautes, les lanternes gardent leurs flaques chaudes.
+/// L'ancienne nuit : 0.05 — un souffle qui silhouettait sans éclairer.
+const NIGHT_SKY_INTENSITY: f32 = 0.25;
 
 /// Les couches du mur de briques dans le tableau de textures
 /// (numéro + 1, 0 = carte absente). Un vrai matériau PBR : la couleur
