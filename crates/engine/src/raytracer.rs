@@ -570,6 +570,31 @@ struct DlssState {
 /// rien tant qu'aucune voie logicielle n'a tourné.
 const ORACLE_MIN_CAPACITY: usize = 64;
 
+/// Les CHRONOS GPU par passe — l'instrument du « pourquoi 42 fps ».
+/// Cinq paires de timestamps (début/fin) : duplication ReSTIR,
+/// résolution du cache, megakernel, étage spatial, DLSS. Résolues dans
+/// un buffer chaque frame, lues à la demande (bloquant — parcimonie).
+/// Absent si la carte n'offre pas TIMESTAMP_QUERY.
+struct GpuTimer {
+    query_set: wgpu::QuerySet,
+    /// La destination de resolve_query_set : une paire par tranche de
+    /// 256 octets (l'alignement qu'exige l'API).
+    resolve: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    /// Nanosecondes par tick d'horloge GPU.
+    period_ns: f32,
+    /// Les paires réellement écrites à la dernière frame (les passes
+    /// conditionnelles ne le sont pas toujours) — bitmask.
+    written: u32,
+    /// Le device sait-il timestamper HORS passe ? (l'encadrement DLSS)
+    inside_encoders: bool,
+    /// Dernières mesures, en millisecondes, dans l'ordre de PASS_NAMES.
+    ms: [f32; 5],
+}
+
+/// Les noms des passes chronométrées, dans l'ordre des paires.
+pub const PASS_NAMES: [&str; 5] = ["dedup", "cache", "noyau", "spatial", "dlss"];
+
 pub struct RayTracer {
     compute_pipeline: wgpu::ComputePipeline,
     /// La passe de duplication ReSTIR (avant le rendu, quand le
@@ -715,6 +740,8 @@ pub struct RayTracer {
     display_width: u32,
     display_height: u32,
     dlss: Option<DlssState>,
+    /// Les chronos GPU par passe (None : carte sans TIMESTAMP_QUERY).
+    timer: Option<GpuTimer>,
 }
 
 impl RayTracer {
@@ -1782,6 +1809,38 @@ impl RayTracer {
             height,
         );
 
+        // Les chronos par passe, si la carte les offre. 5 paires ; le
+        // buffer de résolution loge chaque paire à un multiple de 256
+        // octets (l'alignement de resolve_query_set).
+        let timer = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| GpuTimer {
+                query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("chronos par passe"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 10,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("chronos — résolution"),
+                    size: 4 * 256 + 16,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                staging: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("chronos — lecture"),
+                    size: 4 * 256 + 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                period_ns: queue.get_timestamp_period(),
+                written: 0,
+                inside_encoders: device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                ms: [0.0; 5],
+            });
+
         Self {
             compute_pipeline,
             dedup_pipeline,
@@ -1846,6 +1905,7 @@ impl RayTracer {
             display_width: width,
             display_height: height,
             dlss: None,
+            timer,
         }
     }
 
@@ -2857,10 +2917,22 @@ impl RayTracer {
         // s'en sert pour fondre le plafond de confiance là où le tap
         // spatial a essaimé. Sans tap spatial, rien n'essaime : la
         // passe (≈ 2 Go/s de lectures) serait du gaspillage.
+        // Les chronos : chaque passe écrit sa paire début/fin dans le
+        // query set. La paire d'une passe conditionnelle n'existe que
+        // si la passe tourne — le bitmask des paires écrites se déduit
+        // des mêmes conditions, à la fin.
+        let ts = |pair: u32| -> Option<wgpu::ComputePassTimestampWrites<'_>> {
+            self.timer.as_ref().map(|t| wgpu::ComputePassTimestampWrites {
+                query_set: &t.query_set,
+                beginning_of_pass_write_index: Some(pair * 2),
+                end_of_pass_write_index: Some(pair * 2 + 1),
+            })
+        };
+
         if (uniforms.restir & 4) != 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("passe duplication ReSTIR"),
-                timestamp_writes: None,
+                timestamp_writes: ts(0),
             });
             pass.set_pipeline(&self.dedup_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
@@ -2873,7 +2945,7 @@ impl RayTracer {
         if (uniforms.restir & 8) != 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("passe résolution cache"),
-                timestamp_writes: None,
+                timestamp_writes: ts(1),
             });
             pass.set_pipeline(&self.cache_resolve_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
@@ -2884,7 +2956,7 @@ impl RayTracer {
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("passe raytracing"),
-                timestamp_writes: None,
+                timestamp_writes: ts(2),
             });
             pass.set_pipeline(&self.compute_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
@@ -2897,7 +2969,7 @@ impl RayTracer {
         if (uniforms.restir & 4) != 0 {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("passe spatiale ReSTIR"),
-                timestamp_writes: None,
+                timestamp_writes: ts(3),
             });
             pass.set_pipeline(&self.spatial_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
@@ -2909,6 +2981,13 @@ impl RayTracer {
         // Reconstruction, il DÉBRUITE en plus, guidé par le G-buffer.
         let mut blit_from_dlss = false;
         if dlss_this_frame {
+            // Le chrono DLSS : deux timestamps HORS passe (l'évaluation
+            // n'est pas une passe à nous), si la carte sait faire.
+            if let Some(t) = &self.timer {
+                if t.inside_encoders {
+                    encoder.write_timestamp(&t.query_set, 8);
+                }
+            }
             let dlss = self.dlss.as_mut().unwrap();
             let result = match &mut dlss.kind {
                 DlssKind::SuperResolution(context) => {
@@ -2964,6 +3043,11 @@ impl RayTracer {
                 }
                 Err(err) => log::error!("évaluation DLSS : {err}"),
             }
+            if let Some(t) = &self.timer {
+                if t.inside_encoders {
+                    encoder.write_timestamp(&t.query_set, 9);
+                }
+            }
         }
 
         // Passe 3 : la recopie plein écran vers la cible — depuis la
@@ -2995,5 +3079,58 @@ impl RayTracer {
             }
             pass.draw(0..3, 0..1);
         }
+
+        // Les chronos : résoudre les paires écrites cette frame vers le
+        // buffer de lecture. Les conditions reproduisent celles des
+        // passes — résoudre une query jamais écrite est interdit.
+        if let Some(t) = &mut self.timer {
+            let mut written = 0b100u32; // le noyau tourne toujours
+            if (uniforms.restir & 4) != 0 {
+                written |= 0b1001; // duplication + spatiale
+            }
+            if (uniforms.restir & 8) != 0 {
+                written |= 0b10; // résolution du cache
+            }
+            if dlss_this_frame && t.inside_encoders {
+                written |= 0b10000;
+            }
+            for p in 0..5u32 {
+                if written & (1 << p) != 0 {
+                    encoder.resolve_query_set(
+                        &t.query_set,
+                        2 * p..2 * p + 2,
+                        &t.resolve,
+                        u64::from(p) * 256,
+                    );
+                }
+            }
+            encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.staging, 0, t.resolve.size());
+            t.written = written;
+        }
+    }
+
+    /// Lit les chronos GPU par passe de la DERNIÈRE frame soumise, en
+    /// millisecondes, dans l'ordre de [`PASS_NAMES`]. BLOQUE jusqu'à ce
+    /// que le GPU termine — un point de synchronisation complet, à
+    /// appeler à cadence lente (le viewer : 2 fois par seconde).
+    pub fn read_pass_timings(&mut self, device: &wgpu::Device) -> Option<[f32; 5]> {
+        let t = self.timer.as_mut()?;
+        let slice = t.staging.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::PollType::Wait).ok()?;
+        {
+            let data = slice.get_mapped_range();
+            let ticks: &[u64] = bytemuck::cast_slice(&data);
+            for p in 0..5 {
+                t.ms[p] = if t.written & (1 << p) != 0 {
+                    let i = p * 32; // 256 octets par paire = 32 u64
+                    ticks[i + 1].saturating_sub(ticks[i]) as f32 * t.period_ns / 1.0e6
+                } else {
+                    0.0
+                };
+            }
+        }
+        t.staging.unmap();
+        Some(t.ms)
     }
 }

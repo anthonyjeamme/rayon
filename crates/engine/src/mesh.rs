@@ -233,7 +233,14 @@ pub fn load_gltf_variants(
                 t.textured = base_layer;
                 t.normal_tex = normal_layer;
                 t.rough_tex = rough_layer;
-                t.alpha_mask = 1.0;
+                // 2.0 = FEUILLAGE : découpe alpha pour les rayons qui
+                // regardent, mais OPAQUE pour les rayons d'ombre. Sans
+                // OMM matériel (RTX 40+), chaque rayon d'ombre qui
+                // traverse une touffe marcherait de trou en trou — des
+                // dizaines de relances + lectures de texture. L'ombre
+                // d'un brin devient celle de son carton : invisible dans
+                // une touffe dense, et c'est le compromis standard.
+                t.alpha_mask = 2.0;
                 tris.push(t);
             }
         }

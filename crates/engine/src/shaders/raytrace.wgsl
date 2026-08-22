@@ -796,6 +796,12 @@ fn masked_transparent(index: u32, bu: f32, bv: f32) -> bool {
     if tri.alpha_mask < 0.5 || tri.textured < 0.5 {
         return false;
     }
+    // Le FEUILLAGE (alpha_mask = 2) est opaque aux rayons d'ombre : pas
+    // de lecture de texture, pas de marche de trou en trou. Les rayons
+    // visibles, eux, gardent la découpe (masked_out à l'impact).
+    if tri.alpha_mask > 1.5 {
+        return false;
+    }
     let w0 = 1.0 - bu - bv;
     let uv = tri.uv0 * w0 + tri.uv1 * bu + tri.uv2 * bv;
     let a = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0).a;

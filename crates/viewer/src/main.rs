@@ -567,9 +567,21 @@ impl State {
             } else {
                 " — cache OFF (C pour rallumer)"
             };
+            // Les chronos GPU par passe : où passent les millisecondes.
+            // La lecture SYNCHRONISE le GPU — 2× par seconde, invisible.
+            let passes = self
+                .raytracer
+                .read_pass_timings(&self.gpu.device)
+                .map(|p| {
+                    format!(
+                        " — GPU noyau {:.1} + spat {:.1} + dup {:.1} + dlss {:.1} ms",
+                        p[2], p[3], p[0], p[4]
+                    )
+                })
+                .unwrap_or_default();
             self.window.set_title(&format!(
                 "rayon — ({:.0}, {:.0}) chunk ({cx}, {cz}){view} — {ms:.1} ms/image \
-                 ({:.0} fps){dlss}{mode}{cache}",
+                 ({:.0} fps){passes}{dlss}{mode}{cache}",
                 eye.x,
                 eye.z,
                 1000.0 / ms

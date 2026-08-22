@@ -94,6 +94,10 @@ pub struct OffscreenConfig {
     /// DLSS — n'a rien à voir avec la caméra posée, et c'est en marchant
     /// que le grain se montre. [0,0,0] = statique.
     pub drift: [f32; 3],
+    /// Imprimer les CHRONOS GPU par passe (dernière frame soumise) sur
+    /// stderr — le profil du rendu. Exige TIMESTAMP_QUERY (silencieux
+    /// sinon), et au moins une frame de chauffe ou de moyenne.
+    pub print_pass_ms: bool,
 }
 
 /// Comme [`render_to_rgba`], avec le nombre d'échantillons par défaut
@@ -287,6 +291,19 @@ pub fn render_to_rgba_configured(
                 frame += 1;
             }
             raytracer.render(gpu, &mut encoder, &view, &cam_at(frame), time_secs, avg > 1);
+            // Les chronos lus ici viennent de la DERNIÈRE frame déjà
+            // soumise (celle de la boucle) — la frame finale, encore
+            // dans l'encodeur, est identique.
+            if config.print_pass_ms {
+                if let Some(ms) = raytracer.read_pass_timings(&gpu.device) {
+                    let line: Vec<String> = crate::raytracer::PASS_NAMES
+                        .iter()
+                        .zip(ms.iter())
+                        .map(|(n, m)| format!("{n} {m:.2}"))
+                        .collect();
+                    eprintln!("CHRONOS GPU (ms) : {}", line.join(" · "));
+                }
+            }
         }
     }
 

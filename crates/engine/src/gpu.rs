@@ -90,7 +90,8 @@ impl GpuContext {
                 // structures d'accélération du pilote + les ray queries
                 // dans les shaders — les cœurs RT de la carte.
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE,
+                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
+                    | timestamp_features(&adapter),
                 required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
@@ -146,7 +147,8 @@ impl GpuContext {
                 // structures d'accélération du pilote + les ray queries
                 // dans les shaders — les cœurs RT de la carte.
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE,
+                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
+                    | timestamp_features(&adapter),
                 required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
@@ -185,6 +187,14 @@ fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
             .max_acceleration_structures_per_shader_stage,
         ..Default::default()
     }
+}
+
+/// Les CHRONOS GPU (timestamps par passe), si la carte les offre — le
+/// profiler du moteur. INSIDE_ENCODERS en plus : les timestamps hors
+/// passe, qui encadrent l'évaluation DLSS.
+fn timestamp_features(adapter: &wgpu::Adapter) -> wgpu::Features {
+    adapter.features()
+        & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
 }
 
 fn log_adapter(adapter: &wgpu::Adapter) {

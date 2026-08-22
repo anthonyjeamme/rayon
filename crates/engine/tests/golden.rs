@@ -1023,6 +1023,46 @@ fn dump_batiment() {
 
 #[test]
 #[ignore]
+fn dump_ombre_chrono() {
+    // Le CHRONO du régime temps réel sur la vue la plus chère : l'herbe
+    // plein cadre, au ras du sol. 1 spp, ReSTIR complet + cache — le
+    // profil du viewer, en 640×360. C'est l'instrument de l'A/B des
+    // ombres opaques du feuillage : chaque rayon d'ombre qui traverse
+    // une touffe alpha-testée marche de trou en trou (jusqu'à 32
+    // relances + 1 lecture de texture chacune).
+    // `cargo test -p engine --test golden -- --ignored dump_ombre_chrono --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera {
+        eye: glam::Vec3::new(3.2, -0.45, 2.4),
+        target: glam::Vec3::new(5.2, -0.95, 4.2),
+        ..Camera::default_orbit()
+    };
+    let t0 = std::time::Instant::now();
+    let _ = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            restir_frames: 40,
+            restir_spatial: true,
+            radiance_cache: true,
+            average_frames: 200,
+            resident_radius: Some(1),
+            print_pass_ms: true,
+            ..Default::default()
+        },
+    )
+    .expect("rendu chrono");
+    let ms = t0.elapsed().as_secs_f64() / 240.0 * 1000.0;
+    eprintln!("CHRONO herbe plein cadre (240 frames, 1 spp, ReSTIR+cache) : {ms:.2} ms/frame");
+}
+
+#[test]
+#[ignore]
 fn dump_cache_ab() {
     // Le tableau de bord du CACHE DE RADIANCE : biais convergé (le
     // cache remplace les rebonds 2+ par une valeur apprise — s'il perd
