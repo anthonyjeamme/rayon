@@ -369,14 +369,14 @@ impl World {
         // reste sous le TDR des oracles grâce à leur résidence réduite
         // (3×3 chunks).
         if !self.flora.is_empty() {
-            for cl in 0..1u32 {
+            for cl in 0..3u32 {
                 let fx = origin.x + 2.4 + hashf(cx, cz, 100 + cl) * 7.2;
                 let fz = origin.z + 2.4 + hashf(cx, cz, 110 + cl) * 7.2;
                 let count = 10 + (hash(cx, cz, 120 + cl) % 3) as u32;
                 for k in 0..count {
-                    let salt = 130 + cl * 20 + k;
+                    let salt = 130 + cl * 40 + k;
                     let ang = hashf(cx, cz, salt) * std::f32::consts::TAU;
-                    let rad = hashf(cx, cz, salt + 200).sqrt() * 1.4;
+                    let rad = hashf(cx, cz, salt + 200).sqrt() * 1.8;
                     let px = fx + ang.cos() * rad;
                     let pz = fz + ang.sin() * rad;
                     if let Some((c, inner)) = basin {
@@ -387,7 +387,7 @@ impl World {
                     }
                     let var = (hash(cx, cz, salt + 400) as usize) % self.flora.len();
                     let yaw = hashf(cx, cz, salt + 600) * std::f32::consts::TAU;
-                    let scale = 1.0 + hashf(cx, cz, salt + 800) * 0.6;
+                    let scale = 2.0 + hashf(cx, cz, salt + 800) * 1.2;
                     let rot = glam::Mat3::from_rotation_y(yaw) * scale;
                     let place = Vec3::new(px, -1.0, pz);
                     for t in &self.flora[var] {

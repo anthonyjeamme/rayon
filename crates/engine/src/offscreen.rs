@@ -153,6 +153,22 @@ pub fn render_to_rgba_with_spp(
             ..Default::default()
         },
     };
+    // Les rendus « par mode » sont ceux des TESTS — l'herbe dense a mis
+    // la résidence pleine hors de portée du budget GPU d'une suite. La
+    // scène RENDUE garde 3×3 chunks (l'identité visuelle proche) ; les
+    // FOURS et le blackout jugent les MATÉRIAUX : un seul chunk suffit
+    // (celui du spawn a de tout — herbe alpha, eau, métal, personnage),
+    // et à 64 rebonds × 64 spp chaque chunk d'herbe se paie très cher.
+    // Les sondes qui veulent le monde entier passent par
+    // render_to_rgba_configured et choisissent.
+    let radius = match mode {
+        OffscreenMode::WhiteFurnace | OffscreenMode::SpecularFurnace | OffscreenMode::Blackout => 0,
+        _ => 1,
+    };
+    let config = OffscreenConfig {
+        resident_radius: Some(radius),
+        ..config
+    };
     render_to_rgba_configured(gpu, mode, width, height, camera, time_secs, spp, config)
 }
 

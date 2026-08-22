@@ -176,6 +176,10 @@ fn piece_noire() {
         engine::offscreen::OffscreenConfig {
             sun: true,
             sky_intensity: Some(1.2), // plein jour dehors
+            // 3×3 chunks autour du bunker : le test juge SES murs, pas
+            // le monde — et l'herbe dense a rendu la résidence pleine
+            // intenable (la suite entière moulinait des minutes).
+            resident_radius: Some(1),
             ..Default::default()
         },
     )
@@ -252,11 +256,13 @@ fn bvh_matches_brute_force() {
                 // 2 instances : une de CHAQUE espèce (la grille alterne) —
                 // le cuisson multi-espèces est couverte par l'oracle.
                 instance_limit: Some(2),
-                // Scène réduite (3×3 chunks, IDENTIQUE des deux côtés) :
+                // Scène réduite à UN chunk, IDENTIQUE des deux côtés :
                 // le brute force paie chaque triangle à chaque rayon —
-                // 25 chunks avec l'herbe crevaient le TDR par
-                // intermittence.
-                resident_radius: Some(1),
+                // et l'herbe dense (~27k triangles par chunk) rend tout
+                // rayon de résidence supérieur intenable sous le TDR.
+                // Le chunk du spawn contient de tout : herbe (alpha),
+                // bac (eau), pylônes, lanternes, personnage.
+                resident_radius: Some(0),
                 ..Default::default()
             },
         )
@@ -293,16 +299,32 @@ fn hardware_matches_software() {
     // bascule), un epsilon d'écart d'arrondi entre les cœurs RT et notre
     // BVH bifurque des chaînes entières — du bruit de comparaison, pas un
     // biais, mais il ne fond qu'en moyennant plus fort.
-    let render = |mode| -> image::RgbaImage {
+    let render = |traversal| -> image::RgbaImage {
         let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
         let camera = Camera::default_orbit();
-        let pixels =
-            engine::offscreen::render_to_rgba_with_spp(&gpu, mode, W, H, &camera, TIME, 256)
-                .expect("rendu hors écran");
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            W,
+            H,
+            &camera,
+            TIME,
+            256,
+            engine::offscreen::OffscreenConfig {
+                traversal,
+                // Scène réduite à UN chunk, IDENTIQUE des deux côtés :
+                // 256 spp sur le BVH logiciel à 25 chunks d'herbe dense
+                // crevait le TDR de Windows. Le chunk du spawn a de
+                // tout : herbe (alpha), eau, pylônes, personnage.
+                resident_radius: Some(0),
+                ..Default::default()
+            },
+        )
+        .expect("rendu hors écran");
         image::RgbaImage::from_raw(W, H, pixels).expect("dimensions incohérentes")
     };
-    let hardware = render(OffscreenMode::RayTraced);
-    let software = render(OffscreenMode::RayTracedSoftware);
+    let hardware = render(None);
+    let software = render(Some(engine::raytracer::Traversal::SoftwareBvh));
 
     // Les moyennes se comparent en LINÉAIRE ÉCRÊTÉ, pas en sRGB nu.
     // Deux pièges de la scène nocturne, appris à la dure :
