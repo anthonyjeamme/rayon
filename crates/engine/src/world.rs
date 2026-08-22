@@ -250,30 +250,32 @@ fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
 }
 
 /// L'ALTITUDE du terrain au-dessus du niveau historique du sol
-/// (y = −1), en mètres. Trois zones concentriques :
-/// - le TERRAIN DE JEU (≲ 18 m) : presque plat — bosses ≤ ~15 cm, et
-///   RIEN autour du spawn (le personnage, le bac et le bâtiment posent
-///   leurs bases à plat) ;
-/// - les COLLINES (18–40 m) : le relief s'installe ;
-/// - les MONTAGNES (40–54 m, l'anneau extérieur) : crêtes « ridged »
-///   (1 − |bruit signé|, écrasé au carré — des arêtes, pas des dunes)
-///   jusqu'à ~18 m — elles ferment l'horizon de la démo.
+/// (y = −1), en mètres. Le terrain de jeu est le SOMMET du monde :
+/// - le TERRAIN DE JEU (r ≲ 24 m) : le plateau sommital, presque plat —
+///   bosses ≤ ~15 cm, RIEN autour du spawn (personnage, bac, mobilier
+///   posent leurs bases à plat). Sa formule ne bouge pas d'un bit :
+///   les références des tests vivent dessus ;
+/// - les PENTES (24–84 m) : le monde DÉVALE (~28 m), crêtes rocheuses
+///   en accidents — plus rien ne ferme l'horizon, on voit tout ;
+/// - les PLAINES (au-delà) : vallonnements ~26 m plus bas, et les
+///   GRANDES CHAÎNES qui ne se lèvent qu'à partir de 300 m — assez
+///   loin pour rester un décor, pas un mur.
 pub fn terrain_height(x: f32, z: f32) -> f32 {
     let r = x.abs().max(z.abs());
     // Les bosses douces, partout hors spawn.
     let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;
-    // Les crêtes des montagnes.
+    // Les crêtes rocheuses qui accidentent les pentes.
     let n = fbm(x * 0.035, z * 0.035, 910, 4) * 2.0 - 1.0;
     let ridge = (1.0 - n.abs()).powi(2);
     let flat_fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
-    let m = ((r - 24.0) / 26.0).clamp(0.0, 1.0);
-    let m2 = m * m;
-    let near = gentle * (0.15 + 3.2 * m2) * flat_fade + ridge * 17.0 * m2;
-    // L'OPENWORLD : au-delà de l'anneau de la démo (dont la formule ne
-    // bouge PAS d'un bit — les références des tests vivent dessous),
-    // les GRANDES chaînes : crêtes ridged à basse fréquence, jusqu'à
-    // ~90 m d'amplitude, à perte de vue. Le fondu sur 300 m évite toute
-    // marche au raccord.
+    // La DESCENTE : nulle sur le plateau (s = 0 → la formule historique
+    // du terrain de jeu, au bit près), lissée jusqu'aux plaines.
+    let s = ((r - 24.0) / 60.0).clamp(0.0, 1.0);
+    let drop = s * s * (3.0 - 2.0 * s) * 28.0;
+    // Une cloche sur les pentes : les crêtes n'entament ni le plateau
+    // ni les plaines.
+    let side = s * (1.0 - s) * 4.0;
+    let near = gentle * (0.15 + 2.2 * s) * flat_fade + ridge * 5.0 * side - drop;
     let far_w = ((r - 54.0) / 300.0).clamp(0.0, 1.0);
     if far_w <= 0.0 {
         return near;
@@ -281,7 +283,12 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     let n2 = fbm(x * 0.0045, z * 0.0045, 920, 5) * 2.0 - 1.0;
     let big_ridge = (1.0 - n2.abs()).powi(2);
     let rolling = (fbm(x * 0.012, z * 0.012, 930, 3) - 0.5) * 2.0;
-    let far = big_ridge * 90.0 + rolling * 12.0 + 6.0;
+    // Les chaînes se lèvent LOIN (300 → 1200 m) : depuis le sommet, la
+    // vue porte d'abord sur les plaines, les cimes enneigées ferment
+    // l'horizon sans jamais surplomber le plateau proche.
+    let lift = ((r - 300.0) / 900.0).clamp(0.0, 1.0);
+    let lift = lift * lift * (3.0 - 2.0 * lift);
+    let far = big_ridge * 90.0 * lift + rolling * 10.0 - 26.0;
     near * (1.0 - far_w) + far * far_w
 }
 
@@ -592,7 +599,9 @@ impl World {
         // Les ARBRES : clairsemés, anneaux 2-3 seulement — hors du
         // terrain de jeu, et surtout hors de la résidence réduite des
         // tests (l'oracle brute force paierait ~28k triangles par
-        // arbre). Pas sur les hauteurs : au-delà de 8 m, la roche nue.
+        // arbre). Ils habitent les PENTES : la barrière n'est plus une
+        // altitude mais la raideur — un pied d'arbre posé sur une crête
+        // flotterait d'un côté.
         if let Some(tv) = self.tree_variant {
             if (2..=3).contains(&ring) {
                 for k in 0..hash(cx, cz, 900) % 3 {
@@ -600,7 +609,12 @@ impl World {
                     let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
                     let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
                     let hy = terrain_height(px, pz);
-                    if hy > 8.0 {
+                    let e = 0.8;
+                    let gx = (terrain_height(px + e, pz) - terrain_height(px - e, pz))
+                        / (2.0 * e);
+                    let gz = (terrain_height(px, pz + e) - terrain_height(px, pz - e))
+                        / (2.0 * e);
+                    if (gx * gx + gz * gz).sqrt() > 0.6 {
                         continue;
                     }
                     let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;

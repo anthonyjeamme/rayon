@@ -467,16 +467,23 @@ impl State {
             };
             self.char_pos += dir * speed * dt;
 
-            // La GRAVITÉ : elle ronge l'impulsion du saut, le sol
-            // (y = −1) arrête tout. Un peu plus lourde que la Terre —
-            // les sauts de jeu qui flottent ont l'air cassés.
+            // Le SOL n'est plus un plan : le personnage ÉPOUSE le
+            // terrain — il monte, descend, et ne passe plus au travers.
+            let ground =
+                -1.0 + engine::world::terrain_height(self.char_pos.x, self.char_pos.z);
+            if !self.airborne {
+                self.char_pos.y = ground;
+            }
+
+            // La GRAVITÉ : elle ronge l'impulsion du saut, le terrain
+            // arrête tout. Un peu plus lourde que la Terre — les sauts
+            // de jeu qui flottent ont l'air cassés.
             if self.airborne {
                 const GRAVITY: f32 = -18.0;
-                const GROUND: f32 = engine::raytracer::CHARACTER_SPAWN[1];
                 self.char_vel_y += GRAVITY * dt;
                 self.char_pos.y += self.char_vel_y * dt;
-                if self.char_pos.y <= GROUND {
-                    self.char_pos.y = GROUND;
+                if self.char_pos.y <= ground {
+                    self.char_pos.y = ground;
                     self.char_vel_y = 0.0;
                     self.airborne = false;
                 }
@@ -501,7 +508,7 @@ impl State {
 
             // La caméra d'épaule : elle orbite autour de la tête (souris,
             // bouton droit), à distance réglable (molette), jamais sous
-            // le sol (qui est à y = −1).
+            // le TERRAIN (15 cm de marge, comme l'ancien plan).
             let look = glam::Vec3::new(
                 self.pitch.cos() * self.yaw.sin(),
                 self.pitch.sin(),
@@ -509,7 +516,9 @@ impl State {
             );
             let head = self.char_pos + glam::Vec3::new(0.0, 1.7, 0.0);
             let mut eye = head - look * self.cam_dist;
-            eye.y = eye.y.max(-0.85);
+            eye.y = eye
+                .y
+                .max(-0.85 + engine::world::terrain_height(eye.x, eye.z));
             self.camera.eye = eye;
             self.camera.target = head;
         }
