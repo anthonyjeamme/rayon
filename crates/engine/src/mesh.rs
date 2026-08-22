@@ -298,6 +298,68 @@ pub fn decimate_grid(
     out
 }
 
+/// ÉCLAIRCIT un feuillage SANS le déformer : les triangles sont
+/// regroupés en ÎLOTS (composantes connexes par sommets partagés — une
+/// feuille et sa tige forment un îlot), et un îlot sur `keep_den`
+/// disparaît EN ENTIER, `keep_num` survivent. Aucun sommet ne bouge :
+/// ni cartes déformées, ni feuilles coupées — la leçon de la
+/// décimation par grille, qui rognait les feuilles et laissait
+/// flotter les couronnes sans brindilles.
+pub fn thin_foliage(
+    tris: &[crate::raytracer::Triangle],
+    keep_num: u32,
+    keep_den: u32,
+) -> Vec<crate::raytracer::Triangle> {
+    use std::collections::HashMap;
+    // Union-find sur les positions EXACTES (mêmes octets) : les sommets
+    // d'une même feuille sortent du même accesseur glTF, ils se
+    // retrouvent au bit près.
+    let mut parent: Vec<u32> = (0..tris.len() as u32 * 3).collect();
+    fn find(parent: &mut [u32], mut i: u32) -> u32 {
+        while parent[i as usize] != i {
+            parent[i as usize] = parent[parent[i as usize] as usize];
+            i = parent[i as usize];
+        }
+        i
+    }
+    let mut seen: HashMap<[u32; 3], u32> = HashMap::new();
+    for (ti, t) in tris.iter().enumerate() {
+        for (k, v) in [t.v0, t.v1, t.v2].into_iter().enumerate() {
+            let id = (ti * 3 + k) as u32;
+            let key = [v[0].to_bits(), v[1].to_bits(), v[2].to_bits()];
+            match seen.entry(key) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    let (a, b) = (find(&mut parent, *e.get()), find(&mut parent, id));
+                    parent[a as usize] = b;
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+            }
+        }
+        // Les trois sommets du triangle sont du même îlot, évidemment.
+        let a = find(&mut parent, (ti * 3) as u32);
+        let b = find(&mut parent, (ti * 3 + 1) as u32);
+        let c = find(&mut parent, (ti * 3 + 2) as u32);
+        parent[a as usize] = c;
+        parent[b as usize] = c;
+    }
+    // Le sort de chaque îlot : un hachage déterministe de sa racine.
+    let mut out = Vec::new();
+    for (ti, t) in tris.iter().enumerate() {
+        let root = find(&mut parent, (ti * 3) as u32);
+        let mut h = root
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(0x85EB_CA6B);
+        h = h.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let word = ((h >> ((h >> 28) + 4)) ^ h).wrapping_mul(277_803_737);
+        if ((word >> 22) ^ word) % keep_den < keep_num {
+            out.push(*t);
+        }
+    }
+    out
+}
+
 /// Charge les VARIANTES d'un glTF de végétation Megascans : un jeu de
 /// triangles par mesh dont le nom finit par `suffix` (p. ex. « _LOD2 » —
 /// les bouquets d'herbe portent 8 variantes × 4 niveaux de détail).

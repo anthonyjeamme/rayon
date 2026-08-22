@@ -445,17 +445,22 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                         v[1] -= min_y;
                     }
                 }
-                // Les amas de 128 : la vue « groupes » et la future
-                // hiérarchie de LOD y comptent.
+                // Les trois NIVEAUX. La décimation par grille rognait
+                // les feuilles (UV inchangés sur des sommets déplacés)
+                // et tuait les brindilles (triangles fins effondrés) :
+                // couronnes de feuilles COUPÉES qui FLOTTAIENT — vu à
+                // l'écran. Le feuillage s'éclaircit désormais par
+                // ÎLOTS ENTIERS (une feuille disparaît ou reste, jamais
+                // déformée) ; seul le BOIS du niveau lointain passe par
+                // la grille, caché sous sa couronne.
+                let (leaves, wood): (Vec<_>, Vec<_>) =
+                    tris.iter().copied().partition(|t| t.alpha_mask > 1.5);
+                let mut l1 = wood.clone();
+                l1.extend(crate::mesh::thin_foliage(&leaves, 2, 3));
+                let mut l2 = crate::mesh::decimate_grid(&wood, 0.5);
+                l2.extend(crate::mesh::thin_foliage(&leaves, 1, 3));
                 crate::mesh::cluster_reorder(&mut tris);
-                // Les trois NIVEAUX, comme les murs : le plein, puis
-                // deux décimations par grille. Sur le feuillage, la
-                // décimation ÉCLAIRCIT (les cartons qui s'effondrent
-                // disparaissent) — de loin, la couronne reste dense à
-                // l'œil, et c'est ce qui rend la forêt payable.
-                let mut l1 = crate::mesh::decimate_grid(&tris, 0.5);
                 crate::mesh::cluster_reorder(&mut l1);
-                let mut l2 = crate::mesh::decimate_grid(&tris, 0.7);
                 crate::mesh::cluster_reorder(&mut l2);
                 log::info!(
                     "arbre en niveaux : {} / {} / {} triangles",
