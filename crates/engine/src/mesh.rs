@@ -160,3 +160,93 @@ pub fn load_gltf_static(
     }
     Ok(tris)
 }
+
+/// Charge les VARIANTES d'un glTF de végétation Megascans : un jeu de
+/// triangles par mesh dont le nom finit par `suffix` (p. ex. « _LOD2 » —
+/// les bouquets d'herbe portent 8 variantes × 4 niveaux de détail).
+/// Chaque variante est recalée base à y = 0. Les cartes passées : la
+/// couleur porte l'OPACITÉ en alpha (les brins sont des découpes),
+/// d'où `alpha_mask` levé sur chaque triangle.
+pub fn load_gltf_variants(
+    path: &str,
+    suffix: &str,
+    base_layer: f32,
+    normal_layer: f32,
+    rough_layer: f32,
+) -> anyhow::Result<Vec<Vec<crate::raytracer::Triangle>>> {
+    use anyhow::Context;
+    let doc = gltf::Gltf::open(path).with_context(|| format!("ouverture de {path}"))?;
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for buffer in doc.buffers() {
+        match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => {
+                buffers.push(std::fs::read(dir.join(uri)).with_context(|| format!("buffer {uri}"))?);
+            }
+            gltf::buffer::Source::Bin => {
+                buffers.push(doc.blob.clone().context("blob GLB absent")?);
+            }
+        }
+    }
+    let mut variants = Vec::new();
+    for mesh in doc.meshes() {
+        if !mesh.name().is_some_and(|n| n.ends_with(suffix)) {
+            continue;
+        }
+        let mut tris = Vec::new();
+        let mut min_y = f32::INFINITY;
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|v| v.as_slice()));
+            let positions: Vec<[f32; 3]> =
+                reader.read_positions().context("positions absentes")?.collect();
+            let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                Some(it) => it.collect(),
+                None => vec![[0.0, 1.0, 0.0]; positions.len()],
+            };
+            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(it) => it.into_f32().collect(),
+                None => vec![[0.0, 0.0]; positions.len()],
+            };
+            let indices: Vec<u32> = match reader.read_indices() {
+                Some(it) => it.into_u32().collect(),
+                None => (0..positions.len() as u32).collect(),
+            };
+            for p in &positions {
+                min_y = min_y.min(p[1]);
+            }
+            for tri in indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let mut t = crate::raytracer::Triangle::smooth(
+                    positions[a].into(),
+                    positions[b].into(),
+                    positions[c].into(),
+                    normals[a].into(),
+                    normals[b].into(),
+                    normals[c].into(),
+                    [1.0, 1.0, 1.0],
+                    0.02,
+                )
+                .with_uvs(uvs[a], uvs[b], uvs[c])
+                .with_roughness(1.0);
+                t.textured = base_layer;
+                t.normal_tex = normal_layer;
+                t.rough_tex = rough_layer;
+                t.alpha_mask = 1.0;
+                tris.push(t);
+            }
+        }
+        if min_y.is_finite() {
+            for t in &mut tris {
+                t.v0[1] -= min_y;
+                t.v1[1] -= min_y;
+                t.v2[1] -= min_y;
+            }
+        }
+        if !tris.is_empty() {
+            variants.push(tris);
+        }
+    }
+    Ok(variants)
+}

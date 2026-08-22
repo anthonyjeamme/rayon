@@ -220,10 +220,13 @@ fn piece_noire() {
 }
 
 // Très petite image, 1 échantillon : le brute force teste TOUS les
-// triangles (~430k avec la horde cuite) pour CHAQUE rayon — au-delà,
-// Windows tue le GPU (TDR, ~2 s par commande).
-const SMALL_W: u32 = 48;
-const SMALL_H: u32 = 27;
+// triangles pour CHAQUE rayon — au-delà d'environ 2 s par commande,
+// Windows tue le GPU (TDR) et le process meurt en
+// STATUS_STACK_BUFFER_OVERRUN, PAR INTERMITTENCE (la scène à ~500k
+// triangles depuis l'herbe frôlait la limite : tantôt dessous, tantôt
+// dessus — deux nuits de fausses pistes). 32×18 : marge ×2.
+const SMALL_W: u32 = 32;
+const SMALL_H: u32 = 18;
 
 /// Le test de non-régression du BVH logiciel : l'accélération ne doit
 /// RIEN changer au résultat. Comparaison stricte (zéro tolérance : les
@@ -249,6 +252,11 @@ fn bvh_matches_brute_force() {
                 // 2 instances : une de CHAQUE espèce (la grille alterne) —
                 // le cuisson multi-espèces est couverte par l'oracle.
                 instance_limit: Some(2),
+                // Scène réduite (3×3 chunks, IDENTIQUE des deux côtés) :
+                // le brute force paie chaque triangle à chaque rayon —
+                // 25 chunks avec l'herbe crevaient le TDR par
+                // intermittence.
+                resident_radius: Some(1),
                 ..Default::default()
             },
         )
@@ -958,24 +966,37 @@ fn dump_batiment() {
     };
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
     std::fs::create_dir_all(&dir).unwrap();
-    let pixels = engine::offscreen::render_to_rgba_configured(
-        &gpu,
-        OffscreenMode::RayTraced,
-        WIDTH,
-        HEIGHT,
-        &camera,
-        TIME,
-        1,
-        engine::offscreen::OffscreenConfig {
-            average_frames: 64,
-            ..Default::default()
+    let mut shoot = |name: &str, cam: &Camera| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                average_frames: 64,
+                ..Default::default()
+            },
+        )
+        .expect("rendu bâtiment");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    shoot("batiment", &camera);
+    // L'herbe du chunk (0,0), au ras du sol : le foyer calculé à la
+    // main est vers (4.9, 4.7) — voisin d'un second en (5.8, 3.2).
+    shoot(
+        "herbe",
+        &Camera {
+            eye: glam::Vec3::new(3.2, -0.45, 2.4),
+            target: glam::Vec3::new(5.2, -0.95, 4.2),
+            ..Camera::default_orbit()
         },
-    )
-    .expect("rendu bâtiment");
-    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
-        .unwrap()
-        .save(dir.join("batiment.png"))
-        .unwrap();
+    );
 }
 
 #[test]

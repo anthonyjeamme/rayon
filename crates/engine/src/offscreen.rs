@@ -69,6 +69,10 @@ pub struct OffscreenConfig {
     /// diffus). La chauffe (warmup/restir_frames) le remplit — la table
     /// démarre vide à chaque création de GpuContext.
     pub radiance_cache: bool,
+    /// Rayon de résidence des chunks (None = celui du monde). Les tests
+    /// d'ORACLE réduisent la scène : le brute force teste chaque
+    /// triangle par rayon sous le TDR de Windows.
+    pub resident_radius: Option<i32>,
     /// MOYENNER n frames dans l'accumulateur (linéaire, en float) avant
     /// la lecture : l'instrument à biais — une moyenne convergée ne
     /// souffre ni des étincelles écrêtées ni de la quantification 8
@@ -230,6 +234,9 @@ pub fn render_to_rgba_configured(
             raytracer.restir_spatial = config.restir_spatial;
             raytracer.restir_drop_history = config.restir_drop_history;
             raytracer.radiance_cache = config.radiance_cache;
+            raytracer.resident_radius = config
+                .resident_radius
+                .unwrap_or(crate::world::RESIDENT_RADIUS);
             let drift = glam::Vec3::from(config.drift);
             let cam_at = |i: u32| -> Camera {
                 let mut c = *camera;

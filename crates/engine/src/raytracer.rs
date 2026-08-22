@@ -628,6 +628,9 @@ pub struct RayTracer {
     /// se terminent au 2ᵉ rebond diffus dans la table de hachage monde.
     /// ÉTEINT par défaut tant que son biais n'est pas mesuré propre.
     pub radiance_cache: bool,
+    /// Le rayon de résidence des chunks (défaut : celui du monde). Les
+    /// tests d'oracle le réduisent — voir resident_around_radius.
+    pub resident_radius: i32,
     /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
@@ -944,6 +947,74 @@ impl RayTracer {
             }
         };
 
+        // L'HERBE (Megascans, assets/nature) : 8 variantes de bouquets,
+        // niveau de détail LOD2 (~800 triangles le bouquet — le budget
+        // qui laisse vivre l'oracle brute force). La couleur B-O porte
+        // l'OPACITÉ des brins en alpha ; la rugosité vient du canal G
+        // de l'ORT.
+        let flora = {
+            let dir = format!("{root}nature/grass");
+            let mut tex = |file: &str, gray_from_g: bool| -> f32 {
+                match image::open(format!("{dir}/Textures/{file}")) {
+                    Ok(img) => {
+                        let mut rgba = img.to_rgba8();
+                        if gray_from_g {
+                            for px in rgba.pixels_mut() {
+                                let g = px.0[1];
+                                px.0 = [g, g, g, 255];
+                            }
+                        }
+                        let resized = image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        layers.push(resized.into_raw());
+                        layers.len() as f32
+                    }
+                    Err(_) => {
+                        log::warn!("nature : {file} absente");
+                        0.0
+                    }
+                }
+            };
+            let base = tex("T_vlkhcbxia_4K_B-O.png", false);
+            let normal = tex("T_vlkhcbxia_4K_N.png", false);
+            let rough = tex("T_vlkhcbxia_4K_ORT.png", true);
+            match crate::mesh::load_gltf_variants(
+                &format!("{dir}/vlkhcbxia_tier_1.gltf"),
+                "_LOD2",
+                base,
+                normal,
+                rough,
+            ) {
+                Ok(mut vars) => {
+                    // Le pack est en CENTIMÈTRES (bornes ±27) : sans ça,
+                    // de l'herbe de six mètres — vu sur capture.
+                    for var in &mut vars {
+                        for t in var.iter_mut() {
+                            for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                                v[0] *= 0.01;
+                                v[1] *= 0.01;
+                                v[2] *= 0.01;
+                            }
+                        }
+                    }
+                    log::info!(
+                        "herbe : {} variantes, {} triangles au total",
+                        vars.len(),
+                        vars.iter().map(|v| v.len()).sum::<usize>()
+                    );
+                    vars
+                }
+                Err(err) => {
+                    log::warn!("herbe non chargée : {err:#}");
+                    Vec::new()
+                }
+            }
+        };
+
         // LE personnage : une seule instance, posée à son point
         // d'apparition — le contrôleur du viewer la déplacera. (La horde
         // de silhouettes a vécu ; les oracles d'instanciation gardent de
@@ -960,6 +1031,7 @@ impl RayTracer {
         // chunks viendront à la demande (update_residency, dans render).
         let mut world = crate::world::World::new(brick, &brick_height);
         world.set_building(building);
+        world.set_flora(flora);
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
@@ -1741,6 +1813,7 @@ impl RayTracer {
             restir_spatial: false,
             restir_drop_history: false,
             radiance_cache: false,
+            resident_radius: crate::world::RESIDENT_RADIUS,
             frame_index: 0,
             last_scene_time: None,
             last_scene_traversal: None,
@@ -2021,7 +2094,7 @@ impl RayTracer {
         queue: &wgpu::Queue,
         eye: Vec3,
     ) -> bool {
-        let desired = crate::world::World::resident_around(eye);
+        let desired = crate::world::World::resident_around_radius(eye, self.resident_radius);
         self.loader.drain();
         let blocking = !self.async_chunks || self.chunks_gpu.is_empty();
         for &key in &desired {

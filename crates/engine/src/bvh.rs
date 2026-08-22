@@ -63,7 +63,7 @@ pub fn build(triangles: &[Triangle]) -> (Vec<BvhNode>, Vec<u32>) {
     assert!(!triangles.is_empty(), "BVH d'une scène vide");
     let mut nodes = Vec::with_capacity(triangles.len() * 2);
     let mut order: Vec<u32> = (0..triangles.len() as u32).collect();
-    build_recursive(triangles, &mut order, 0, &mut nodes);
+    build_iterative(triangles, &mut order, &mut nodes);
     (nodes, order)
 }
 
@@ -111,67 +111,74 @@ fn centroid(t: &Triangle) -> Vec3 {
     (Vec3::from(t.v0) + Vec3::from(t.v1) + Vec3::from(t.v2)) / 3.0
 }
 
-fn build_recursive(
-    triangles: &[Triangle],
-    order: &mut [u32],
-    first: u32,
-    nodes: &mut Vec<BvhNode>,
-) {
-    // La boîte du nœud : l'union de tous ses triangles.
-    let mut bmin = Vec3::splat(f32::INFINITY);
-    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
-    for &t_index in order.iter() {
-        let t = &triangles[t_index as usize];
-        for v in [t.v0, t.v1, t.v2] {
-            bmin = bmin.min(Vec3::from(v));
-            bmax = bmax.max(Vec3::from(v));
+// La construction, en PILE EXPLICITE sur le tas : insensible à la
+// profondeur quelle que soit la taille de scène — la récursion allait
+// bien (coupe médiane, profondeur log n) mais une pile explicite ne
+// laisse aucune porte à un débordement futur. L'ordre d'émission
+// reproduit EXACTEMENT la récursion : nœud, puis tout le sous-arbre
+// gauche (index + 1, implicite), puis le droit (index rétro-écrit chez
+// le parent).
+fn build_iterative(triangles: &[Triangle], order: &mut Vec<u32>, nodes: &mut Vec<BvhNode>) {
+    // (début, longueur dans `order`, index du parent à rétro-écrire —
+    // u32::MAX = racine ou enfant gauche, rien à écrire)
+    let mut stack: Vec<(usize, usize, u32)> = vec![(0, order.len(), u32::MAX)];
+    while let Some((start, len, patch)) = stack.pop() {
+        let span = &mut order[start..start + len];
+        // La boîte du nœud : l'union de tous ses triangles.
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for &t_index in span.iter() {
+            let t = &triangles[t_index as usize];
+            for v in [t.v0, t.v1, t.v2] {
+                bmin = bmin.min(Vec3::from(v));
+                bmax = bmax.max(Vec3::from(v));
+            }
         }
+        let index = nodes.len();
+        nodes.push(BvhNode {
+            aabb_min: bmin.to_array(),
+            left_or_first: 0, // rempli plus bas (feuille) ou par l'enfant droit
+            aabb_max: bmax.to_array(),
+            count: 0,
+        });
+        if patch != u32::MAX {
+            nodes[patch as usize].left_or_first = index as u32;
+        }
+
+        if len <= LEAF_MAX_TRIANGLES {
+            nodes[index].left_or_first = start as u32;
+            nodes[index].count = len as u32;
+            continue;
+        }
+
+        // L'axe le plus étalé (mesuré sur les centres des triangles) :
+        // couper là où la scène s'étend le plus sépare le mieux.
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for &t_index in span.iter() {
+            let c = centroid(&triangles[t_index as usize]);
+            cmin = cmin.min(c);
+            cmax = cmax.max(c);
+        }
+        let extent = cmax - cmin;
+        let axis = if extent.x >= extent.y && extent.x >= extent.z {
+            0
+        } else if extent.y >= extent.z {
+            1
+        } else {
+            2
+        };
+
+        // Coupe à la médiane : `select_nth_unstable` partitionne sans
+        // trier entièrement (O(n) au lieu de O(n log n)).
+        let mid = len / 2;
+        span.select_nth_unstable_by(mid, |&a, &b| {
+            centroid(&triangles[a as usize])[axis]
+                .total_cmp(&centroid(&triangles[b as usize])[axis])
+        });
+        // LIFO : le droit d'abord dans la pile, pour que le GAUCHE soit
+        // dépilé — donc émis — en premier, juste après ce nœud.
+        stack.push((start + mid, len - mid, index as u32));
+        stack.push((start, mid, u32::MAX));
     }
-
-    let index = nodes.len();
-    nodes.push(BvhNode {
-        aabb_min: bmin.to_array(),
-        left_or_first: 0, // rempli plus bas
-        aabb_max: bmax.to_array(),
-        count: 0,
-    });
-
-    if order.len() <= LEAF_MAX_TRIANGLES {
-        nodes[index].left_or_first = first;
-        nodes[index].count = order.len() as u32;
-        return;
-    }
-
-    // L'axe le plus étalé (mesuré sur les centres des triangles) : couper
-    // là où la scène s'étend le plus sépare le mieux.
-    let mut cmin = Vec3::splat(f32::INFINITY);
-    let mut cmax = Vec3::splat(f32::NEG_INFINITY);
-    for &t_index in order.iter() {
-        let c = centroid(&triangles[t_index as usize]);
-        cmin = cmin.min(c);
-        cmax = cmax.max(c);
-    }
-    let extent = cmax - cmin;
-    let axis = if extent.x >= extent.y && extent.x >= extent.z {
-        0
-    } else if extent.y >= extent.z {
-        1
-    } else {
-        2
-    };
-
-    // Coupe à la médiane : `select_nth_unstable` partitionne sans trier
-    // entièrement (O(n) au lieu de O(n log n)).
-    let mid = order.len() / 2;
-    order.select_nth_unstable_by(mid, |&a, &b| {
-        centroid(&triangles[a as usize])[axis].total_cmp(&centroid(&triangles[b as usize])[axis])
-    });
-    let (left, right) = order.split_at_mut(mid);
-
-    // Enfant gauche : émis juste après ce nœud (index + 1, implicite).
-    build_recursive(triangles, left, first, nodes);
-    // Enfant droit : son index n'est connu qu'après tout le sous-arbre gauche.
-    let right_index = nodes.len() as u32;
-    build_recursive(triangles, right, first + mid as u32, nodes);
-    nodes[index].left_or_first = right_index;
 }

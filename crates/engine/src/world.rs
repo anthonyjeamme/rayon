@@ -74,6 +74,9 @@ pub struct World {
     /// Le BÂTIMENT glTF (assets/buildings) : maillage local, base à
     /// y = 0, posé près du spawn. Vide si l'asset manque.
     building: Vec<Triangle>,
+    /// L'HERBE (assets/nature) : les variantes de bouquets, base à
+    /// y = 0 — semées par hachage dans chaque chunk.
+    flora: Vec<Vec<Triangle>>,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -141,6 +144,7 @@ impl World {
             brick,
             ruin,
             building: Vec::new(),
+            flora: Vec::new(),
             cache: HashMap::new(),
         }
     }
@@ -151,14 +155,27 @@ impl World {
         self.building = building;
     }
 
+    /// Installe les variantes d'herbe. À appeler AVANT la première
+    /// génération.
+    pub fn set_flora(&mut self, flora: Vec<Vec<Triangle>>) {
+        self.flora = flora;
+    }
+
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
     /// l'assemblage des attributs et des lampes en dépend).
     pub fn resident_around(eye: Vec3) -> Vec<(i32, i32)> {
+        Self::resident_around_radius(eye, RESIDENT_RADIUS)
+    }
+
+    /// La même résidence, à rayon choisi — les tests d'ORACLE réduisent
+    /// la scène (le brute force teste chaque triangle par rayon sous le
+    /// TDR de Windows : 25 chunks avec l'herbe le dépassent).
+    pub fn resident_around_radius(eye: Vec3, radius: i32) -> Vec<(i32, i32)> {
         let cx = (eye.x / CHUNK_SIZE).floor() as i32;
         let cz = (eye.z / CHUNK_SIZE).floor() as i32;
         let mut out = Vec::new();
-        for z in cz - RESIDENT_RADIUS..=cz + RESIDENT_RADIUS {
-            for x in cx - RESIDENT_RADIUS..=cx + RESIDENT_RADIUS {
+        for z in cz - radius..=cz + radius {
+            for x in cx - radius..=cx + radius {
                 out.push((x, z));
             }
         }
@@ -315,9 +332,13 @@ impl World {
             solid.push(Triangle::flat(a, c, d, water, 0.02).water());
         };
         // Un chunk sur huit en porte un ; le chunk du SPAWN en a un
-        // GARANTI (Anthony veut voir l'eau sans chercher).
+        // GARANTI (Anthony veut voir l'eau sans chercher). Sa position
+        // est retenue : l'herbe ne pousse pas dans l'eau.
+        let mut basin: Option<(Vec3, f32)> = None;
         if (cx, cz) == (0, 0) {
-            push_basin(origin + Vec3::new(9.0, 0.0, 9.0), 1.2, &mut solid);
+            let c = origin + Vec3::new(9.0, 0.0, 9.0);
+            push_basin(c, 1.2, &mut solid);
+            basin = Some((c, 1.2));
         } else if (cx, cz) == (0, -1) && !self.building.is_empty() {
             // La RUINE INDUSTRIELLE glTF, face au spawn (le regard
             // initial part vers −z) : posée au sol, trois-quarts.
@@ -338,6 +359,53 @@ impl World {
             let bz = origin.z + 4.0 + hashf(cx, cz, 16) * 4.0;
             let inner = 1.0 + hashf(cx, cz, 17) * 0.8;
             push_basin(Vec3::new(bx, 0.0, bz), inner, &mut solid);
+            basin = Some((Vec3::new(bx, 0.0, bz), inner));
+        }
+
+        // L'HERBE : UN foyer par chunk, quatre à cinq bouquets serrés
+        // autour (la végétation pousse en taches, pas en semis
+        // uniforme). Variante, cap et taille hachés ; jamais dans l'eau
+        // du bac. Budget tenu court : l'oracle brute force teste CHAQUE
+        // triangle par rayon sous le TDR de Windows — à deux foyers
+        // (+143k triangles sur 25 chunks), la suite mourait en
+        // STATUS_STACK_BUFFER_OVERRUN, mesuré.
+        if !self.flora.is_empty() {
+            for cl in 0..1u32 {
+                let fx = origin.x + 1.6 + hashf(cx, cz, 100 + cl) * 8.8;
+                let fz = origin.z + 1.6 + hashf(cx, cz, 110 + cl) * 8.8;
+                let count = 4 + (hash(cx, cz, 120 + cl) % 2) as u32;
+                for k in 0..count {
+                    let salt = 130 + cl * 20 + k;
+                    let ang = hashf(cx, cz, salt) * std::f32::consts::TAU;
+                    let rad = hashf(cx, cz, salt + 200) * 1.4;
+                    let px = fx + ang.cos() * rad;
+                    let pz = fz + ang.sin() * rad;
+                    if let Some((c, inner)) = basin {
+                        let d = Vec3::new(px - c.x, 0.0, pz - c.z).length();
+                        if d < inner + 0.7 {
+                            continue;
+                        }
+                    }
+                    let var = (hash(cx, cz, salt + 400) as usize) % self.flora.len();
+                    let yaw = hashf(cx, cz, salt + 600) * std::f32::consts::TAU;
+                    let scale = 0.8 + hashf(cx, cz, salt + 800) * 0.7;
+                    let rot = glam::Mat3::from_rotation_y(yaw) * scale;
+                    let place = Vec3::new(px, -1.0, pz);
+                    for t in &self.flora[var] {
+                        let mut w = *t;
+                        w.v0 = (place + rot * Vec3::from(t.v0)).to_array();
+                        w.v1 = (place + rot * Vec3::from(t.v1)).to_array();
+                        w.v2 = (place + rot * Vec3::from(t.v2)).to_array();
+                        // Échelle UNIFORME : la rotation seule suffit aux
+                        // normales.
+                        let nr = glam::Mat3::from_rotation_y(yaw);
+                        w.n0 = (nr * Vec3::from(t.n0)).to_array();
+                        w.n1 = (nr * Vec3::from(t.n1)).to_array();
+                        w.n2 = (nr * Vec3::from(t.n2)).to_array();
+                        solid.push(w);
+                    }
+                }
+            }
         }
 
         // Une RUINE de briques, un chunk sur six : le pan pré-déplacé,
