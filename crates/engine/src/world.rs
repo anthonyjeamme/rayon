@@ -238,7 +238,7 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize) -> Vec<Triangle> {
 }
 
 /// Somme d'octaves de bruit de valeur — le relief à toutes les échelles.
-fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
+pub(crate) fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
     let mut sum = 0.0;
     let mut amp = 0.5;
     let mut freq = 1.0;
@@ -594,7 +594,7 @@ impl World {
             }
         }
 
-        // Les ARBRES : clairsemés, anneaux 2-3 seulement — hors du
+        // Les ARBRES : clairsemés, anneaux 2-4 seulement — hors du
         // terrain de jeu, et surtout hors de la résidence réduite des
         // tests (l'oracle brute force paierait ~28k triangles par
         // arbre). Ils habitent les PENTES : la barrière n'est pas une
@@ -602,8 +602,8 @@ impl World {
         // flotterait d'un côté. Des matrices seules : le raytracer élit
         // le niveau de détail par instance, chaque frame.
         let mut trees: Vec<glam::Mat4> = Vec::new();
-        if (2..=3).contains(&ring) {
-            for k in 0..hash(cx, cz, 900) % 3 {
+        if (2..=4).contains(&ring) {
+            for k in 0..1 + hash(cx, cz, 900) % 3 {
                 let salt = 910 + k;
                 let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
                 let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;

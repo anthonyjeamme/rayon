@@ -24,10 +24,10 @@ pub(crate) struct CharacterSlot {
 /// × ~3 lampes laissent une marge confortable.
 pub(crate) const LIGHT_CAPACITY: usize = 256;
 
-/// Plafond d'instances du TLAS : 25 chunks résidents + la horde + marge.
-// La flore instanciée peuple le TLAS : ~36 bouquets par chunk d'herbe
-// (anneaux ≤ 2 de la démo), plus les 81 chunks et les personnages.
-pub(crate) const MAX_TLAS_INSTANCES: u32 = 4096;
+/// Plafond d'instances du TLAS : chunks + bouquets d'herbe + horizon
+/// (~1700), et la FORÊT (quelques milliers d'arbres) — de la marge
+/// pour les prochains semis.
+pub(crate) const MAX_TLAS_INSTANCES: u32 = 8192;
 /// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
 pub(crate) fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
     let t = m.transpose().to_cols_array();
@@ -160,26 +160,30 @@ pub(crate) fn tree_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
     }
 }
 
-/// La FORÊT LOINTAINE : un semis déterministe par cellules de 30 m, de
+/// La FORÊT LOINTAINE : un semis déterministe par cellules de 15 m, de
 /// la lisière de la démo jusqu'à ~800 m — la CHARGE qui éprouve les
 /// niveaux de détail (posée seulement en résidence pleine, jamais dans
-/// les tests). Mêmes barrières que les arbres des chunks : ni cimes
-/// enneigées, ni à-pics.
+/// les tests). Un MASQUE de bruit à grande échelle dessine des MASSIFS
+/// et des clairières — une forêt, pas un verger. Mêmes barrières que
+/// les arbres des chunks : ni cimes enneigées, ni à-pics.
 pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
     let mut out = Vec::new();
-    let cell = 30.0f32;
-    let n = 27i32; // ±810 m
+    let cell = 15.0f32;
+    let n = 54i32; // ±810 m
     for tz in -n..n {
         for tx in -n..n {
             let r_cell = (tx.abs().max(tz.abs()) as f32 + 0.5) * cell;
             if r_cell < 60.0 {
                 continue; // la démo sème déjà les siens
             }
-            if crate::world::hash(tx, tz, 950) % 3 != 0 {
-                continue; // une cellule sur trois porte un arbre
-            }
             let px = (tx as f32 + crate::world::hashf(tx, tz, 951)) * cell;
             let pz = (tz as f32 + crate::world::hashf(tx, tz, 952)) * cell;
+            // Le masque de massifs : au-dessus du seuil le bois est
+            // dense (une cellule = un arbre), en dessous rien — les
+            // lisières tombent où le bruit passe le seuil.
+            if crate::world::fbm(px * 0.008, pz * 0.008, 940, 3) < 0.58 {
+                continue;
+            }
             let hy = crate::world::terrain_height(px, pz);
             if hy > 20.0 {
                 continue;
