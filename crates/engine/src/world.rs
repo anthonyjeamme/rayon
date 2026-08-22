@@ -71,6 +71,9 @@ pub struct World {
     /// subdivision adaptative coûte des secondes : on ne la paie qu'au
     /// démarrage, jamais au passage d'une frontière de chunk.
     ruin: Vec<Triangle>,
+    /// Le BÂTIMENT glTF (assets/buildings) : maillage local, base à
+    /// y = 0, posé près du spawn. Vide si l'asset manque.
+    building: Vec<Triangle>,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -137,8 +140,15 @@ impl World {
         Self {
             brick,
             ruin,
+            building: Vec::new(),
             cache: HashMap::new(),
         }
+    }
+
+    /// Installe le bâtiment glTF (chargé par le raytracer, qui possède
+    /// le tableau de textures). À appeler AVANT la première génération.
+    pub fn set_building(&mut self, building: Vec<Triangle>) {
+        self.building = building;
     }
 
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
@@ -308,6 +318,21 @@ impl World {
         // GARANTI (Anthony veut voir l'eau sans chercher).
         if (cx, cz) == (0, 0) {
             push_basin(origin + Vec3::new(9.0, 0.0, 9.0), 1.2, &mut solid);
+        } else if (cx, cz) == (0, -1) && !self.building.is_empty() {
+            // La RUINE INDUSTRIELLE glTF, face au spawn (le regard
+            // initial part vers −z) : posée au sol, trois-quarts.
+            let place = Vec3::new(3.0, -1.0, -6.5);
+            let rot = glam::Mat3::from_rotation_y(0.35);
+            for t in &self.building {
+                let mut w = *t;
+                w.v0 = (place + rot * Vec3::from(t.v0)).to_array();
+                w.v1 = (place + rot * Vec3::from(t.v1)).to_array();
+                w.v2 = (place + rot * Vec3::from(t.v2)).to_array();
+                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                solid.push(w);
+            }
         } else if hash(cx, cz, 14) % 8 == 0 {
             let bx = origin.x + 4.0 + hashf(cx, cz, 15) * 4.0;
             let bz = origin.z + 4.0 + hashf(cx, cz, 16) * 4.0;

@@ -925,6 +925,39 @@ fn dump_bac() {
 
 #[test]
 #[ignore]
+fn dump_batiment() {
+    // La ruine industrielle glTF (assets/buildings), vue du spawn.
+    // `cargo test -p engine --test golden -- --ignored dump_batiment --nocapture`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let camera = Camera {
+        eye: glam::Vec3::new(0.6, 1.2, 2.5),
+        target: glam::Vec3::new(3.0, 1.0, -6.5),
+        ..Camera::default_orbit()
+    };
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let pixels = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &camera,
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            average_frames: 64,
+            ..Default::default()
+        },
+    )
+    .expect("rendu bâtiment");
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(dir.join("batiment.png"))
+        .unwrap();
+}
+
+#[test]
+#[ignore]
 fn dump_cache_ab() {
     // Le tableau de bord du CACHE DE RADIANCE : biais convergé (le
     // cache remplace les rebonds 2+ par une valeur apprise — s'il perd

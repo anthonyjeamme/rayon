@@ -75,3 +75,88 @@ pub fn cube() -> (Vec<Vertex>, Vec<u16>) {
     }
     (vertices, indices)
 }
+
+/// Charge un maillage glTF STATIQUE (fichier .gltf + .bin externe) en
+/// triangles prêts pour la scène : normales lisses, UV, et les couches
+/// de texture passées en argument (base, relief, rugosité — déjà
+/// montées dans le tableau commun par l'appelant). Le maillage est
+/// recalé pour que sa base repose à y = 0 : le placement n'a qu'à
+/// poser l'origine au sol.
+pub fn load_gltf_static(
+    path: &str,
+    base_layer: f32,
+    normal_layer: f32,
+    rough_layer: f32,
+) -> anyhow::Result<Vec<crate::raytracer::Triangle>> {
+    use anyhow::Context;
+    let doc = gltf::Gltf::open(path).with_context(|| format!("ouverture de {path}"))?;
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    // Les buffers externes (uri) : lus une fois, dans l'ordre du document.
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for buffer in doc.buffers() {
+        match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => {
+                let data = std::fs::read(dir.join(uri))
+                    .with_context(|| format!("buffer {uri}"))?;
+                buffers.push(data);
+            }
+            gltf::buffer::Source::Bin => {
+                buffers.push(doc.blob.clone().context("blob GLB absent")?);
+            }
+        }
+    }
+    let mut min_y = f32::INFINITY;
+    let mut tris = Vec::new();
+    for mesh in doc.meshes() {
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|v| v.as_slice()));
+            let positions: Vec<[f32; 3]> =
+                reader.read_positions().context("positions absentes")?.collect();
+            let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                Some(it) => it.collect(),
+                None => vec![[0.0, 1.0, 0.0]; positions.len()],
+            };
+            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(it) => it.into_f32().collect(),
+                None => vec![[0.0, 0.0]; positions.len()],
+            };
+            let indices: Vec<u32> = match reader.read_indices() {
+                Some(it) => it.into_u32().collect(),
+                None => (0..positions.len() as u32).collect(),
+            };
+            for p in &positions {
+                min_y = min_y.min(p[1]);
+            }
+            for tri in indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let mut t = crate::raytracer::Triangle::smooth(
+                    positions[a].into(),
+                    positions[b].into(),
+                    positions[c].into(),
+                    normals[a].into(),
+                    normals[b].into(),
+                    normals[c].into(),
+                    [1.0, 1.0, 1.0],
+                    0.02,
+                )
+                .with_uvs(uvs[a], uvs[b], uvs[c])
+                .with_roughness(1.0);
+                t.textured = base_layer;
+                t.normal_tex = normal_layer;
+                t.rough_tex = rough_layer;
+                tris.push(t);
+            }
+        }
+    }
+    // La base au sol.
+    if min_y.is_finite() {
+        for t in &mut tris {
+            t.v0[1] -= min_y;
+            t.v1[1] -= min_y;
+            t.v2[1] -= min_y;
+        }
+    }
+    Ok(tris)
+}

@@ -889,6 +889,58 @@ impl RayTracer {
             }
         };
 
+        // La RUINE INDUSTRIELLE (Megascans, assets/buildings) : un
+        // maillage glTF statique + ses cartes Base/Normal/ORM. Les
+        // textures rejoignent le tableau commun ; l'ORM ne livre que sa
+        // rugosité (canal G) répliquée en niveaux de gris — le format
+        // que le shader lit déjà pour le mur de briques.
+        let building = {
+            let dir = format!("{root}buildings/industrial_brickruin");
+            let mut tex = |file: &str, gray_from_g: bool| -> f32 {
+                match image::open(format!("{dir}/Textures/{file}")) {
+                    Ok(img) => {
+                        let mut rgba = img.to_rgba8();
+                        if gray_from_g {
+                            for px in rgba.pixels_mut() {
+                                let g = px.0[1];
+                                px.0 = [g, g, g, 255];
+                            }
+                        }
+                        let resized = image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        layers.push(resized.into_raw());
+                        layers.len() as f32
+                    }
+                    Err(_) => {
+                        log::warn!("buildings : {file} absente");
+                        0.0
+                    }
+                }
+            };
+            let base = tex("T_vdcjcfx_2k_B.png", false);
+            let normal = tex("T_vdcjcfx_2k_N.png", false);
+            let rough = tex("T_vdcjcfx_2k_ORM.png", true);
+            match crate::mesh::load_gltf_static(
+                &format!("{dir}/SM_vdcjcfx_tier_2.gltf"),
+                base,
+                normal,
+                rough,
+            ) {
+                Ok(tris) => {
+                    log::info!("ruine industrielle : {} triangles", tris.len());
+                    tris
+                }
+                Err(err) => {
+                    log::warn!("ruine industrielle non chargée : {err:#}");
+                    Vec::new()
+                }
+            }
+        };
+
         // LE personnage : une seule instance, posée à son point
         // d'apparition — le contrôleur du viewer la déplacera. (La horde
         // de silhouettes a vécu ; les oracles d'instanciation gardent de
@@ -903,8 +955,9 @@ impl RayTracer {
 
         // Le générateur de monde : la ruine se déplace UNE fois ici, les
         // chunks viendront à la demande (update_residency, dans render).
-        let loader =
-            crate::world::ChunkLoader::new(crate::world::World::new(brick, &brick_height));
+        let mut world = crate::world::World::new(brick, &brick_height);
+        world.set_building(building);
+        let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
         // [statique | espèces locales], où la horde ne coûte qu'une fois

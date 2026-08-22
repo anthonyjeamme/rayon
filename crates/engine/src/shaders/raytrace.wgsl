@@ -781,8 +781,18 @@ fn hw_tri_index(custom: u32, primitive: u32) -> u32 {
 // Ce point du triangle est-il un TROU de découpe alpha ? Lecture du canal
 // alpha de la texture de base, aux UV de l'impact. Ne coûte que sur les
 // triangles marqués — le décor et la peau répondent sans toucher la texture.
+// Un impact que le rayon d'OMBRE doit enjamber : trou de découpe alpha,
+// ou surface TRANSMISSIVE (verre, eau) — les « ombres transparentes »
+// de production. Physiquement le verre dévie et atténue la lumière ;
+// l'ignorer est le compromis standard, sinon tout ce qui vit sous
+// l'eau ne reçoit AUCUNE lumière directe (vu au bac : les pieds du
+// personnage invisibles, le fond noir perdait contre 7 % de reflet
+// de ciel).
 fn masked_transparent(index: u32, bu: f32, bv: f32) -> bool {
     let tri = triangles[index];
+    if tri.transmission > 0.5 {
+        return true;
+    }
     if tri.alpha_mask < 0.5 || tri.textured < 0.5 {
         return false;
     }
