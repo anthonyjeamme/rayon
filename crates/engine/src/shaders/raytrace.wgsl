@@ -690,6 +690,11 @@ struct Hit {
     // il vaut -2 en voie matérielle. Les vues de diagnostic en ont besoin
     // pour retrouver la géométrie touchée.
     prim_id: i32,
+    // Le GROUPE de maillage touché : la base d'attributs de l'instance
+    // TLAS (voie matérielle) — un niveau de terrain posé, un bouquet,
+    // les props d'un chunk, une espèce. Les voies logicielles, cuites,
+    // n'ont pas de groupes : repli sur l'index du triangle.
+    group: u32,
     bu: f32,
     bv: f32,
     // Où ce point de surface était à la frame PRÉCÉDENTE (espace monde).
@@ -891,6 +896,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.t = hit.t;
             best.tri = -2; // déjà résolu
             best.prim_id = i32(index);
+            best.group = custom >> 1u;
             best.bu = bu;
             best.bv = bv;
             best.normal = n;
@@ -977,6 +983,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     // attributs complets. Ici tout est en espace monde (scène cuite).
     if best.tri >= 0 {
         best.prim_id = best.tri;
+        best.group = u32(best.tri);
         let tri = triangles[u32(best.tri)];
         let w0 = 1.0 - best.bu - best.bv;
         best.normal = normalize(tri.n0 * w0 + tri.n1 * best.bu + tri.n2 * best.bv);
@@ -2257,15 +2264,17 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
             let x = (log2(max(area, 1e-9)) + 20.0) / 20.0;
             return heat(1.0 - x) * shade;
         }
-        // 3 — les GROUPES de triangles. Aujourd'hui un triangle = un
-        // groupe ; le jour où l'on regroupera les triangles en amas pour
-        // un LOD à la Nanite, il suffira de hacher l'identifiant d'amas
-        // au lieu de celui du triangle pour voir les amas eux-mêmes.
+        // 3 — les GROUPES de maillage : une couleur par instance posée
+        // par le TLAS — chaque niveau de terrain élu, chaque bouquet
+        // d'herbe, les props d'un chunk, le personnage. Quand un chunk
+        // change de niveau de détail, sa couleur SAUTE : le choix par
+        // frame se voit à l'œil. (Voies logicielles, cuites : repli sur
+        // une couleur par triangle.)
         case 3u: {
             if hit.prim_id < 0 {
                 return vec3f(0.1);
             }
-            return hash_color(u32(hit.prim_id)) * shade;
+            return hash_color(hit.group) * shade;
         }
         case 4u: { return n * 0.5 + 0.5; }
         case 5u: {

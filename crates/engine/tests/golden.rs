@@ -1083,6 +1083,31 @@ fn dump_montagnes() {
             ..Camera::default_orbit()
         },
     );
+    // La vue des GROUPES sur le même paysage : une couleur par
+    // instance TLAS — les paliers de LOD du terrain se lisent d'un
+    // coup d'œil (chaque chunk change de couleur avec son niveau).
+    let pixels = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &Camera {
+            eye: glam::Vec3::new(0.6, 3.0, 10.0),
+            target: glam::Vec3::new(-8.0, 6.0, -46.0),
+            ..Camera::default_orbit()
+        },
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            debug_view: Some(engine::raytracer::DebugView::Clusters),
+            ..Default::default()
+        },
+    )
+    .expect("rendu groupes");
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+        .unwrap()
+        .save(dir.join("montagnes-groupes.png"))
+        .unwrap();
 }
 
 #[test]
