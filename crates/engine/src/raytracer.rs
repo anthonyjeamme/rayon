@@ -569,16 +569,30 @@ struct TerrainLodGpu {
     tri_count: usize,
 }
 
-/// La ruine industrielle : l'unique instance du bâtiment (position et
-/// orientation historiques, face au spawn).
-fn building_transform() -> glam::Mat4 {
-    glam::Mat4::from_translation(Vec3::new(3.0, -1.0, -6.5))
-        * glam::Mat4::from_rotation_y(0.35)
+/// Les MURS : les poses des instances du bâtiment — (x, z, cap), le
+/// pied recalé sur le terrain. Plusieurs exemplaires : chacun élit SON
+/// niveau de détail par sa propre distance, et la mixité se voit.
+fn building_transforms() -> Vec<glam::Mat4> {
+    [
+        (3.0f32, -6.5f32, 0.35f32), // l'historique, face au spawn
+        (-16.0, 9.0, 1.2),
+        (22.0, 14.0, 2.4),
+        (-24.0, -18.0, 4.0),
+        (14.0, -30.0, 5.5),
+        (38.0, -44.0, 0.9), // sur les pentes : le niveau lointain
+    ]
+    .into_iter()
+    .map(|(x, z, yaw)| {
+        let y = -1.0 + crate::world::terrain_height(x, z);
+        glam::Mat4::from_translation(Vec3::new(x, y, z)) * glam::Mat4::from_rotation_y(yaw)
+    })
+    .collect()
 }
 
-/// Le niveau du bâtiment, par distance à son pied.
-fn building_lod_for(eye: Vec3) -> usize {
-    let d = ((eye.x - 3.0).powi(2) + (eye.z + 6.5).powi(2)).sqrt();
+/// Le niveau d'un bâtiment, par distance à son pied.
+fn building_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
+    let p = m.w_axis;
+    let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
     if d < 20.0 {
         0
     } else if d < 45.0 {
@@ -736,9 +750,18 @@ pub struct RayTracer {
     /// instanciées par le TLAS dans chaque chunk résident.
     flora_slots: Vec<FloraGpu>,
     /// Le BÂTIMENT en trois niveaux (plein, décimé 12 cm, décimé
-    /// 30 cm) — une instance unique, le niveau choisi par distance
-    /// chaque frame, comme le terrain. Vide si l'asset manque.
+    /// 30 cm) — chaque instance élit son niveau par distance, chaque
+    /// frame. Vide si l'asset manque.
     building_slots: Vec<FloraGpu>,
+    /// Les poses des murs (figées à la création).
+    building_instances: Vec<glam::Mat4>,
+    /// L'HORIZON : les tuiles de terrain lointain (clipmap statique,
+    /// espace monde). Posées seulement en résidence pleine (< 0) —
+    /// jamais dans les tests.
+    far_terrain: Vec<FloraGpu>,
+    /// La base d'attributs de chaque tuile d'horizon dans static_region
+    /// (vide tant que l'assemblage ne les a pas incluses).
+    far_bases: Vec<usize>,
     /// La fin de la région [chunks | flore] du TLAS : le terrain puis
     /// les personnages commencent là (réécrits chaque frame).
     tlas_flora_end: usize,
@@ -1468,6 +1491,66 @@ impl RayTracer {
             })
             .collect();
 
+        // L'HORIZON : le terrain au-delà de la démo, en trois COQUILLES
+        // de tuiles de plus en plus grandes et grossières — la clipmap
+        // STATIQUE d'un monde dont le joueur habite le centre. Grilles
+        // alignées entre coquilles (384 = 8×48 = 2×192, 1536 = 8×192 =
+        // 2×768) : aucune superposition entre elles ; seul un liseré de
+        // 6 m chevauche les chunks de la démo (48→54 m), où les deux
+        // maillages suivent la même fonction d'altitude à quelques
+        // centimètres près. En espace MONDE (bit local 0), un BLAS par
+        // tuile, posées une fois pour toutes — et JAMAIS dans les tests
+        // (résidence ≥ 0) : le brute force n'y survivrait pas.
+        let far_terrain: Vec<FloraGpu> = {
+            let shells: [(f32, usize, i32, i32); 3] = [
+                (48.0, 24, 1, 8),   // 96→384 m, cellules 2 m
+                (192.0, 24, 2, 8),  // 384→1536 m, cellules 8 m
+                (768.0, 16, 2, 4),  // 1536→3072 m, cellules 48 m
+            ];
+            let mut tiles = Vec::new();
+            for (size, cells, hole, outer) in shells {
+                for tz in -outer..outer {
+                    for tx in -outer..outer {
+                        if tx >= -hole && tx < hole && tz >= -hole && tz < hole {
+                            continue; // couvert par la coquille plus fine
+                        }
+                        let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
+                        let mut tris = crate::world::terrain_patch(origin, size, cells);
+                        crate::mesh::cluster_reorder(&mut tris);
+                        let tri_count = tris.len();
+                        let (vb, ib, sz, blas) =
+                            make_blas("BLAS horizon", tri_count.max(1), false);
+                        let flat: Vec<[f32; 3]> =
+                            tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                        if !flat.is_empty() {
+                            queue.write_buffer(&vb, 0, bytemuck::cast_slice(&flat));
+                        }
+                        tiles.push(FloraGpu {
+                            tris,
+                            _vertex_buffer: vb,
+                            _index_buffer: ib,
+                            size: sz,
+                            blas,
+                            tri_count,
+                        });
+                    }
+                }
+            }
+            log::info!(
+                "horizon : {} tuiles, {} triangles",
+                tiles.len(),
+                tiles.iter().map(|t| t.tri_count).sum::<usize>()
+            );
+            tiles
+        };
+        // NOTE : la première coquille commence à 96 m (trou 1×48 aligné
+        // sur sa grille = ±48) alors que la démo s'arrête à 54 m — le
+        // trou 1 laisse [48, 96] à couvrir par elle-même : tuiles de
+        // -8..8 avec trou -1..1, donc couverture dès ±48. Exact.
+
+        // Les MURS : leurs poses, figées à la création.
+        let building_instances = building_transforms();
+
         // Le TLAS : chunks résidents + horde, remplis par
         // update_residency (le décor N'EXISTE PAS encore à la création).
         let tlas = device.create_tlas(&wgpu::CreateTlasDescriptor {
@@ -1501,9 +1584,9 @@ impl RayTracer {
                         },
                     ]),
                 })
-                // La flore et le bâtiment : sommets LOCAUX déjà montés,
-                // BLAS construits ici une fois pour toutes.
-                .chain(flora_slots.iter().chain(building_slots.iter()).map(|f| wgpu::BlasBuildEntry {
+                // La flore, le bâtiment et l'horizon : sommets déjà
+                // montés, BLAS construits ici une fois pour toutes.
+                .chain(flora_slots.iter().chain(building_slots.iter()).chain(far_terrain.iter()).map(|f| wgpu::BlasBuildEntry {
                     blas: &f.blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
                         wgpu::BlasTriangleGeometry {
@@ -2050,6 +2133,9 @@ impl RayTracer {
             slots,
             flora_slots,
             building_slots,
+            building_instances,
+            far_terrain,
+            far_bases: Vec::new(),
             tlas_flora_end: 0,
             chunk_regions: Vec::new(),
             instances_prev: instances.clone(),
@@ -2502,6 +2588,16 @@ impl RayTracer {
             self.chunk_regions.push((key, props_start..props_end, lod_ranges));
             lights.extend_from_slice(&slot.chunk.lights);
         }
+        // L'HORIZON — en résidence PLEINE seulement (les tests, à
+        // résidence réduite, ne le voient jamais : le brute force paie
+        // chaque triangle par rayon). Ses attributs suivent les chunks.
+        self.far_bases.clear();
+        if self.resident_radius < 0 {
+            for t in &self.far_terrain {
+                self.far_bases.push(self.static_region.len());
+                self.static_region.extend_from_slice(&t.tris);
+            }
+        }
         assert!(
             lights.len() <= LIGHT_CAPACITY,
             "trop de lampes résidentes ({})",
@@ -2526,6 +2622,8 @@ impl RayTracer {
         let tlas = &mut self.tlas;
         let chunks_gpu = &self.chunks_gpu;
         let flora_slots = &self.flora_slots;
+        let far_slots = &self.far_terrain;
+        let far_bases = &self.far_bases;
         let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
         let mut idx = 0usize;
         for (base, key) in &bases {
@@ -2562,6 +2660,20 @@ impl RayTracer {
                 idx += 1;
             }
         }
+        // L'horizon : posé une fois, il ne bouge jamais (far_bases est
+        // vide en résidence réduite — le zip ne produit alors rien).
+        for (t, base) in far_slots.iter().zip(far_bases.iter()) {
+            if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &t.blas,
+                identity,
+                (*base as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
         self.tlas_flora_end = idx;
         self.refresh_tlas_instances(eye);
         self.resident = ready;
@@ -2592,22 +2704,26 @@ impl RayTracer {
         // Le BÂTIMENT : une instance, le niveau que la distance élit —
         // la même mécanique que le terrain, sur un maillage quelconque.
         if !building_slots.is_empty() {
-            let lod = building_lod_for(eye);
-            // `species_base` a fini sa course à static + espèces : la
-            // région du bâtiment commence après la flore.
-            let mut base = species_base + flora_total;
-            for f in building_slots.iter().take(lod) {
-                base += f.tri_count;
-            }
-            let t = &building_slots[lod];
-            if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
-                tlas[idx] = Some(wgpu::TlasInstance::new(
-                    &t.blas,
-                    to_rows_4x3(&building_transform()),
-                    ((base as u32) << 1) | 1,
-                    0xFF,
-                ));
-                idx += 1;
+            for m in &self.building_instances {
+                // Chaque mur élit SON niveau — deux murs dans la même
+                // vue peuvent différer : c'est la mixité voulue.
+                let lod = building_lod_for(eye, m);
+                // `species_base` a fini sa course à static + espèces :
+                // la région du bâtiment commence après la flore.
+                let mut base = species_base + flora_total;
+                for f in building_slots.iter().take(lod) {
+                    base += f.tri_count;
+                }
+                let t = &building_slots[lod];
+                if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
+                    tlas[idx] = Some(wgpu::TlasInstance::new(
+                        &t.blas,
+                        to_rows_4x3(m),
+                        ((base as u32) << 1) | 1,
+                        0xFF,
+                    ));
+                    idx += 1;
+                }
             }
         }
         // Le terrain : UN niveau par chunk, celui que la distance élit.
@@ -3221,26 +3337,35 @@ impl RayTracer {
                 };
                 bake_flora(&mut current);
                 bake_flora(&mut prev);
-                // Le BÂTIMENT, cuit au niveau que la voie matérielle
-                // pose (même œil) — l'oracle juge aussi cette sélection.
+                // Les MURS, cuits chacun au niveau que la voie
+                // matérielle pose (même œil) — l'oracle juge aussi
+                // cette sélection, mur par mur.
                 if !self.building_slots.is_empty() {
-                    let m = building_transform();
-                    let rot = glam::Mat3::from_mat4(m);
-                    let lod = building_lod_for(camera.eye);
-                    let bake_building = |out: &mut Vec<Triangle>| {
-                        for t in &self.building_slots[lod].tris {
-                            let mut w = *t;
-                            w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
-                            w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
-                            w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
-                            w.n0 = (rot * Vec3::from(t.n0)).to_array();
-                            w.n1 = (rot * Vec3::from(t.n1)).to_array();
-                            w.n2 = (rot * Vec3::from(t.n2)).to_array();
-                            out.push(w);
-                        }
-                    };
-                    bake_building(&mut current);
-                    bake_building(&mut prev);
+                    for m in &self.building_instances {
+                        let rot = glam::Mat3::from_mat4(*m);
+                        let lod = building_lod_for(camera.eye, m);
+                        let bake_building = |out: &mut Vec<Triangle>| {
+                            for t in &self.building_slots[lod].tris {
+                                let mut w = *t;
+                                w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                                w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                                w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                                out.push(w);
+                            }
+                        };
+                        bake_building(&mut current);
+                        bake_building(&mut prev);
+                    }
+                }
+                // L'horizon, en résidence pleine (aucun test n'y va).
+                if self.resident_radius < 0 {
+                    for t in &self.far_terrain {
+                        current.extend_from_slice(&t.tris);
+                        prev.extend_from_slice(&t.tris);
+                    }
                 }
                 self.current_triangles = current;
                 self.prev_triangles = prev;

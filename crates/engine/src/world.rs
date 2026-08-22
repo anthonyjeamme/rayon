@@ -132,8 +132,8 @@ fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
 /// y est exacte. Entre résolutions différentes, les JUPES (un rideau
 /// vertical d'un mètre sous chaque bord) masquent les fissures en T —
 /// le vieux remède des terrains à LOD, honnête et robuste.
-fn terrain_patch(origin: Vec3, cells: usize) -> Vec<Triangle> {
-    let step = CHUNK_SIZE / cells as f32;
+pub fn terrain_patch(origin: Vec3, size: f32, cells: usize) -> Vec<Triangle> {
+    let step = size / cells as f32;
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
         let dx = terrain_height(x + e, z) - terrain_height(x - e, z);
@@ -164,8 +164,10 @@ fn terrain_patch(origin: Vec3, cells: usize) -> Vec<Triangle> {
         if n.y < 0.78 {
             c = roche;
         }
-        if h > 10.0 {
-            let s = ((h - 10.0) / 3.0).clamp(0.0, 1.0);
+        // La neige aux SOMMETS seulement : les chaînes de l'horizon
+        // culminent vers 90 m — une ligne à 10 m blanchissait tout.
+        if h > 26.0 {
+            let s = ((h - 26.0) / 12.0).clamp(0.0, 1.0);
             for (ci, ni) in c.iter_mut().zip(neige) {
                 *ci += (ni - *ci) * s;
             }
@@ -201,11 +203,14 @@ fn terrain_patch(origin: Vec3, cells: usize) -> Vec<Triangle> {
             }
         }
     }
-    // Les jupes : chaque arête de bord descend d'un mètre.
+    // Les jupes : chaque arête de bord descend — d'autant plus profond
+    // que les cellules sont grandes (l'écart possible entre voisins de
+    // résolutions différentes grandit avec la taille de cellule).
+    let depth = (step * 1.5).max(1.0);
     let roche = [0.30, 0.28, 0.26];
     let mut skirt = |a: Vec3, b: Vec3| {
-        let a2 = a - Vec3::new(0.0, 1.0, 0.0);
-        let b2 = b - Vec3::new(0.0, 1.0, 0.0);
+        let a2 = a - Vec3::new(0.0, depth, 0.0);
+        let b2 = b - Vec3::new(0.0, depth, 0.0);
         out.push(Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92));
         out.push(Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92));
     };
@@ -260,7 +265,21 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     let flat_fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
     let m = ((r - 24.0) / 26.0).clamp(0.0, 1.0);
     let m2 = m * m;
-    gentle * (0.15 + 3.2 * m2) * flat_fade + ridge * 17.0 * m2
+    let near = gentle * (0.15 + 3.2 * m2) * flat_fade + ridge * 17.0 * m2;
+    // L'OPENWORLD : au-delà de l'anneau de la démo (dont la formule ne
+    // bouge PAS d'un bit — les références des tests vivent dessous),
+    // les GRANDES chaînes : crêtes ridged à basse fréquence, jusqu'à
+    // ~90 m d'amplitude, à perte de vue. Le fondu sur 300 m évite toute
+    // marche au raccord.
+    let far_w = ((r - 54.0) / 300.0).clamp(0.0, 1.0);
+    if far_w <= 0.0 {
+        return near;
+    }
+    let n2 = fbm(x * 0.0045, z * 0.0045, 920, 5) * 2.0 - 1.0;
+    let big_ridge = (1.0 - n2.abs()).powi(2);
+    let rolling = (fbm(x * 0.012, z * 0.012, 930, 3) - 0.5) * 2.0;
+    let far = big_ridge * 90.0 + rolling * 12.0 + 6.0;
+    near * (1.0 - far_w) + far * far_w
 }
 
 impl World {
@@ -382,9 +401,9 @@ impl World {
         // d'altitude : entre chunks de même niveau la couture est
         // exacte, entre niveaux les jupes couvrent.
         let terrain_lods = [
-            terrain_patch(origin, 48),
-            terrain_patch(origin, 16),
-            terrain_patch(origin, 8),
+            terrain_patch(origin, CHUNK_SIZE, 48),
+            terrain_patch(origin, CHUNK_SIZE, 16),
+            terrain_patch(origin, CHUNK_SIZE, 8),
         ];
         let playfield = ring <= 1;
 
