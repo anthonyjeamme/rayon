@@ -161,6 +161,73 @@ pub fn load_gltf_static(
     Ok(tris)
 }
 
+/// Ré-ordonne les triangles en AMAS SPATIAUX de 128 (coupe médiane
+/// récursive sur les centroïdes, le long de l'axe le plus étendu) :
+/// 128 triangles consécutifs du buffer = un meshlet compact — l'unité
+/// des groupes de maillage, et de la future hiérarchie de LOD. La vue
+/// « groupes » colore par tranche de 128 : sans cet ordre, elle
+/// montrerait l'ordre du fichier.
+pub fn cluster_reorder(tris: &mut [crate::raytracer::Triangle]) {
+    fn centroid(t: &crate::raytracer::Triangle) -> [f32; 3] {
+        std::array::from_fn(|k| (t.v0[k] + t.v1[k] + t.v2[k]) / 3.0)
+    }
+    fn split(tris: &mut [crate::raytracer::Triangle]) {
+        if tris.len() <= 128 {
+            return;
+        }
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for t in tris.iter() {
+            let c = centroid(t);
+            for k in 0..3 {
+                lo[k] = lo[k].min(c[k]);
+                hi[k] = hi[k].max(c[k]);
+            }
+        }
+        let axis = (0..3)
+            .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+            .unwrap();
+        // Couper sur un MULTIPLE de 128 : chaque feuille finit pleine
+        // (sauf la dernière), les amas restent alignés sur leur tranche.
+        let mid = (tris.len() / 2).next_multiple_of(128).min(tris.len() - 1);
+        tris.select_nth_unstable_by(mid, |a, b| {
+            centroid(a)[axis].total_cmp(&centroid(b)[axis])
+        });
+        let (left, right) = tris.split_at_mut(mid);
+        split(left);
+        split(right);
+    }
+    split(tris);
+}
+
+/// DÉCIMATION par grille de sommets : chaque sommet est aimanté au
+/// centre de sa cellule, les triangles devenus dégénérés (deux coins
+/// dans la même cellule) disparaissent. Grossier mais robuste — le
+/// niveau lointain d'un maillage quelconque, sans topologie à gérer.
+/// Les UV et normales du représentant survivent : de loin, ça suffit.
+pub fn decimate_grid(
+    tris: &[crate::raytracer::Triangle],
+    cell: f32,
+) -> Vec<crate::raytracer::Triangle> {
+    let snap = |v: [f32; 3]| -> [i32; 3] {
+        std::array::from_fn(|k| (v[k] / cell).round() as i32)
+    };
+    let center = |c: [i32; 3]| -> [f32; 3] { std::array::from_fn(|k| c[k] as f32 * cell) };
+    let mut out = Vec::new();
+    for t in tris {
+        let (a, b, c) = (snap(t.v0), snap(t.v1), snap(t.v2));
+        if a == b || b == c || a == c {
+            continue;
+        }
+        let mut w = *t;
+        w.v0 = center(a);
+        w.v1 = center(b);
+        w.v2 = center(c);
+        out.push(w);
+    }
+    out
+}
+
 /// Charge les VARIANTES d'un glTF de végétation Megascans : un jeu de
 /// triangles par mesh dont le nom finit par `suffix` (p. ex. « _LOD2 » —
 /// les bouquets d'herbe portent 8 variantes × 4 niveaux de détail).

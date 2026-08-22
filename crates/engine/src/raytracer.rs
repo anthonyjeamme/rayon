@@ -569,6 +569,25 @@ struct TerrainLodGpu {
     tri_count: usize,
 }
 
+/// La ruine industrielle : l'unique instance du bâtiment (position et
+/// orientation historiques, face au spawn).
+fn building_transform() -> glam::Mat4 {
+    glam::Mat4::from_translation(Vec3::new(3.0, -1.0, -6.5))
+        * glam::Mat4::from_rotation_y(0.35)
+}
+
+/// Le niveau du bâtiment, par distance à son pied.
+fn building_lod_for(eye: Vec3) -> usize {
+    let d = ((eye.x - 3.0).powi(2) + (eye.z + 6.5).powi(2)).sqrt();
+    if d < 20.0 {
+        0
+    } else if d < 45.0 {
+        1
+    } else {
+        2
+    }
+}
+
 /// Quel niveau de terrain pour ce chunk, vu de cet œil ? Des paliers
 /// nets — le BLAS étant préconstruit, le swap est gratuit ; le petit
 /// « pop » à la frontière est couvert par les jupes et la distance.
@@ -716,6 +735,10 @@ pub struct RayTracer {
     /// Les variantes de FLORE : maillage local + BLAS partagé chacune —
     /// instanciées par le TLAS dans chaque chunk résident.
     flora_slots: Vec<FloraGpu>,
+    /// Le BÂTIMENT en trois niveaux (plein, décimé 12 cm, décimé
+    /// 30 cm) — une instance unique, le niveau choisi par distance
+    /// chaque frame, comme le terrain. Vide si l'asset manque.
+    building_slots: Vec<FloraGpu>,
     /// La fin de la région [chunks | flore] du TLAS : le terrain puis
     /// les personnages commencent là (réécrits chaque frame).
     tlas_flora_end: usize,
@@ -1135,10 +1158,10 @@ impl RayTracer {
         // Le générateur de monde : la ruine se déplace UNE fois ici, les
         // chunks viendront à la demande (update_residency, dans render).
         let mut world = crate::world::World::new(brick, &brick_height);
-        world.set_building(building);
         // Le monde ne sème que des matrices : les maillages de flore
         // restent ici (BLAS partagés, attributs du groupé, cuisson des
-        // oracles).
+        // oracles). Le BÂTIMENT aussi a quitté le monde : c'est une
+        // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
@@ -1374,6 +1397,28 @@ impl RayTracer {
             })
             .collect();
 
+        // Le BÂTIMENT en trois NIVEAUX : le plein (amas de 128 par coupe
+        // médiane), puis deux décimations par grille de sommets (12 et
+        // 30 cm) — le pack n'en livre qu'un, on fabrique les autres.
+        // Chacun son BLAS ; la distance choisira, comme pour le terrain.
+        let building_lods: Vec<Vec<Triangle>> = if building.is_empty() {
+            Vec::new()
+        } else {
+            let mut l0 = building;
+            crate::mesh::cluster_reorder(&mut l0);
+            let mut l1 = crate::mesh::decimate_grid(&l0, 0.12);
+            crate::mesh::cluster_reorder(&mut l1);
+            let mut l2 = crate::mesh::decimate_grid(&l0, 0.30);
+            crate::mesh::cluster_reorder(&mut l2);
+            log::info!(
+                "ruine industrielle en niveaux : {} / {} / {} triangles",
+                l0.len(),
+                l1.len(),
+                l2.len()
+            );
+            vec![l0, l1, l2]
+        };
+
         // Un BLAS par VARIANTE de flore, construit UNE fois : le TLAS
         // en posera des centaines d'instances — l'herbe ne se cuit plus
         // dans les chunks, elle ne coûte qu'une matrice par bouquet.
@@ -1383,6 +1428,30 @@ impl RayTracer {
                 let tri_count = tris.len();
                 let (vertex_buffer, index_buffer, size, blas) =
                     make_blas("BLAS flore", tri_count.max(1), false);
+                let flat: Vec<[f32; 3]> =
+                    tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                if !flat.is_empty() {
+                    queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
+                }
+                FloraGpu {
+                    tris,
+                    _vertex_buffer: vertex_buffer,
+                    _index_buffer: index_buffer,
+                    size,
+                    blas,
+                    tri_count,
+                }
+            })
+            .collect();
+
+        // Les trois niveaux du bâtiment, le même moule que la flore :
+        // maillage local + BLAS partagé.
+        let building_slots: Vec<FloraGpu> = building_lods
+            .into_iter()
+            .map(|tris| {
+                let tri_count = tris.len();
+                let (vertex_buffer, index_buffer, size, blas) =
+                    make_blas("BLAS bâtiment", tri_count.max(1), false);
                 let flat: Vec<[f32; 3]> =
                     tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
                 if !flat.is_empty() {
@@ -1432,9 +1501,9 @@ impl RayTracer {
                         },
                     ]),
                 })
-                // La flore : ses sommets LOCAUX sont déjà montés, son
-                // BLAS se construit ici une fois pour toutes.
-                .chain(flora_slots.iter().map(|f| wgpu::BlasBuildEntry {
+                // La flore et le bâtiment : sommets LOCAUX déjà montés,
+                // BLAS construits ici une fois pour toutes.
+                .chain(flora_slots.iter().chain(building_slots.iter()).map(|f| wgpu::BlasBuildEntry {
                     blas: &f.blas,
                     geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
                         wgpu::BlasTriangleGeometry {
@@ -1980,6 +2049,7 @@ impl RayTracer {
             static_region: Vec::new(),
             slots,
             flora_slots,
+            building_slots,
             tlas_flora_end: 0,
             chunk_regions: Vec::new(),
             instances_prev: instances.clone(),
@@ -2513,10 +2583,33 @@ impl RayTracer {
                 b
             })
             .collect();
+        let flora_total: usize = self.flora_slots.iter().map(|f| f.tri_count).sum();
         let chunk_regions = &self.chunk_regions;
         let chunks_gpu = &self.chunks_gpu;
+        let building_slots = &self.building_slots;
         let tlas = &mut self.tlas;
         let mut idx = self.tlas_flora_end;
+        // Le BÂTIMENT : une instance, le niveau que la distance élit —
+        // la même mécanique que le terrain, sur un maillage quelconque.
+        if !building_slots.is_empty() {
+            let lod = building_lod_for(eye);
+            // `species_base` a fini sa course à static + espèces : la
+            // région du bâtiment commence après la flore.
+            let mut base = species_base + flora_total;
+            for f in building_slots.iter().take(lod) {
+                base += f.tri_count;
+            }
+            let t = &building_slots[lod];
+            if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
+                tlas[idx] = Some(wgpu::TlasInstance::new(
+                    &t.blas,
+                    to_rows_4x3(&building_transform()),
+                    ((base as u32) << 1) | 1,
+                    0xFF,
+                ));
+                idx += 1;
+            }
+        }
         // Le terrain : UN niveau par chunk, celui que la distance élit.
         // Le swap est gratuit (BLAS préconstruits, attributs déjà
         // montés) — c'est toute l'architecture : choisir, pas refaire.
@@ -2955,7 +3048,9 @@ impl RayTracer {
                     self.slots.iter().map(|s| s.tri_count).sum();
                 let flora_total: usize =
                     self.flora_slots.iter().map(|f| f.tri_count).sum();
-                let total = static_len + species_total + flora_total;
+                let building_total: usize =
+                    self.building_slots.iter().map(|f| f.tri_count).sum();
+                let total = static_len + species_total + flora_total + building_total;
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
@@ -2973,11 +3068,11 @@ impl RayTracer {
                         0,
                         bytemuck::cast_slice(&self.static_region),
                     );
-                    // Les attributs de la FLORE, en local, après la
-                    // région des espèces — immobiles eux aussi.
+                    // Les attributs de la FLORE puis du BÂTIMENT, en
+                    // local, après la région des espèces — immobiles.
                     let mut off =
                         ((static_len + species_total) * std::mem::size_of::<Triangle>()) as u64;
-                    for f in &self.flora_slots {
+                    for f in self.flora_slots.iter().chain(self.building_slots.iter()) {
                         if f.tri_count > 0 {
                             queue.write_buffer(
                                 &self.triangle_buffer,
@@ -3126,6 +3221,27 @@ impl RayTracer {
                 };
                 bake_flora(&mut current);
                 bake_flora(&mut prev);
+                // Le BÂTIMENT, cuit au niveau que la voie matérielle
+                // pose (même œil) — l'oracle juge aussi cette sélection.
+                if !self.building_slots.is_empty() {
+                    let m = building_transform();
+                    let rot = glam::Mat3::from_mat4(m);
+                    let lod = building_lod_for(camera.eye);
+                    let bake_building = |out: &mut Vec<Triangle>| {
+                        for t in &self.building_slots[lod].tris {
+                            let mut w = *t;
+                            w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                            w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                            w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                            w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                            w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                            w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                            out.push(w);
+                        }
+                    };
+                    bake_building(&mut current);
+                    bake_building(&mut prev);
+                }
                 self.current_triangles = current;
                 self.prev_triangles = prev;
 
