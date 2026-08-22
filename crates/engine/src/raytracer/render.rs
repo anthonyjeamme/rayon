@@ -241,8 +241,14 @@ impl RayTracer {
                     self.building_slots.iter().map(|f| f.tri_count).sum();
                 let tree_total: usize =
                     self.tree_slots.iter().map(|f| f.tri_count).sum();
-                let total =
-                    static_len + species_total + flora_total + building_total + tree_total;
+                let scene_total: usize =
+                    self.scene_slot.iter().map(|f| f.tri_count).sum();
+                let total = static_len
+                    + species_total
+                    + flora_total
+                    + building_total
+                    + tree_total
+                    + scene_total;
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
@@ -269,6 +275,7 @@ impl RayTracer {
                         .iter()
                         .chain(self.building_slots.iter())
                         .chain(self.tree_slots.iter())
+                        .chain(self.scene_slot.iter())
                     {
                         if f.tri_count > 0 {
                             queue.write_buffer(
@@ -463,6 +470,23 @@ impl RayTracer {
                     for t in &self.far_terrain {
                         current.extend_from_slice(&t.tris);
                         prev.extend_from_slice(&t.tris);
+                    }
+                    // La scène invitée, cuite à sa pose.
+                    if let Some(sc) = &self.scene_slot {
+                        let m = self.scene_instance;
+                        let rot = glam::Mat3::from_mat4(m);
+                        for out in [&mut current, &mut prev] {
+                            for t in &sc.tris {
+                                let mut w = *t;
+                                w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                                w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                                w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                                w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                                w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                                w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                                out.push(w);
+                            }
+                        }
                     }
                 }
                 self.current_triangles = current;

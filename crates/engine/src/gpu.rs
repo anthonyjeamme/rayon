@@ -180,6 +180,9 @@ fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
         // ce que la carte offre vraiment.
         max_storage_buffer_binding_size: adapter_limits.max_storage_buffer_binding_size,
         max_buffer_size: adapter_limits.max_buffer_size,
+        // Le tableau de textures : 256 couches par défaut — le Bistro
+        // en demande ~170 à lui seul, on prend ce que la carte offre.
+        max_texture_array_layers: adapter_limits.max_texture_array_layers,
         max_blas_geometry_count: adapter_limits.max_blas_geometry_count,
         max_blas_primitive_count: adapter_limits.max_blas_primitive_count,
         max_tlas_instance_count: adapter_limits.max_tlas_instance_count,

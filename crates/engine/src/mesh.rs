@@ -298,6 +298,145 @@ pub fn decimate_grid(
     out
 }
 
+/// Charge une SCÈNE glTF complète (le Bistro) : parcourt l'ARBRE des
+/// nœuds avec leurs transformations — ce que les chargeurs d'assets
+/// simples ignorent —, résout les matériaux (diffuse PBR ou
+/// SpecGloss, découpe alpha, transmission des vitres, glossiness) et
+/// charge LUI-MÊME les images référencées : `add_layer` monte chaque
+/// image dans le tableau commun et rend son numéro de couche.
+/// Rendu en espace LOCAL de la scène : l'appelant pose l'instance.
+pub fn load_gltf_scene(
+    path: &str,
+    add_layer: &mut dyn FnMut(image::RgbaImage) -> f32,
+) -> anyhow::Result<Vec<crate::raytracer::Triangle>> {
+    use anyhow::Context;
+    let doc = gltf::Gltf::open(path).with_context(|| format!("ouverture de {path}"))?;
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .to_path_buf();
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for buffer in doc.buffers() {
+        match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => {
+                buffers.push(std::fs::read(dir.join(uri)).with_context(|| format!("buffer {uri}"))?);
+            }
+            gltf::buffer::Source::Bin => {
+                buffers.push(doc.blob.clone().context("blob GLB absent")?);
+            }
+        }
+    }
+
+    // Chaque image ne se charge qu'UNE fois (mémoïse par index glTF).
+    let mut image_cache: std::collections::HashMap<usize, f32> = std::collections::HashMap::new();
+    let mut layer_of = |img: gltf::Image, add_layer: &mut dyn FnMut(image::RgbaImage) -> f32| -> f32 {
+        if let Some(&l) = image_cache.get(&img.index()) {
+            return l;
+        }
+        let layer = match img.source() {
+            gltf::image::Source::Uri { uri, .. } => match image::open(dir.join(uri)) {
+                Ok(i) => add_layer(i.to_rgba8()),
+                Err(err) => {
+                    log::warn!("scène : image {uri} illisible ({err}) — couche blanche");
+                    0.0
+                }
+            },
+            gltf::image::Source::View { .. } => 0.0,
+        };
+        image_cache.insert(img.index(), layer);
+        layer
+    };
+
+    let mut tris = Vec::new();
+    let scene = doc.scenes().next().context("scène absente")?;
+    let mut stack: Vec<(gltf::Node, glam::Mat4)> = scene
+        .nodes()
+        .map(|n| (n, glam::Mat4::IDENTITY))
+        .collect();
+    while let Some((node, parent)) = stack.pop() {
+        let m = parent * glam::Mat4::from_cols_array_2d(&node.transform().matrix());
+        for child in node.children() {
+            stack.push((child, m));
+        }
+        let Some(mesh) = node.mesh() else { continue };
+        // Les normales par la rotation seule : l'échelle uniforme se
+        // lave à la normalisation (comme partout ailleurs chez nous).
+        let rot = glam::Mat3::from_mat4(m);
+        for prim in mesh.primitives() {
+            let mat = prim.material();
+            let mut base_layer = 0.0f32;
+            let mut tint = [1.0f32; 3];
+            let mut roughness = 0.9f32;
+            if let Some(sg) = mat.pbr_specular_glossiness() {
+                let f = sg.diffuse_factor();
+                tint = [f[0], f[1], f[2]];
+                roughness = 1.0 - sg.glossiness_factor();
+                if let Some(info) = sg.diffuse_texture() {
+                    base_layer = layer_of(info.texture().source(), add_layer);
+                }
+            } else {
+                let pbr = mat.pbr_metallic_roughness();
+                let f = pbr.base_color_factor();
+                tint = [f[0], f[1], f[2]];
+                roughness = pbr.roughness_factor();
+                if let Some(info) = pbr.base_color_texture() {
+                    base_layer = layer_of(info.texture().source(), add_layer);
+                }
+            }
+            // Les VITRES : la transmission fait le verre, le Fresnel
+            // fait les reflets — c'est notre chemin de verre standard.
+            let glass = mat
+                .transmission()
+                .is_some_and(|t| t.transmission_factor() > 0.5);
+            // Découpes et voiles : la découpe alpha, opaque aux rayons
+            // d'ombre (le compromis sans OMM, comme notre feuillage).
+            let cutout = base_layer > 0.5
+                && !matches!(mat.alpha_mode(), gltf::material::AlphaMode::Opaque);
+
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|v| v.as_slice()));
+            let Some(pos_it) = reader.read_positions() else { continue };
+            let positions: Vec<[f32; 3]> = pos_it.collect();
+            let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                Some(it) => it.collect(),
+                None => vec![[0.0, 1.0, 0.0]; positions.len()],
+            };
+            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(it) => it.into_f32().collect(),
+                None => vec![[0.0, 0.0]; positions.len()],
+            };
+            let indices: Vec<u32> = match reader.read_indices() {
+                Some(it) => it.into_u32().collect(),
+                None => (0..positions.len() as u32).collect(),
+            };
+            for tri in indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let mut t = crate::raytracer::Triangle::smooth(
+                    m.transform_point3(positions[a].into()),
+                    m.transform_point3(positions[b].into()),
+                    m.transform_point3(positions[c].into()),
+                    (rot * glam::Vec3::from(normals[a])).normalize_or_zero(),
+                    (rot * glam::Vec3::from(normals[b])).normalize_or_zero(),
+                    (rot * glam::Vec3::from(normals[c])).normalize_or_zero(),
+                    tint,
+                    0.04,
+                )
+                .with_uvs(uvs[a], uvs[b], uvs[c])
+                .with_roughness(roughness.clamp(0.05, 1.0));
+                t.textured = base_layer;
+                if cutout {
+                    t.alpha_mask = 2.0;
+                }
+                if glass {
+                    t.transmission = 1.0;
+                    t.reflectivity = 0.04;
+                }
+                tris.push(t);
+            }
+        }
+    }
+    Ok(tris)
+}
+
 /// ÉCLAIRCIT un feuillage SANS le déformer : les triangles sont
 /// regroupés en ÎLOTS (composantes connexes par sommets partagés — une
 /// feuille et sa tige forment un îlot), et un îlot sur `keep_den`

@@ -32,6 +32,11 @@ pub const RESIDENT_RADIUS: i32 = 2;
 /// qu'on ne voie le bord du monde.
 pub const DEMO_RING: i32 = 4;
 
+/// Où la SCÈNE INVITÉE (RAYON_SCENE, le Bistro) se pose : au nord des
+/// plaines, dans une clairière aplanie par terrain_height — assez loin
+/// (r ≥ 230 m) pour que ni la démo ni les tests ne la voient jamais.
+pub const SCENE_POS: [f32; 3] = [0.0, -27.0, 300.0];
+
 /// Le BUNKER de la pièce noire : un chunk réservé qui ne contient
 /// qu'une boîte de pierre TOTALEMENT close. Dehors : plein soleil et
 /// ciel de jour (réglés par le test). Dedans : le noir absolu — chaque
@@ -307,7 +312,13 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
     let lift = ((r - 300.0) / 900.0).clamp(0.0, 1.0);
     let lift = lift * lift * (3.0 - 2.0 * lift);
     let far = big_ridge * 90.0 * lift + rolling * 10.0 - 26.0;
-    near * (1.0 - far_w) + far * far_w
+    let h = near * (1.0 - far_w) + far * far_w;
+    // La CLAIRIÈRE de la scène invitée : un disque aplani — le village
+    // apporte son propre sol. Son bord (r ≥ 230 m) ne touche jamais la
+    // formule de la démo.
+    let ds = ((x - SCENE_POS[0]).powi(2) + (z - SCENE_POS[2]).powi(2)).sqrt();
+    let w = 1.0 - ((ds - 78.0) / 40.0).clamp(0.0, 1.0);
+    h * (1.0 - w) + (SCENE_POS[1] + 1.0) * w
 }
 
 impl World {

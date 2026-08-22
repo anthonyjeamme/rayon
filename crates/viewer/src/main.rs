@@ -30,6 +30,18 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,engine=info"))
         .init();
 
+    // La SCÈNE INVITÉE : si le Bistro est sur le disque, le viewer
+    // l'active (RAYON_SCENE le pilote aussi à la main ; les tests, eux,
+    // ne posent jamais cette variable — leurs références n'en dépendent
+    // pas). Posé dans la clairière au nord des plaines (SCENE_POS).
+    if std::env::var("RAYON_SCENE").is_err() {
+        let bistro = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/bistro/bistro.gltf");
+        if std::path::Path::new(bistro).exists() {
+            std::env::set_var("RAYON_SCENE", "bistro");
+            log::info!("scène invitée : le Bistro (assets/bistro) — RAYON_SCENE= pour l'éteindre");
+        }
+    }
+
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let (w, h) = args

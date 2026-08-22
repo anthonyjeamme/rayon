@@ -21,6 +21,8 @@ pub(crate) struct Assets {
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
+    /// La scène invitée (RAYON_SCENE), déjà en espace scène.
+    pub(crate) scene: Vec<Triangle>,
     pub(crate) base_color_view: wgpu::TextureView,
     pub(crate) data_view: wgpu::TextureView,
     pub(crate) base_sampler: wgpu::Sampler,
@@ -85,20 +87,24 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // taille commune (contrainte d'un texture array — et 4096² ×
     // RGBA8 = 64 Mo la couche, 2048² en coûte 16). Chaque matériau
     // apprend ses couches, que ses triangles annonceront au shader.
-    const TEXTURE_DIM: u32 = 2048;
+    // En mode SCÈNE (le Bistro : ~140 couches à lui seul), tout le
+    // tableau descend à 1024² — 170 couches de 2048² ne tiennent pas
+    // en VRAM à côté de la géométrie.
+    let scene_path = std::env::var("RAYON_SCENE").ok().filter(|v| !v.is_empty());
+    let texture_dim: u32 = if scene_path.is_some() { 1024 } else { 2048 };
     let mut layers: Vec<Vec<u8>> = Vec::new();
     for m in models.iter_mut() {
         let mut image_layer: Vec<f32> = Vec::with_capacity(m.images.len());
         for (w, h, data) in &m.images {
             let img = image::RgbaImage::from_raw(*w, *h, data.clone())
                 .expect("image décodée incohérente");
-            let resized = if (*w, *h) == (TEXTURE_DIM, TEXTURE_DIM) {
+            let resized = if (*w, *h) == (texture_dim, texture_dim) {
                 img
             } else {
                 image::imageops::resize(
                     &img,
-                    TEXTURE_DIM,
-                    TEXTURE_DIM,
+                    texture_dim,
+                    texture_dim,
                     image::imageops::FilterType::Triangle,
                 )
             };
@@ -128,13 +134,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             Ok(img) => {
                 let rgba = img.to_rgba8();
                 let (w, h) = rgba.dimensions();
-                let resized = if (w, h) == (TEXTURE_DIM, TEXTURE_DIM) {
+                let resized = if (w, h) == (texture_dim, texture_dim) {
                     rgba
                 } else {
                     image::imageops::resize(
                         &rgba,
-                        TEXTURE_DIM,
-                        TEXTURE_DIM,
+                        texture_dim,
+                        texture_dim,
                         image::imageops::FilterType::Triangle,
                     )
                 };
@@ -199,8 +205,8 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                     }
                     let resized = image::imageops::resize(
                         &rgba,
-                        TEXTURE_DIM,
-                        TEXTURE_DIM,
+                        texture_dim,
+                        texture_dim,
                         image::imageops::FilterType::Triangle,
                     );
                     layers.push(resized.into_raw());
@@ -251,8 +257,8 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                     }
                     let resized = image::imageops::resize(
                         &rgba,
-                        TEXTURE_DIM,
-                        TEXTURE_DIM,
+                        texture_dim,
+                        texture_dim,
                         image::imageops::FilterType::Triangle,
                     );
                     layers.push(resized.into_raw());
@@ -324,13 +330,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             match image::open(format!("{dir}/{file}")) {
                 Ok(img) => {
                     let rgba = img.to_rgba8();
-                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                    let resized = if rgba.dimensions() == (texture_dim, texture_dim) {
                         rgba
                     } else {
                         image::imageops::resize(
                             &rgba,
-                            TEXTURE_DIM,
-                            TEXTURE_DIM,
+                            texture_dim,
+                            texture_dim,
                             image::imageops::FilterType::Triangle,
                         )
                     };
@@ -359,13 +365,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             match image::open(format!("{dir}/{file}")) {
                 Ok(img) => {
                     let rgba = img.to_rgba8();
-                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                    let resized = if rgba.dimensions() == (texture_dim, texture_dim) {
                         rgba
                     } else {
                         image::imageops::resize(
                             &rgba,
-                            TEXTURE_DIM,
-                            TEXTURE_DIM,
+                            texture_dim,
+                            texture_dim,
                             image::imageops::FilterType::Triangle,
                         )
                     };
@@ -397,13 +403,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             match image::open(format!("{dir}/Textures/{file}")) {
                 Ok(img) => {
                     let rgba = img.to_rgba8();
-                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                    let resized = if rgba.dimensions() == (texture_dim, texture_dim) {
                         rgba
                     } else {
                         image::imageops::resize(
                             &rgba,
-                            TEXTURE_DIM,
-                            TEXTURE_DIM,
+                            texture_dim,
+                            texture_dim,
                             image::imageops::FilterType::Triangle,
                         )
                     };
@@ -500,13 +506,57 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     };
 
 
+    // LA SCÈNE INVITÉE (le Bistro, ou tout .gltf) : RAYON_SCENE=bistro
+    // ou un chemin. Matériaux et images résolus par
+    // mesh::load_gltf_scene ; le raytracer la pose dans la clairière
+    // des plaines — résidence pleine seulement, jamais dans les tests.
+    let scene = match &scene_path {
+        None => Vec::new(),
+        Some(p) => {
+            let path = if p == "bistro" || p == "1" {
+                format!("{root}bistro/bistro.gltf")
+            } else {
+                p.clone()
+            };
+            let mut add = |img: image::RgbaImage| -> f32 {
+                let resized = if img.dimensions() == (texture_dim, texture_dim) {
+                    img
+                } else {
+                    image::imageops::resize(
+                        &img,
+                        texture_dim,
+                        texture_dim,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                layers.push(resized.into_raw());
+                layers.len() as f32
+            };
+            match crate::mesh::load_gltf_scene(&path, &mut add) {
+                Ok(mut tris) => {
+                    crate::mesh::cluster_reorder(&mut tris);
+                    log::info!(
+                        "scène {path} : {} triangles, {} couches au total",
+                        tris.len(),
+                        layers.len()
+                    );
+                    tris
+                }
+                Err(err) => {
+                    log::warn!("scène non chargée : {err:#}");
+                    Vec::new()
+                }
+            }
+        }
+    };
+
     // Le tableau de textures : une couche par image, toutes à la même
     // taille. Sans modèle : une couche blanche 1×1 (le layout exige
     // que quelque chose soit lié).
     let (layer_dim, layer_count) = if layers.is_empty() {
         (1u32, 1u32)
     } else {
-        (TEXTURE_DIM, layers.len() as u32)
+        (texture_dim, layers.len() as u32)
     };
     let texture_array = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("textures personnages"),
@@ -676,6 +726,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         building_lods,
         flora,
         tree_lods,
+        scene,
         base_color_view,
         data_view,
         base_sampler,

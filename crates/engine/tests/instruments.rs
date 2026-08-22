@@ -909,6 +909,90 @@ fn dump_foret() {
     shoot("foret-sommet", &sommet, None, true);
 }
 
+/// LA SCÈNE INVITÉE : le Bistro posé dans sa clairière — une vue
+/// d'ensemble, une vue de rue, et les chronos GPU. Charge ~2 min
+/// (1,75 M de triangles + 140 images), résidence pleine.
+/// `cargo test -p engine --test instruments -- --ignored dump_bistro --nocapture`
+#[test]
+#[ignore]
+fn dump_bistro() {
+    std::env::set_var("RAYON_SCENE", "bistro");
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("engine=info"),
+    )
+    .try_init()
+    .ok();
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let sp = engine::world::SCENE_POS;
+    let shoot = |name: &str, eye: [f32; 3], target: [f32; 3], print_ms: bool| {
+        let view = name
+            .ends_with("albedo")
+            .then_some(engine::raytracer::DebugView::Albedo)
+            .or_else(|| {
+                name.ends_with("normales")
+                    .then_some(engine::raytracer::DebugView::Normals)
+            });
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            &Camera {
+                eye: glam::Vec3::from(eye),
+                target: glam::Vec3::from(target),
+                ..Camera::default_orbit()
+            },
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                average_frames: if view.is_some() { 1 } else { 48 },
+                debug_view: view,
+                print_pass_ms: print_ms,
+                ..Default::default()
+            },
+        )
+        .expect("rendu bistro");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    // Vue d'ensemble depuis le sud, en surplomb léger.
+    shoot(
+        "bistro-vue",
+        [sp[0], sp[1] + 18.0, sp[2] - 90.0],
+        [sp[0], sp[1] + 2.0, sp[2]],
+        false,
+    );
+    // L'origine LOCALE du Bistro est sur la rue : quatre azimuts à
+    // hauteur d'homme pour trouver l'enfilade (et les chronos sur le
+    // dernier).
+    // Le PLAN : vue aérienne en albédo — on y lit la rue.
+    shoot(
+        "bistro-plan-albedo",
+        [sp[0] + 3.0, sp[1] + 95.0, sp[2] + 13.0],
+        [sp[0] + 3.0, sp[1], sp[2] + 12.9],
+        false,
+    );
+    // L'ENFILADE de la rue, depuis la place vers le café — et les
+    // chronos : LA vue Bistro.
+    shoot(
+        "bistro-rue",
+        [sp[0] + 25.0, sp[1] + 2.0, sp[2] + 25.0],
+        [sp[0] - 20.0, sp[1] + 4.0, sp[2] - 10.0],
+        true,
+    );
+    // La PLACE aux tables, à hauteur d'homme.
+    shoot(
+        "bistro-place",
+        [sp[0] + 48.0, sp[1] + 2.0, sp[2] + 34.0],
+        [sp[0] + 5.0, sp[1] + 5.0, sp[2] + 5.0],
+        false,
+    );
+}
+
 #[test]
 #[ignore]
 fn dump_batiment() {

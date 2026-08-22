@@ -128,6 +128,11 @@ pub struct RayTracer {
     /// La FORÊT LOINTAINE (semis figé à la création) : la charge qui
     /// éprouve les niveaux — jamais posée dans les tests.
     far_trees: Vec<glam::Mat4>,
+    /// La SCÈNE INVITÉE (RAYON_SCENE, le Bistro) : un objet local
+    /// unique, posé dans la clairière — résidence pleine seulement.
+    scene_slot: Option<FloraGpu>,
+    /// Sa pose (figée à la création).
+    scene_instance: glam::Mat4,
     /// L'HORIZON : les tuiles de terrain lointain (clipmap statique,
     /// espace monde). Posées seulement en résidence pleine (< 0) —
     /// jamais dans les tests.
@@ -270,6 +275,7 @@ impl RayTracer {
             building_lods,
             flora,
             tree_lods,
+            scene,
             base_color_view,
             data_view,
             base_sampler,
@@ -383,6 +389,14 @@ impl RayTracer {
             .collect();
         let far_trees = far_tree_transforms();
 
+        // LA SCÈNE INVITÉE (le Bistro) : un seul gros objet LOCAL, posé
+        // dans la clairière des plaines par une instance — le moule de
+        // la flore, en plus grand.
+        let scene_slot: Option<FloraGpu> =
+            (!scene.is_empty()).then(|| FloraGpu::upload(device, queue, "BLAS scène", scene));
+        let scene_instance =
+            glam::Mat4::from_translation(Vec3::from(crate::world::SCENE_POS));
+
         // Les trois niveaux du bâtiment, le même moule que la flore :
         // maillage local + BLAS partagé.
         let building_slots: Vec<FloraGpu> = building_lods
@@ -468,6 +482,7 @@ impl RayTracer {
                         .iter()
                         .chain(building_slots.iter())
                         .chain(tree_slots.iter())
+                        .chain(scene_slot.iter())
                         .chain(far_terrain.iter())
                         .map(FloraGpu::build_entry),
                 )
@@ -578,6 +593,8 @@ impl RayTracer {
             tree_slots,
             tree_instances: Vec::new(),
             far_trees,
+            scene_slot,
+            scene_instance,
             far_terrain,
             far_bases: Vec::new(),
             tlas_flora_end: 0,

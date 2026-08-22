@@ -546,6 +546,26 @@ impl RayTracer {
             ));
             idx += 1;
         }
+        // La SCÈNE INVITÉE (le Bistro), en résidence pleine : une seule
+        // instance locale — ses attributs ferment le groupé, après les
+        // arbres (l'ordre d'upload de render.rs, au triangle près).
+        if self.resident_radius < 0 {
+            if let Some(sc) = &self.scene_slot {
+                let building_total: usize =
+                    self.building_slots.iter().map(|f| f.tri_count).sum();
+                let tree_total: usize = self.tree_slots.iter().map(|f| f.tri_count).sum();
+                let base = fb + building_total + tree_total;
+                if sc.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 8 {
+                    tlas[idx] = Some(wgpu::TlasInstance::new(
+                        &sc.blas,
+                        to_rows_4x3(&self.scene_instance),
+                        ((base as u32) << 1) | 1,
+                        0xFF,
+                    ));
+                    idx += 1;
+                }
+            }
+        }
         self.tlas_flora_end = idx;
         self.refresh_tlas_instances(eye);
         self.resident = ready;
