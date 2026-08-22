@@ -92,6 +92,9 @@ pub struct World {
     /// les maillages vivent chez le raytracer (BLAS partagés), le monde
     /// ne sème que des transformations.
     flora_variants: usize,
+    /// La variante d'ARBRE (index dans les slots de flore du raytracer),
+    /// si l'asset est chargé. Semée clairsemée, anneaux 2-3 seulement.
+    tree_variant: Option<u32>,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -291,6 +294,7 @@ impl World {
         Self {
             brick,
             flora_variants: 0,
+            tree_variant: None,
             cache: HashMap::new(),
         }
     }
@@ -300,6 +304,12 @@ impl World {
     /// première génération.
     pub fn set_flora_variants(&mut self, count: usize) {
         self.flora_variants = count;
+    }
+
+    /// Déclare la variante d'ARBRE (index chez le raytracer), si son
+    /// asset est chargé. À appeler AVANT la première génération.
+    pub fn set_tree_variant(&mut self, variant: Option<u32>) {
+        self.tree_variant = variant;
     }
 
     /// L'ensemble résident autour d'un œil, trié (ordre DÉTERMINISTE :
@@ -571,6 +581,34 @@ impl World {
                     let scale = 2.0 + hashf(cx, cz, salt + 800) * 1.2;
                     flora.push((
                         var as u32,
+                        glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                            * glam::Mat4::from_rotation_y(yaw)
+                            * glam::Mat4::from_scale(Vec3::splat(scale)),
+                    ));
+                }
+            }
+        }
+
+        // Les ARBRES : clairsemés, anneaux 2-3 seulement — hors du
+        // terrain de jeu, et surtout hors de la résidence réduite des
+        // tests (l'oracle brute force paierait ~28k triangles par
+        // arbre). Pas sur les hauteurs : au-delà de 8 m, la roche nue.
+        if let Some(tv) = self.tree_variant {
+            if (2..=3).contains(&ring) {
+                for k in 0..hash(cx, cz, 900) % 3 {
+                    let salt = 910 + k;
+                    let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
+                    let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
+                    let hy = terrain_height(px, pz);
+                    if hy > 8.0 {
+                        continue;
+                    }
+                    let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
+                    // Le modèle fait ~27 m : 0,45–0,65 → des arbres de
+                    // 12 à 17 m, sous les crêtes.
+                    let scale = 0.45 + hashf(cx, cz, salt + 60) * 0.2;
+                    flora.push((
+                        tv,
                         glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
                             * glam::Mat4::from_rotation_y(yaw)
                             * glam::Mat4::from_scale(Vec3::splat(scale)),

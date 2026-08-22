@@ -16,6 +16,7 @@ pub(crate) struct Assets {
     pub(crate) brick_height: crate::displace::HeightMap,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
+    pub(crate) tree: Vec<Triangle>,
     pub(crate) base_color_view: wgpu::TextureView,
     pub(crate) data_view: wgpu::TextureView,
     pub(crate) base_sampler: wgpu::Sampler,
@@ -308,6 +309,79 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
+    // L'ARBRE (HighPoly Tree Pack, assets/nature/tree) : un seul modèle,
+    // converti du FBX en GLB (FBX2glTF --binary — le buffer embarqué en
+    // data-URI d'un .gltf ne se lit pas, appris à la dure), TRONC plein
+    // + FEUILLAGE découpé — deux matériaux, chargés par primitive. Le
+    // maillage est en Z-up : redressé (x, y, z) → (x, z, −y), base
+    // recalée à y = 0.
+    let tree = {
+        let dir = format!("{root}nature/tree");
+        let mut tex = |file: &str| -> f32 {
+            match image::open(format!("{dir}/Textures/{file}")) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                        rgba
+                    } else {
+                        image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    };
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("arbre : {file} absente");
+                    0.0
+                }
+            }
+        };
+        let leaf = tex("T_HP_Tree_Leaf.PNG");
+        let trunk = tex("T_HP_Tree_Trunk.PNG");
+        let trunk_n = tex("T_HP_Tree_Trunk_normal.PNG");
+        match crate::mesh::load_gltf_by_material(&format!("{dir}/Model/SM_HP_Tree.glb"), |mat| {
+            if mat.is_some_and(|m| m.contains("Leaf")) {
+                // 2.0 = feuillage : découpe alpha pour les rayons qui
+                // regardent, opaque pour les rayons d'ombre (le
+                // compromis sans OMM, comme l'herbe).
+                (leaf, 0.0, 0.0, 2.0)
+            } else {
+                (trunk, trunk_n, 0.0, 0.0)
+            }
+        }) {
+            Ok(mut tris) => {
+                let mut min_y = f32::INFINITY;
+                for t in &mut tris {
+                    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                        *v = [v[0], v[2], -v[1]];
+                        min_y = min_y.min(v[1]);
+                    }
+                    for n in [&mut t.n0, &mut t.n1, &mut t.n2] {
+                        *n = [n[0], n[2], -n[1]];
+                    }
+                }
+                for t in &mut tris {
+                    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                        v[1] -= min_y;
+                    }
+                }
+                // Les amas de 128 : la vue « groupes » et la future
+                // hiérarchie de LOD y comptent.
+                crate::mesh::cluster_reorder(&mut tris);
+                log::info!("arbre : {} triangles", tris.len());
+                tris
+            }
+            Err(err) => {
+                log::warn!("arbre non chargé : {err:#}");
+                Vec::new()
+            }
+        }
+    };
+
     // Le BÂTIMENT en trois NIVEAUX : le plein (amas de 128 par coupe
     // médiane), puis deux décimations par grille de sommets (12 et
     // 30 cm) — le pack n'en livre qu'un, on fabrique les autres.
@@ -504,6 +578,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         brick_height,
         building_lods,
         flora,
+        tree,
         base_color_view,
         data_view,
         base_sampler,

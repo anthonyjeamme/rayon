@@ -161,6 +161,76 @@ pub fn load_gltf_static(
     Ok(tris)
 }
 
+/// Charge un glTF dont les PRIMITIVES portent des matériaux différents
+/// (l'arbre : feuilles découpées + tronc plein). Pour chaque primitive,
+/// `map` reçoit le nom du matériau et rend (couche base, couche relief,
+/// couche rugosité, alpha_mask). Aucun recalage ni redressement : les
+/// packs arrivent dans tous les repères, l'appelant remet le sien.
+pub fn load_gltf_by_material(
+    path: &str,
+    map: impl Fn(Option<&str>) -> (f32, f32, f32, f32),
+) -> anyhow::Result<Vec<crate::raytracer::Triangle>> {
+    use anyhow::Context;
+    let doc = gltf::Gltf::open(path).with_context(|| format!("ouverture de {path}"))?;
+    let dir = std::path::Path::new(path)
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let mut buffers: Vec<Vec<u8>> = Vec::new();
+    for buffer in doc.buffers() {
+        match buffer.source() {
+            gltf::buffer::Source::Uri(uri) => {
+                buffers.push(std::fs::read(dir.join(uri)).with_context(|| format!("buffer {uri}"))?);
+            }
+            gltf::buffer::Source::Bin => {
+                buffers.push(doc.blob.clone().context("blob GLB absent")?);
+            }
+        }
+    }
+    let mut tris = Vec::new();
+    for mesh in doc.meshes() {
+        for prim in mesh.primitives() {
+            let (base_layer, normal_layer, rough_layer, alpha_mask) =
+                map(prim.material().name());
+            let reader = prim.reader(|b| buffers.get(b.index()).map(|v| v.as_slice()));
+            let positions: Vec<[f32; 3]> =
+                reader.read_positions().context("positions absentes")?.collect();
+            let normals: Vec<[f32; 3]> = match reader.read_normals() {
+                Some(it) => it.collect(),
+                None => vec![[0.0, 1.0, 0.0]; positions.len()],
+            };
+            let uvs: Vec<[f32; 2]> = match reader.read_tex_coords(0) {
+                Some(it) => it.into_f32().collect(),
+                None => vec![[0.0, 0.0]; positions.len()],
+            };
+            let indices: Vec<u32> = match reader.read_indices() {
+                Some(it) => it.into_u32().collect(),
+                None => (0..positions.len() as u32).collect(),
+            };
+            for tri in indices.chunks_exact(3) {
+                let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                let mut t = crate::raytracer::Triangle::smooth(
+                    positions[a].into(),
+                    positions[b].into(),
+                    positions[c].into(),
+                    normals[a].into(),
+                    normals[b].into(),
+                    normals[c].into(),
+                    [1.0, 1.0, 1.0],
+                    0.02,
+                )
+                .with_uvs(uvs[a], uvs[b], uvs[c])
+                .with_roughness(1.0);
+                t.textured = base_layer;
+                t.normal_tex = normal_layer;
+                t.rough_tex = rough_layer;
+                t.alpha_mask = alpha_mask;
+                tris.push(t);
+            }
+        }
+    }
+    Ok(tris)
+}
+
 /// Ré-ordonne les triangles en AMAS SPATIAUX de 128 (coupe médiane
 /// récursive sur les centroïdes, le long de l'axe le plus étendu) :
 /// 128 triangles consécutifs du buffer = un meshlet compact — l'unité

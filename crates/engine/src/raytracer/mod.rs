@@ -246,6 +246,7 @@ impl RayTracer {
             brick_height,
             building_lods,
             flora,
+            tree,
             base_color_view,
             data_view,
             base_sampler,
@@ -274,9 +275,13 @@ impl RayTracer {
         // oracles). Le BÂTIMENT aussi a quitté le monde : c'est une
         // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
+        // L'arbre est une variante de flore de plus, à la suite de
+        // l'herbe — le monde sème ses matrices, les triangles restent ici.
+        world.set_tree_variant((!tree.is_empty()).then(|| flora.len() as u32));
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
-        let flora_count: usize = flora.iter().map(|v| v.len()).sum();
+        let flora_count: usize =
+            flora.iter().map(|v| v.len()).sum::<usize>() + tree.len();
         // Les buffers sont dimensionnés sur la scène RENDUE : la groupée
         // [statique | espèces locales], où la horde ne coûte qu'une fois
         // chaque espèce (le TLAS place les instances). La scène CUITE des
@@ -345,10 +350,14 @@ impl RayTracer {
         // Un BLAS par VARIANTE de flore, construit UNE fois : le TLAS
         // en posera des centaines d'instances — l'herbe ne se cuit plus
         // dans les chunks, elle ne coûte qu'une matrice par bouquet.
-        let flora_slots: Vec<FloraGpu> = flora
+        let mut flora_slots: Vec<FloraGpu> = flora
             .into_iter()
             .map(|tris| FloraGpu::upload(device, queue, "BLAS flore", tris))
             .collect();
+        // L'ARBRE : la variante de plus annoncée au monde — même moule.
+        if !tree.is_empty() {
+            flora_slots.push(FloraGpu::upload(device, queue, "BLAS arbre", tree));
+        }
 
         // Les trois niveaux du bâtiment, le même moule que la flore :
         // maillage local + BLAS partagé.
