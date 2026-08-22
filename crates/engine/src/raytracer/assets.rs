@@ -1,0 +1,514 @@
+//! Le CHARGEMENT des assets : modèles skinnés et leurs clips, cartes du
+//! mur de briques, ruine industrielle et ses niveaux fabriqués, herbe,
+//! ciel, table d'énergie GGX — et le tableau de textures commun.
+//!
+//! Tout est optionnel : un asset absent se signale et laisse un trou,
+//! jamais un plantage (les modèles sont trop lourds pour git).
+
+use super::scene::{BrickMaps, Triangle};
+
+/// Ce que le chargement livre à `RayTracer::new` : les maillages encore
+/// côté CPU, et les ressources GPU déjà montées (textures, ciel, LUT).
+pub(crate) struct Assets {
+    pub(crate) models: Vec<crate::skinned::SkinnedModel>,
+    pub(crate) character_clips: Option<[usize; 4]>,
+    pub(crate) brick: BrickMaps,
+    pub(crate) brick_height: crate::displace::HeightMap,
+    pub(crate) building_lods: Vec<Vec<Triangle>>,
+    pub(crate) flora: Vec<Vec<Triangle>>,
+    pub(crate) base_color_view: wgpu::TextureView,
+    pub(crate) data_view: wgpu::TextureView,
+    pub(crate) base_sampler: wgpu::Sampler,
+    pub(crate) energy_lut_view: wgpu::TextureView,
+    pub(crate) sky_view: wgpu::TextureView,
+    pub(crate) sky_textured: bool,
+}
+
+pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
+    // Les modèles de l'utilisateur, trop lourds pour git : chargés
+    // depuis le disque s'ils sont là, ignorés (en le disant) sinon.
+    // Espace LOCAL (pieds à l'origine) : ce sont les instances du
+    // TLAS qui posent chaque personnage dans la pièce.
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+    let load = |file: &str, height: f32, albedo: [f32; 3]| {
+        match std::fs::read(format!("{root}{file}")) {
+            Ok(bytes) => match crate::skinned::SkinnedModel::from_glb(
+                &bytes,
+                height,
+                albedo,
+                glam::Vec3::ZERO,
+                0.0, // les exports Mixamo regardent déjà +Z
+            ) {
+                Ok(model) => Some(model),
+                Err(err) => {
+                    log::warn!("{file} illisible : {err:#}");
+                    None
+                }
+            },
+            Err(_) => {
+                log::warn!("assets/{file} absent — scène sans lui");
+                None
+            }
+        }
+    };
+    let mut models = Vec::new();
+    let mut character_clips = None;
+    if let Some(mut m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
+        // Les clips du PERSONNAGE : téléchargés pour le rig de
+        // l'alien (mixamorig1), un fichier par mouvement, recalés
+        // par le nom des os. La playlist repos → marche → course
+        // reste le défaut DÉTERMINISTE (tests, captures) ; le
+        // contrôleur du viewer la remplace au premier drive_character.
+        let mut clips = Vec::new();
+        for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
+            match std::fs::read(format!("{root}character/{file}")) {
+                Ok(bytes) => match m.add_clip_from_glb(&bytes) {
+                    Ok(id) => clips.push(id),
+                    Err(err) => log::warn!("character/{file} : {err:#}"),
+                },
+                Err(_) => log::warn!("assets/character/{file} absent"),
+            }
+        }
+        if let [idle, walk, run, fall] = clips[..] {
+            m.set_playlist(vec![(idle, 5.0), (walk, 4.0), (run, 3.0)], 0.4);
+            character_clips = Some([idle, walk, run, fall]);
+        }
+        models.push(m);
+    }
+    // Le tableau de textures de la scène : TOUTES les images de tous
+    // les modèles (base color ET émissives), redimensionnées à une
+    // taille commune (contrainte d'un texture array — et 4096² ×
+    // RGBA8 = 64 Mo la couche, 2048² en coûte 16). Chaque matériau
+    // apprend ses couches, que ses triangles annonceront au shader.
+    const TEXTURE_DIM: u32 = 2048;
+    let mut layers: Vec<Vec<u8>> = Vec::new();
+    for m in models.iter_mut() {
+        let mut image_layer: Vec<f32> = Vec::with_capacity(m.images.len());
+        for (w, h, data) in &m.images {
+            let img = image::RgbaImage::from_raw(*w, *h, data.clone())
+                .expect("image décodée incohérente");
+            let resized = if (*w, *h) == (TEXTURE_DIM, TEXTURE_DIM) {
+                img
+            } else {
+                image::imageops::resize(
+                    &img,
+                    TEXTURE_DIM,
+                    TEXTURE_DIM,
+                    image::imageops::FilterType::Triangle,
+                )
+            };
+            layers.push(resized.into_raw());
+            image_layer.push(layers.len() as f32); // couche + 1
+        }
+        m.material_layers = m
+            .materials
+            .iter()
+            .map(|mat| {
+                (
+                    mat.base_image.map_or(0.0, |i| image_layer[i]),
+                    mat.emissive_image.map_or(0.0, |i| image_layer[i]),
+                    mat.normal_image.map_or(0.0, |i| image_layer[i]),
+                    mat.rough_image.map_or(0.0, |i| image_layer[i]),
+                )
+            })
+            .collect();
+    }
+
+    // Les cartes du mur de briques : couleur, RELIEF (normal map) et
+    // rugosité. Les deux dernières ne sont PAS des couleurs mais des
+    // données — d'où la seconde vue linéaire du tableau, plus bas.
+    let mut load_map = |file: &str| -> f32 {
+        let path = format!("{root}bricks_wall/bricks_wall_07_{file}_2k.png");
+        match image::open(&path) {
+            Ok(img) => {
+                let rgba = img.to_rgba8();
+                let (w, h) = rgba.dimensions();
+                let resized = if (w, h) == (TEXTURE_DIM, TEXTURE_DIM) {
+                    rgba
+                } else {
+                    image::imageops::resize(
+                        &rgba,
+                        TEXTURE_DIM,
+                        TEXTURE_DIM,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                layers.push(resized.into_raw());
+                layers.len() as f32
+            }
+            Err(_) => {
+                log::warn!("carte {file} du mur de briques absente — mur uni");
+                0.0
+            }
+        }
+    };
+    // normal_gl : convention OpenGL (Y vers le haut), celle du shader.
+    let brick = BrickMaps {
+        base: load_map("baseColor"),
+        normal: load_map("normal_gl"),
+        roughness: load_map("roughness"),
+    };
+    // La géométrie du mur porte déjà les briques (displacement) : sa
+    // carte de relief ne doit garder que le grain plus fin que la
+    // maille, sinon le relief compte double. L'atténuation est CUITE
+    // dans la couche (interpolation vers la normale plate) — le
+    // shader, lui, applique toutes les cartes à pleine force, celle
+    // qu'attendent les normal maps des personnages.
+    if brick.normal > 0.0 {
+        const BRICK_NORMAL_STRENGTH: f32 = 0.4;
+        let layer = &mut layers[brick.normal as usize - 1];
+        for px in layer.chunks_exact_mut(4) {
+            px[0] = (128.0 + (px[0] as f32 - 128.0) * BRICK_NORMAL_STRENGTH) as u8;
+            px[1] = (128.0 + (px[1] as f32 - 128.0) * BRICK_NORMAL_STRENGTH) as u8;
+            px[2] = (255.0 + (px[2] as f32 - 255.0) * BRICK_NORMAL_STRENGTH) as u8;
+        }
+    }
+    // La carte de HAUTEURS, elle, reste côté CPU : c'est nous qui
+    // plaçons les sommets du mur, le GPU n'en voit que le résultat.
+    let brick_height = match image::open(format!(
+        "{root}bricks_wall/bricks_wall_07_height_2k.png"
+    )) {
+        Ok(img) => crate::displace::HeightMap::from_image(&img),
+        Err(_) => {
+            log::warn!("carte de hauteurs absente — mur du fond plat");
+            crate::displace::HeightMap::flat()
+        }
+    };
+
+    // La RUINE INDUSTRIELLE (Megascans, assets/buildings) : un
+    // maillage glTF statique + ses cartes Base/Normal/ORM. Les
+    // textures rejoignent le tableau commun ; l'ORM ne livre que sa
+    // rugosité (canal G) répliquée en niveaux de gris — le format
+    // que le shader lit déjà pour le mur de briques.
+    let building = {
+        let dir = format!("{root}buildings/industrial_brickruin");
+        let mut tex = |file: &str, gray_from_g: bool| -> f32 {
+            match image::open(format!("{dir}/Textures/{file}")) {
+                Ok(img) => {
+                    let mut rgba = img.to_rgba8();
+                    if gray_from_g {
+                        for px in rgba.pixels_mut() {
+                            let g = px.0[1];
+                            px.0 = [g, g, g, 255];
+                        }
+                    }
+                    let resized = image::imageops::resize(
+                        &rgba,
+                        TEXTURE_DIM,
+                        TEXTURE_DIM,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("buildings : {file} absente");
+                    0.0
+                }
+            }
+        };
+        let base = tex("T_vdcjcfx_2k_B.png", false);
+        let normal = tex("T_vdcjcfx_2k_N.png", false);
+        let rough = tex("T_vdcjcfx_2k_ORM.png", true);
+        match crate::mesh::load_gltf_static(
+            &format!("{dir}/SM_vdcjcfx_tier_2.gltf"),
+            base,
+            normal,
+            rough,
+        ) {
+            Ok(tris) => {
+                log::info!("ruine industrielle : {} triangles", tris.len());
+                tris
+            }
+            Err(err) => {
+                log::warn!("ruine industrielle non chargée : {err:#}");
+                Vec::new()
+            }
+        }
+    };
+
+    // L'HERBE (Megascans, assets/nature) : 8 variantes de bouquets,
+    // niveau de détail LOD2 (~800 triangles le bouquet — le budget
+    // qui laisse vivre l'oracle brute force). La couleur B-O porte
+    // l'OPACITÉ des brins en alpha ; la rugosité vient du canal G
+    // de l'ORT.
+    let flora = {
+        let dir = format!("{root}nature/grass");
+        let mut tex = |file: &str, gray_from_g: bool| -> f32 {
+            match image::open(format!("{dir}/Textures/{file}")) {
+                Ok(img) => {
+                    let mut rgba = img.to_rgba8();
+                    if gray_from_g {
+                        for px in rgba.pixels_mut() {
+                            let g = px.0[1];
+                            px.0 = [g, g, g, 255];
+                        }
+                    }
+                    let resized = image::imageops::resize(
+                        &rgba,
+                        TEXTURE_DIM,
+                        TEXTURE_DIM,
+                        image::imageops::FilterType::Triangle,
+                    );
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("nature : {file} absente");
+                    0.0
+                }
+            }
+        };
+        let base = tex("T_vlkhcbxia_4K_B-O.png", false);
+        let normal = tex("T_vlkhcbxia_4K_N.png", false);
+        let rough = tex("T_vlkhcbxia_4K_ORT.png", true);
+        match crate::mesh::load_gltf_variants(
+            &format!("{dir}/vlkhcbxia_tier_1.gltf"),
+            "_LOD2",
+            base,
+            normal,
+            rough,
+        ) {
+            Ok(mut vars) => {
+                // Le pack est en CENTIMÈTRES et en Z-UP (export
+                // Houdini/UE) : posé tel quel, l'herbe de six mètres
+                // puis l'herbe COUCHÉE qui traverse le damier — vus
+                // sur captures. Redressement (x, y, z) → (x, −z, y),
+                // échelle ×0,01, et la base se recale à y = 0 APRÈS
+                // la rotation (le recalage du chargeur portait sur le
+                // mauvais axe).
+                for var in &mut vars {
+                    let mut min_y = f32::INFINITY;
+                    for t in var.iter_mut() {
+                        for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                            *v = [v[0] * 0.01, -v[2] * 0.01, v[1] * 0.01];
+                            min_y = min_y.min(v[1]);
+                        }
+                        for n in [&mut t.n0, &mut t.n1, &mut t.n2] {
+                            *n = [n[0], -n[2], n[1]];
+                        }
+                    }
+                    for t in var.iter_mut() {
+                        for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                            v[1] -= min_y;
+                        }
+                    }
+                }
+                log::info!(
+                    "herbe : {} variantes, {} triangles au total",
+                    vars.len(),
+                    vars.iter().map(|v| v.len()).sum::<usize>()
+                );
+                vars
+            }
+            Err(err) => {
+                log::warn!("herbe non chargée : {err:#}");
+                Vec::new()
+            }
+        }
+    };
+
+    // Le BÂTIMENT en trois NIVEAUX : le plein (amas de 128 par coupe
+    // médiane), puis deux décimations par grille de sommets (12 et
+    // 30 cm) — le pack n'en livre qu'un, on fabrique les autres.
+    // Chacun son BLAS ; la distance choisira, comme pour le terrain.
+    let building_lods: Vec<Vec<Triangle>> = if building.is_empty() {
+        Vec::new()
+    } else {
+        let mut l0 = building;
+        crate::mesh::cluster_reorder(&mut l0);
+        let mut l1 = crate::mesh::decimate_grid(&l0, 0.12);
+        crate::mesh::cluster_reorder(&mut l1);
+        let mut l2 = crate::mesh::decimate_grid(&l0, 0.30);
+        crate::mesh::cluster_reorder(&mut l2);
+        log::info!(
+            "ruine industrielle en niveaux : {} / {} / {} triangles",
+            l0.len(),
+            l1.len(),
+            l2.len()
+        );
+        vec![l0, l1, l2]
+    };
+
+
+    // Le tableau de textures : une couche par image, toutes à la même
+    // taille. Sans modèle : une couche blanche 1×1 (le layout exige
+    // que quelque chose soit lié).
+    let (layer_dim, layer_count) = if layers.is_empty() {
+        (1u32, 1u32)
+    } else {
+        (TEXTURE_DIM, layers.len() as u32)
+    };
+    let texture_array = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("textures personnages"),
+        size: wgpu::Extent3d {
+            width: layer_dim,
+            height: layer_dim,
+            depth_or_array_layers: layer_count,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        // Stockage LINÉAIRE, avec une seconde vue sRGB : les mêmes
+        // octets se lisent des deux façons. Une couleur est encodée
+        // sRGB (le GPU la décode en linéaire, gratuitement) ; une
+        // normal map ou une carte de rugosité sont des DONNÉES —
+        // les passer par le décodeur gamma tordrait le relief.
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+    });
+    if layers.is_empty() {
+        queue.write_texture(
+            texture_array.as_image_copy(),
+            &[255u8; 4],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: None,
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    for (i, data) in layers.iter().enumerate() {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture_array,
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: i as u32,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * layer_dim),
+                rows_per_image: Some(layer_dim),
+            },
+            wgpu::Extent3d {
+                width: layer_dim,
+                height: layer_dim,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    drop(layers);
+    // Deux lectures des mêmes octets : sRGB pour les couleurs,
+    // linéaire pour les cartes de données (relief, rugosité).
+    let base_color_view = texture_array.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+        ..Default::default()
+    });
+    let data_view = texture_array.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::D2Array),
+        format: Some(wgpu::TextureFormat::Rgba8Unorm),
+        ..Default::default()
+    });
+    let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("sampler base color"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        ..Default::default()
+    });
+
+    // La table de Kulla-Conty : l'albédo directionnel du lobe GGX,
+    // précalculé par Monte-Carlo au démarrage (~10 ms). Le shader la
+    // lit pour réinjecter l'énergie que le mono-rebond perd — sans
+    // elle, les surfaces rugueuses (et surtout les métaux rugueux)
+    // sortent jusqu'à 40 % trop sombres.
+    let lut = crate::ggx::energy_lut(2048);
+    let lut_size = crate::ggx::LUT_SIZE as u32;
+    let energy_lut_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("albédo directionnel GGX"),
+        size: wgpu::Extent3d {
+            width: lut_size,
+            height: lut_size,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        energy_lut_texture.as_image_copy(),
+        bytemuck::cast_slice(&lut),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * lut_size),
+            rows_per_image: None,
+        },
+        energy_lut_texture.size(),
+    );
+    let energy_lut_view = energy_lut_texture.create_view(&Default::default());
+
+    // Le CIEL : une image équirectangulaire (longitude × latitude).
+    // Chaque direction de rayon devient une coordonnée sur la sphère —
+    // le dégradé codé en dur ne sert plus que de repli si le fichier
+    // manque.
+    let sky = image::open(format!("{root}skybox/sky_106_2k.png")).ok();
+    let sky_textured = sky.is_some();
+    if !sky_textured {
+        log::warn!("assets/skybox/sky_106_2k.png absent — ciel en dégradé");
+    }
+    let (sky_w, sky_h, sky_data) = match &sky {
+        Some(img) => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            (w, h, rgba.into_raw())
+        }
+        None => (1, 1, vec![128u8, 160, 200, 255]),
+    };
+    let sky_texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("ciel équirectangulaire"),
+        size: wgpu::Extent3d {
+            width: sky_w,
+            height: sky_h,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        sky_texture.as_image_copy(),
+        &sky_data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4 * sky_w),
+            rows_per_image: None,
+        },
+        sky_texture.size(),
+    );
+    let sky_view = sky_texture.create_view(&Default::default());
+
+    Assets {
+        models,
+        character_clips,
+        brick,
+        brick_height,
+        building_lods,
+        flora,
+        base_color_view,
+        data_view,
+        base_sampler,
+        energy_lut_view,
+        sky_view,
+        sky_textured,
+    }
+}

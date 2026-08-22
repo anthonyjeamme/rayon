@@ -177,6 +177,64 @@ pub(crate) struct FloraGpu {
     pub(crate) tri_count: usize,
 }
 
+/// L'entrée de construction d'un BLAS : le pilote lit sommets + indices
+/// identité. Le même triplet partout — horde, chunks, terrain, flore,
+/// bâtiment, horizon — donc écrit UNE fois.
+pub(crate) fn blas_entry<'a>(
+    blas: &'a wgpu::Blas,
+    size: &'a wgpu::BlasTriangleGeometrySizeDescriptor,
+    vertex_buffer: &'a wgpu::Buffer,
+    index_buffer: &'a wgpu::Buffer,
+) -> wgpu::BlasBuildEntry<'a> {
+    wgpu::BlasBuildEntry {
+        blas,
+        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![wgpu::BlasTriangleGeometry {
+            size,
+            vertex_buffer,
+            first_vertex: 0,
+            vertex_stride: 12,
+            index_buffer: Some(index_buffer),
+            first_index: Some(0),
+            transform_buffer: None,
+            transform_buffer_offset: None,
+        }]),
+    }
+}
+
+impl FloraGpu {
+    /// Monte un maillage LOCAL : sommets envoyés, BLAS prêt à
+    /// construire (la fournée initiale s'en charge). Le moule commun de
+    /// la flore, du bâtiment et des tuiles d'horizon.
+    pub(crate) fn upload(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        tris: Vec<Triangle>,
+    ) -> Self {
+        let tri_count = tris.len();
+        let (vertex_buffer, index_buffer, size, blas) =
+            make_blas_raw(device, label, tri_count.max(1), false);
+        let flat: Vec<[f32; 3]> = tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+        if !flat.is_empty() {
+            queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
+        }
+        FloraGpu {
+            tris,
+            _vertex_buffer: vertex_buffer,
+            _index_buffer: index_buffer,
+            size,
+            blas,
+            tri_count,
+        }
+    }
+
+    /// Son entrée de construction, pour la fournée.
+    pub(crate) fn build_entry(&self) -> wgpu::BlasBuildEntry<'_> {
+        blas_entry(&self.blas, &self.size, &self._vertex_buffer, &self._index_buffer)
+    }
+}
+
+
 impl RayTracer {
     /// Fait suivre la résidence des chunks à l'œil. Retourne vrai si
     /// elle a changé — attributs, lampes et instances du TLAS ont alors
@@ -279,35 +337,14 @@ impl RayTracer {
                 .iter()
                 .flat_map(|k| {
                     let c = &self.chunks_gpu[k];
-                    std::iter::once(wgpu::BlasBuildEntry {
-                        blas: &c.blas,
-                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                            wgpu::BlasTriangleGeometry {
-                                size: &c.size,
-                                vertex_buffer: &c.vertex_buffer,
-                                first_vertex: 0,
-                                vertex_stride: 12,
-                                index_buffer: Some(&c.index_buffer),
-                                first_index: Some(0),
-                                transform_buffer: None,
-                                transform_buffer_offset: None,
-                            },
-                        ]),
-                    })
-                    .chain(c.terrain.iter().map(|t| wgpu::BlasBuildEntry {
-                        blas: &t.blas,
-                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                            wgpu::BlasTriangleGeometry {
-                                size: &t.size,
-                                vertex_buffer: &t._vertex_buffer,
-                                first_vertex: 0,
-                                vertex_stride: 12,
-                                index_buffer: Some(&t._index_buffer),
-                                first_index: Some(0),
-                                transform_buffer: None,
-                                transform_buffer_offset: None,
-                            },
-                        ]),
+                    std::iter::once(blas_entry(
+                        &c.blas,
+                        &c.size,
+                        &c.vertex_buffer,
+                        &c.index_buffer,
+                    ))
+                    .chain(c.terrain.iter().map(|t| {
+                        blas_entry(&t.blas, &t.size, &t._vertex_buffer, &t._index_buffer)
                     }))
                 })
                 .collect();

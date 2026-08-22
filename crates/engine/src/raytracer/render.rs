@@ -6,7 +6,7 @@ use glam::Vec3;
 
 use crate::camera::Camera;
 
-use super::accel::{building_lod_for, terrain_lod_for, CharacterSlot};
+use super::accel::{blas_entry, building_lod_for, terrain_lod_for, CharacterSlot};
 use super::*;
 
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
@@ -303,20 +303,13 @@ impl RayTracer {
                 let entries: Vec<wgpu::BlasBuildEntry> = self
                     .slots
                     .iter()
-                    .map(|s| wgpu::BlasBuildEntry {
-                        blas: &s.blas,
-                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
-                            wgpu::BlasTriangleGeometry {
-                                size: &s.blas_size,
-                                vertex_buffer: &s.blas_vertex_buffer,
-                                first_vertex: 0,
-                                vertex_stride: 12,
-                                index_buffer: Some(&s.blas_index_buffer),
-                                first_index: Some(0),
-                                transform_buffer: None,
-                                transform_buffer_offset: None,
-                            },
-                        ]),
+                    .map(|s| {
+                        blas_entry(
+                            &s.blas,
+                            &s.blas_size,
+                            &s.blas_vertex_buffer,
+                            &s.blas_index_buffer,
+                        )
                     })
                     .collect();
                 blas_encoder.build_acceleration_structures(entries.iter(), std::iter::empty());

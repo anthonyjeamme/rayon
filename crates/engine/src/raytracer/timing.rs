@@ -53,3 +53,39 @@ impl RayTracer {
         Some(t.ms)
     }
 }
+
+impl GpuTimer {
+    /// Les chronos par passe, si la carte les offre. 5 paires ; le
+    /// buffer de résolution loge chaque paire à un multiple de 256
+    /// octets (l'alignement qu'exige resolve_query_set).
+    pub(crate) fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+        device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+            .then(|| GpuTimer {
+                query_set: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("chronos par passe"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: 10,
+                }),
+                resolve: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("chronos — résolution"),
+                    size: 4 * 256 + 16,
+                    usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: false,
+                }),
+                staging: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("chronos — lecture"),
+                    size: 4 * 256 + 16,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                }),
+                period_ns: queue.get_timestamp_period(),
+                written: 0,
+                inside_encoders: device
+                    .features()
+                    .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS),
+                ms: [0.0; 5],
+            })
+    }
+}
