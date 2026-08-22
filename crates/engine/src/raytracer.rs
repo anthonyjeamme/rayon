@@ -675,9 +675,16 @@ pub struct RayTracer {
     /// Le nombre d'emplacements du TLAS occupés par les CHUNKS — les
     /// instances de personnages commencent juste après.
     tlas_chunk_slots: usize,
-    /// La géométrie envoyée au GPU cette frame. En mode matériel :
-    /// [statique | alien local]. En mode logiciel/brute : la scène CUITE
-    /// (chaque instance dupliquée en espace monde) — l'oracle.
+    /// La partie STATIQUE du buffer de triangles est-elle déjà sur le
+    /// GPU ? La voie matérielle ne ré-envoie que la tranche des
+    /// personnages — le statique ne repart qu'à l'invalidation :
+    /// résidence changée, buffer recréé (capacité), ou passage par la
+    /// voie cuite qui écrase tout.
+    hw_static_valid: bool,
+    /// La géométrie envoyée au GPU cette frame. En mode matériel : la
+    /// TRANCHE des personnages seulement (le statique vit déjà sur le
+    /// GPU). En mode logiciel/brute : la scène CUITE (chaque instance
+    /// dupliquée en espace monde) — l'oracle.
     current_triangles: Vec<Triangle>,
     /// La géométrie de la frame précédente (motion vectors), même schéma.
     prev_triangles: Vec<Triangle>,
@@ -1871,6 +1878,7 @@ impl RayTracer {
             instances,
             character_clips,
             tlas_chunk_slots: 0,
+            hw_static_valid: false,
             current_triangles: Vec::with_capacity(triangle_count),
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
@@ -2381,6 +2389,9 @@ impl RayTracer {
                 mapped_at_creation: false,
             });
             self.attr_capacity = needed;
+            // Buffers neufs : le statique qu'ils contenaient n'existe
+            // plus, la voie matérielle devra le ré-envoyer.
+            self.hw_static_valid = false;
         }
         if grow_oracle {
             self.tri_pos_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -2654,6 +2665,8 @@ impl RayTracer {
         let residency_changed = self.update_residency(gpu, queue, camera.eye);
         if residency_changed {
             self.last_scene_time = None;
+            // L'assemblage statique a changé : sa copie GPU est périmée.
+            self.hw_static_valid = false;
         }
         let time_changed = self.last_scene_time != Some(time_secs);
         let mode_changed = self.last_scene_traversal != Some(self.traversal);
@@ -2677,10 +2690,16 @@ impl RayTracer {
                 // Voie matérielle : géométrie GROUPÉE [statique | espèces
                 // locales], le TLAS place les instances — la horde est
                 // gratuite, chaque espèce n'existe qu'une fois.
+                //
+                // ET ON NE RÉ-ENVOIE QUE CE QUI BOUGE : le statique
+                // (~170 Mo de triangles avec l'herbe dense, ×2 pages)
+                // partait au GPU À CHAQUE FRAME — un demi-Go de bus pour
+                // des chunks immobiles. Il ne part plus qu'au changement
+                // de résidence ; la frame n'écrit que la TRANCHE des
+                // personnages, à la fin du buffer. `current_triangles` et
+                // `prev_triangles` ne portent ici que cette tranche.
                 self.current_triangles.clear();
-                self.current_triangles.extend_from_slice(&self.static_region);
                 self.prev_triangles.clear();
-                self.prev_triangles.extend_from_slice(&self.static_region);
                 for (si, slot) in self.slots.iter().enumerate() {
                     self.current_triangles.extend_from_slice(&slot.local);
                     // La pose précédente, exprimée dans le repère de
@@ -2713,10 +2732,41 @@ impl RayTracer {
                 // Le personnage a pu bouger : son emplacement du TLAS
                 // porte sa transformation de CETTE frame.
                 self.refresh_tlas_instances();
+                let static_len = self.static_region.len();
+                let total = static_len + self.current_triangles.len();
                 // Aujourd'hui la groupée tient toujours (dimensionnée à la
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
-                self.ensure_scene_capacity(&gpu.device, self.current_triangles.len(), false);
+                self.ensure_scene_capacity(&gpu.device, total, false);
+                if !self.hw_static_valid {
+                    // Le statique, pour les DEUX pages : immobile, sa
+                    // position d'hier EST sa position d'aujourd'hui.
+                    queue.write_buffer(
+                        &self.triangle_buffer,
+                        0,
+                        bytemuck::cast_slice(&self.static_region),
+                    );
+                    queue.write_buffer(
+                        &self.prev_triangle_buffer,
+                        0,
+                        bytemuck::cast_slice(&self.static_region),
+                    );
+                    self.hw_static_valid = true;
+                }
+                let tail_off = (static_len * std::mem::size_of::<Triangle>()) as u64;
+                if !self.current_triangles.is_empty() {
+                    queue.write_buffer(
+                        &self.triangle_buffer,
+                        tail_off,
+                        bytemuck::cast_slice(&self.current_triangles),
+                    );
+                    queue.write_buffer(
+                        &self.prev_triangle_buffer,
+                        tail_off,
+                        bytemuck::cast_slice(&self.prev_triangles),
+                    );
+                }
+                self.triangle_count = total as u32;
 
                 // Les poses vers le pilote, puis reconstruction des BLAS
                 // de la horde et du TLAS — dans des soumissions SÉPARÉES
@@ -2811,19 +2861,24 @@ impl RayTracer {
                 let positions: Vec<TrianglePos> =
                     self.current_triangles.iter().map(TrianglePos::from).collect();
                 queue.write_buffer(&self.tri_pos_buffer, 0, bytemuck::cast_slice(&positions));
+
+                // La voie CUITE envoie la scène ENTIÈRE (c'est l'oracle,
+                // il paie le prix de la vérité) — et laisse le buffer
+                // dans un état que la voie matérielle devra réécrire.
+                self.hw_static_valid = false;
+                self.triangle_count = self.current_triangles.len() as u32;
+                queue.write_buffer(
+                    &self.triangle_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.current_triangles),
+                );
+                queue.write_buffer(
+                    &self.prev_triangle_buffer,
+                    0,
+                    bytemuck::cast_slice(&self.prev_triangles),
+                );
             }
 
-            self.triangle_count = self.current_triangles.len() as u32;
-            queue.write_buffer(
-                &self.triangle_buffer,
-                0,
-                bytemuck::cast_slice(&self.current_triangles),
-            );
-            queue.write_buffer(
-                &self.prev_triangle_buffer,
-                0,
-                bytemuck::cast_slice(&self.prev_triangles),
-            );
             // Les transformations de cette frame deviennent celles
             // d'hier — au même rythme que les poses (le temps qui bouge).
             if time_changed {
