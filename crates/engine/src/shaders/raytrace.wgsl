@@ -2264,17 +2264,20 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
             let x = (log2(max(area, 1e-9)) + 20.0) / 20.0;
             return heat(1.0 - x) * shade;
         }
-        // 3 — les GROUPES de maillage : une couleur par instance posée
-        // par le TLAS — chaque niveau de terrain élu, chaque bouquet
-        // d'herbe, les props d'un chunk, le personnage. Quand un chunk
-        // change de niveau de détail, sa couleur SAUTE : le choix par
-        // frame se voit à l'œil. (Voies logicielles, cuites : repli sur
-        // une couleur par triangle.)
+        // 3 — les GROUPES de maillage : une couleur par AMAS de 128
+        // triangles consécutifs À L'INTÉRIEUR de l'instance touchée
+        // (le terrain émet ses cellules par blocs de 8×8 = 128
+        // triangles exactement — des meshlets carrés, à la Nanite).
+        // L'identité d'amas est arithmétique : (index − base)/128,
+        // aucune table. Le sel par la base garde des couleurs
+        // distinctes entre instances voisines. (Voies logicielles,
+        // cuites : base = index → une couleur par triangle, repli.)
         case 3u: {
             if hit.prim_id < 0 {
                 return vec3f(0.1);
             }
-            return hash_color(hit.group) * shade;
+            let local = u32(hit.prim_id) - hit.group;
+            return hash_color(hit.group + local / 128u) * shade;
         }
         case 4u: { return n * 0.5 + 0.5; }
         case 5u: {

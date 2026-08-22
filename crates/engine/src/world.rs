@@ -175,17 +175,33 @@ fn terrain_patch(origin: Vec3, cells: usize) -> Vec<Triangle> {
         }
         c
     };
+    // L'ordre d'émission fait les AMAS : les cellules sortent par blocs
+    // de 8×8 — 128 triangles exactement, un meshlet à la Nanite. Un amas
+    // = 128 triangles CONSÉCUTIFS du buffer : l'identité d'amas est un
+    // simple index/128, aucune table — et c'est cette unité que la
+    // hiérarchie de LOD par cluster découpera ensuite.
     let mut out = Vec::with_capacity(cells * cells * 2 + cells * 8);
-    for j in 0..cells {
-        for i in 0..cells {
-            let (pa, na) = grid[j * (cells + 1) + i];
-            let (pb, nb) = grid[j * (cells + 1) + i + 1];
-            let (pc, nc) = grid[(j + 1) * (cells + 1) + i + 1];
-            let (pd, nd) = grid[(j + 1) * (cells + 1) + i];
-            let center = (pa + pc) * 0.5;
-            let alb = albedo_of(center, (na + nc).normalize());
-            out.push(Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03).with_roughness(0.92));
-            out.push(Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03).with_roughness(0.92));
+    let block = 8usize.min(cells);
+    for bj in (0..cells).step_by(block) {
+        for bi in (0..cells).step_by(block) {
+            for j in bj..(bj + block).min(cells) {
+                for i in bi..(bi + block).min(cells) {
+                    let (pa, na) = grid[j * (cells + 1) + i];
+                    let (pb, nb) = grid[j * (cells + 1) + i + 1];
+                    let (pc, nc) = grid[(j + 1) * (cells + 1) + i + 1];
+                    let (pd, nd) = grid[(j + 1) * (cells + 1) + i];
+                    let center = (pa + pc) * 0.5;
+                    let alb = albedo_of(center, (na + nc).normalize());
+                    out.push(
+                        Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03)
+                            .with_roughness(0.92),
+                    );
+                    out.push(
+                        Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03)
+                            .with_roughness(0.92),
+                    );
+                }
+            }
         }
     }
     // Les jupes : chaque arête de bord descend d'un mètre.
