@@ -642,8 +642,10 @@ impl World {
                 // Le modèle fait ~27 m : 0,45–0,65 → des arbres de
                 // 12 à 17 m, sous les crêtes.
                 let scale = 0.45 + hashf(cx, cz, salt + 60) * 0.2;
+                // Enfoncé de 40 cm : le pied est posé à la hauteur du
+                // PIVOT — sur une pente, le côté aval flotterait.
                 trees.push(
-                    glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                    glam::Mat4::from_translation(Vec3::new(px, -1.4 + hy, pz))
                         * glam::Mat4::from_rotation_y(yaw)
                         * glam::Mat4::from_scale(Vec3::splat(scale)),
                 );

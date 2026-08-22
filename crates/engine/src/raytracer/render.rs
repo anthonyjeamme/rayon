@@ -57,6 +57,11 @@ pub(crate) struct RtUniforms {
     /// La couche de la texture du SOL (0 = sol non texturé) : le
     /// shader coupe sa lecture au-delà du fondu de distance.
     ground_layer: f32,
+    /// Le second matériau du sol, la TERRE (mélange par pixel).
+    dirt_base: f32,
+    dirt_normal: f32,
+    dirt_rough: f32,
+    _pad8: f32,
 }
 
 impl RayTracer {
@@ -580,6 +585,10 @@ impl RayTracer {
             } | ((self.radiance_cache as u32) << 3),
             prev_forward: prev_cam.3.to_array(),
             ground_layer: self.ground_layer,
+            dirt_base: self.ground_dirt.base,
+            dirt_normal: self.ground_dirt.normal,
+            dirt_rough: self.ground_dirt.roughness,
+            _pad8: 0.0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

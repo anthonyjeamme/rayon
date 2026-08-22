@@ -126,7 +126,10 @@ pub(crate) fn building_transforms() -> Vec<glam::Mat4> {
     ]
     .into_iter()
     .map(|(x, z, yaw)| {
-        let y = -1.0 + crate::world::terrain_height(x, z);
+        // Enfoncés de 45 cm : le pied est posé à la hauteur du PIVOT,
+        // et sur une pente le coin aval flottait — un mur ruiné qui
+        // mord dans la terre est aussi plus crédible qu'un mur posé.
+        let y = -1.45 + crate::world::terrain_height(x, z);
         glam::Mat4::from_translation(Vec3::new(x, y, z)) * glam::Mat4::from_rotation_y(yaw)
     })
     .collect()
@@ -201,8 +204,10 @@ pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
             }
             let yaw = crate::world::hashf(tx, tz, 953) * std::f32::consts::TAU;
             let scale = 0.5 + crate::world::hashf(tx, tz, 954) * 0.35;
+            // Enfoncés de 40 cm, comme ceux des chunks : le pied aval
+            // ne flotte plus sur les pentes.
             out.push(
-                glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                glam::Mat4::from_translation(Vec3::new(px, -1.4 + hy, pz))
                     * glam::Mat4::from_rotation_y(yaw)
                     * glam::Mat4::from_scale(Vec3::splat(scale)),
             );

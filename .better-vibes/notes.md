@@ -37,20 +37,7 @@ quand on saute, les lumieres font des trainés, surtout sur le skybox
 
 
 
-
-
-
-Parfait, tu peux faire un review global du code ? je vois des fichiers de 3000 lignes, ce n'est pas pénalisant ?
-Fait un gros point stp
-
-
-
-
-
-
-
-
-
+Pour la suite, mon ordre : 1) la translucidité du feuillage (court, et ça soigne ton contraste) ; 2) le gros morceau Nanite — la hiérarchie d'amas avec simplification QEM à frontières verrouillées, pour qu'un même mur ou un même arbre mélange des niveaux différents selon la distance de chaque partie (le v1 « un niveau par instance » est maintenant prouvé sur terrain, murs et arbres — c'est la marche d'après) ; 3) en fond de tiroir : les comètes (parquées), et la collision avec les props (le perso traverse toujours pylônes et murs).
 
 
 

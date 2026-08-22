@@ -16,6 +16,8 @@ pub(crate) struct Assets {
     pub(crate) brick_height: crate::displace::HeightMap,
     /// Les cartes du SOL (prairie) — le même trio couleur/relief/rugosité.
     pub(crate) ground: BrickMaps,
+    /// Le second matériau du sol, la TERRE — mélangée par pixel.
+    pub(crate) dirt: BrickMaps,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
@@ -348,6 +350,41 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
+    // La TERRE (Megascans dirt_ground) : le second matériau du sol —
+    // le shader mélange herbe et terre PAR PIXEL, au masque de bruit
+    // (ground_mask), avec des bords fondus. Même trio de cartes utiles.
+    let dirt = {
+        let dir = format!("{root}textures/dirt_ground_xdhhefr_4k");
+        let mut tex = |file: &str| -> f32 {
+            match image::open(format!("{dir}/{file}")) {
+                Ok(img) => {
+                    let rgba = img.to_rgba8();
+                    let resized = if rgba.dimensions() == (TEXTURE_DIM, TEXTURE_DIM) {
+                        rgba
+                    } else {
+                        image::imageops::resize(
+                            &rgba,
+                            TEXTURE_DIM,
+                            TEXTURE_DIM,
+                            image::imageops::FilterType::Triangle,
+                        )
+                    };
+                    layers.push(resized.into_raw());
+                    layers.len() as f32
+                }
+                Err(_) => {
+                    log::warn!("terre : {file} absente — sol tout herbe");
+                    0.0
+                }
+            }
+        };
+        BrickMaps {
+            base: tex("Dirt_Ground_xdhhefr_4K_BaseColor.jpg"),
+            normal: tex("Dirt_Ground_xdhhefr_4K_Normal.jpg"),
+            roughness: tex("Dirt_Ground_xdhhefr_4K_Roughness.jpg"),
+        }
+    };
+
     // L'ARBRE (HighPoly Tree Pack, assets/nature/tree) : un seul modèle,
     // converti du FBX en GLB (FBX2glTF --binary — le buffer embarqué en
     // data-URI d'un .gltf ne se lit pas, appris à la dure), TRONC plein
@@ -630,6 +667,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         brick,
         brick_height,
         ground,
+        dirt,
         building_lods,
         flora,
         tree_lods,

@@ -73,6 +73,12 @@ struct RtUniforms {
     // La couche de la texture du SOL (0 = pas de sol texturé) : le
     // shader coupe sa lecture au loin — voir GROUND_FAR_COLOR.
     ground_layer: f32,
+    // Le second matériau du sol, la TERRE : mélangée à l'herbe PAR
+    // PIXEL, au masque de bruit (voir ground_mask). 0 = absente.
+    dirt_base: f32,
+    dirt_normal: f32,
+    dirt_rough: f32,
+    _pad8: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -387,6 +393,9 @@ const SUN_ENERGY: vec3f = vec3f(1.9, 1.72, 1.42);
 // 2,5 m — le cache texture s'effondrait (mesuré ×13 sur le noyau).
 // Les vrais mipmaps restent le remède définitif.
 const GROUND_FAR_COLOR: vec3f = vec3f(0.038, 0.031, 0.003);
+// La même moyenne pour la TERRE (dirt_ground) : le fondu de distance
+// mélange les deux moyennes au masque — toujours zéro lecture au loin.
+const DIRT_FAR_COLOR: vec3f = vec3f(0.251, 0.173, 0.107);
 // Rayon angulaire (élargi) du disque solaire : c'est LUI qui fait les
 // ombres douces — plus la lampe est grosse, plus la pénombre est large.
 const SUN_ANGULAR_RADIUS: f32 = 0.06;
@@ -413,7 +422,7 @@ fn tex_layer(slot: f32) -> u32 {
 //
 // La tangente se déduit des UV : on cherche la combinaison des arêtes du
 // triangle qui fait avancer U sans faire bouger V.
-fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f) -> vec3f {
+fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f, map: f32) -> vec3f {
     let e1 = tri.v1 - tri.v0;
     let e2 = tri.v2 - tri.v0;
     let d1 = tri.uv1 - tri.uv0;
@@ -427,12 +436,43 @@ fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f) -> vec3f {
     t = normalize(t - n * dot(n, t));
     let b = cross(n, t);
 
-    let layer = tex_layer(tri.normal_tex);
+    let layer = tex_layer(map);
     // La carte encode [-1,1] dans [0,1] : on déplie. Ces cartes ne
     // s'écartent du plat que sur les JOINTS — coucher davantage les deux
     // axes tangents creuse le relief sans toucher la géométrie.
     let m = textureSampleLevel(data_tex, base_sampler, uv, layer, 0.0).xyz * 2.0 - 1.0;
     return normalize(t * m.x + b * m.y + n * m.z);
+}
+
+// ---- le masque HERBE/TERRE du sol ---------------------------------
+// Un bruit de valeur 2D sur la position MONDE — déterministe (le même
+// PCG que partout), continu, PAR PIXEL : les plaques de terre ont des
+// bords fondus, jamais les carrés d'une couleur posée par face.
+fn gnoise_hash(p: vec2i) -> f32 {
+    var state = bitcast<u32>(p.x) * 0x9E3779B9u
+        ^ bitcast<u32>(p.y) * 0x85EBCA6Bu ^ 0xB5297A4Du;
+    state = state * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return f32((word >> 22u) ^ word) * (1.0 / 4294967296.0);
+}
+
+fn gnoise(p: vec2f) -> f32 {
+    let pf = floor(p);
+    let pi = vec2i(pf);
+    let f = p - pf;
+    let sm = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    let a = gnoise_hash(pi);
+    let b = gnoise_hash(pi + vec2i(1, 0));
+    let c = gnoise_hash(pi + vec2i(0, 1));
+    let d = gnoise_hash(pi + vec2i(1, 1));
+    return a + (b - a) * sm.x + (c - a) * sm.y + (a - b - c + d) * sm.x * sm.y;
+}
+
+// 0 = herbe, 1 = terre. Des plaques d'une dizaine de mètres, bordées
+// de détail fin, passées au seuil ADOUCI — le dégradé demandé.
+fn ground_mask(wp: vec2f) -> f32 {
+    let n = 0.65 * gnoise(wp * 0.09) + 0.35 * gnoise(wp * 0.33);
+    return smoothstep(0.53, 0.63, n);
 }
 
 fn light_dir() -> vec3f {
@@ -877,14 +917,22 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             // perte d'énergie CONNUE des shading normals (~3 % ici), un
             // artefact de modélisation, pas de transport. Les fours sont
             // des instruments : ils mesurent le transport seul.
-            let ground_fade = select(
-                0.0,
-                smoothstep(45.0, 75.0, hit.t),
-                u.ground_layer > 0.5 && tri.textured == u.ground_layer,
-            );
-            if tri.normal_tex > 0.5 && ground_fade < 0.99
+            let is_ground = u.ground_layer > 0.5 && tri.textured == u.ground_layer;
+            let ground_fade = select(0.0, smoothstep(45.0, 75.0, hit.t), is_ground);
+            // Le masque herbe/terre, par pixel sur la position monde.
+            var gmask = 0.0;
+            if is_ground && u.dirt_base > 0.5 {
+                gmask = ground_mask((ro + rd * hit.t).xz);
+            }
+            // Le relief : la couche du set DOMINANT — le fondu des
+            // albédos couvre la frontière, le saut ne se voit pas.
+            var normal_layer = tri.normal_tex;
+            if gmask > 0.5 {
+                normal_layer = u.dirt_normal;
+            }
+            if normal_layer > 0.5 && ground_fade < 0.99
                 && (u.furnace == 0u || u.furnace == 3u) {
-                n = apply_normal_map(tri, n, uv);
+                n = apply_normal_map(tri, n, uv, normal_layer);
             }
             if skinned {
                 // Du local au monde : la rotation de l'instance pour la
@@ -906,8 +954,16 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 var texel = vec4f(1.0);
                 if ground_fade < 1.0 {
                     texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                    if gmask > 0.001 {
+                        let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), 0.0);
+                        texel = mix(texel, dirt, gmask);
+                    }
                 }
-                albedo *= mix(texel.rgb, GROUND_FAR_COLOR, ground_fade);
+                // Au carré : la terre claire dominait le mélange à
+                // l'œil — les cœurs de plaques restent terre, les
+                // lisières redeviennent herbe.
+                let far = mix(GROUND_FAR_COLOR, DIRT_FAR_COLOR, gmask * gmask);
+                albedo *= mix(texel.rgb, far, ground_fade);
                 alpha = texel.a;
             }
             if tri.emissive_tex > 0.5 {
@@ -915,9 +971,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                     * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
             }
             var roughness = tri.roughness;
-            if tri.rough_tex > 0.5 && ground_fade < 0.99 {
+            var rough_layer = tri.rough_tex;
+            if gmask > 0.5 {
+                rough_layer = u.dirt_rough;
+            }
+            if rough_layer > 0.5 && ground_fade < 0.99 {
                 roughness *= textureSampleLevel(
-                    data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
+                    data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
             }
 
             best.ok = true;
@@ -1019,17 +1079,23 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.glow = vec3f(0.0);
         let uv = tri.uv0 * w0 + tri.uv1 * best.bu + tri.uv2 * best.bv;
         var alpha = 1.0;
-        let ground_fade = select(
-            0.0,
-            smoothstep(45.0, 75.0, best.t),
-            u.ground_layer > 0.5 && tri.textured == u.ground_layer,
-        );
+        let is_ground = u.ground_layer > 0.5 && tri.textured == u.ground_layer;
+        let ground_fade = select(0.0, smoothstep(45.0, 75.0, best.t), is_ground);
+        var gmask = 0.0;
+        if is_ground && u.dirt_base > 0.5 {
+            gmask = ground_mask((ro + rd * best.t).xz);
+        }
         if tri.textured > 0.5 {
             var texel = vec4f(1.0);
             if ground_fade < 1.0 {
                 texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                if gmask > 0.001 {
+                    let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), 0.0);
+                    texel = mix(texel, dirt, gmask);
+                }
             }
-            albedo *= mix(texel.rgb, GROUND_FAR_COLOR, ground_fade);
+            let far = mix(GROUND_FAR_COLOR, DIRT_FAR_COLOR, gmask * gmask);
+            albedo *= mix(texel.rgb, far, ground_fade);
             alpha = texel.a;
         }
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
@@ -1037,18 +1103,26 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.glow = EMISSIVE_BOOST
                 * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
         }
-        if tri.normal_tex > 0.5 && ground_fade < 0.99
+        var normal_layer = tri.normal_tex;
+        if gmask > 0.5 {
+            normal_layer = u.dirt_normal;
+        }
+        if normal_layer > 0.5 && ground_fade < 0.99
             && (u.furnace == 0u || u.furnace == 3u) {
-            best.normal = apply_normal_map(tri, best.normal, uv);
+            best.normal = apply_normal_map(tri, best.normal, uv, normal_layer);
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
         best.metallic = tri.metallic;
         best.transmission = tri.transmission;
         best.roughness = tri.roughness;
-        if tri.rough_tex > 0.5 && ground_fade < 0.99 {
+        var rough_layer = tri.rough_tex;
+        if gmask > 0.5 {
+            rough_layer = u.dirt_rough;
+        }
+        if rough_layer > 0.5 && ground_fade < 0.99 {
             best.roughness *= textureSampleLevel(
-                data_tex, base_sampler, uv, tex_layer(tri.rough_tex), 0.0).r;
+                data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
         }
         best.emission = tri.emission;
         let prev = prev_triangles[u32(best.tri)];

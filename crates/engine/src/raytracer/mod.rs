@@ -219,6 +219,9 @@ pub struct RayTracer {
     /// La couche de la texture du SOL (0 = absente) — le shader coupe
     /// sa lecture au loin (fondu vers la couleur moyenne).
     ground_layer: f32,
+    /// Le second matériau du sol, la TERRE (cartes du mélange par
+    /// pixel — voir ground_mask dans le shader).
+    ground_dirt: BrickMaps,
     base_sampler: wgpu::Sampler,
     compute_layout: wgpu::BindGroupLayout,
     blit_layout: wgpu::BindGroupLayout,
@@ -263,6 +266,7 @@ impl RayTracer {
             brick,
             brick_height,
             ground,
+            dirt,
             building_lods,
             flora,
             tree_lods,
@@ -612,6 +616,7 @@ impl RayTracer {
             sky_view,
             sky_textured,
             ground_layer: ground.base,
+            ground_dirt: dirt,
             base_sampler,
             compute_layout: pipes.compute_layout,
             blit_layout: pipes.blit_layout,
