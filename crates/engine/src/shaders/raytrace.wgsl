@@ -1480,13 +1480,31 @@ fn trace_path(
             let refr = refract(rd, n, eta);
             // refract() rend le vecteur nul en réflexion totale interne
             // (l'angle rasant sous l'eau où la surface devient miroir).
-            if dot(refr, refr) < 1e-8 || rand(state) < f {
+            if dot(refr, refr) < 1e-8 {
                 rd = reflect(rd, n);
                 ro = p + n * SHADOW_BIAS;
             } else {
-                rd = normalize(refr);
-                ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
-                throughput *= hit.albedo; // la teinte du verre
+                // Le tirage reflet/réfraction est ÉQUILIBRÉ, pas au taux
+                // du Fresnel : à l'aplomb f ≈ 2 % — un pixel sur
+                // cinquante portait le reflet du ciel, invisible ; en
+                // rasant l'inverse, et le débruiteur écrasait la
+                // minorité (l'eau « bain d'étain » d'Anthony, vu au
+                // bac). Chaque branche garde ≥ 25 % des chemins et le
+                // throughput se re-pondère (f/q, (1−f)/(1−q)) :
+                // l'espérance est EXACTE, seule la répartition du bruit
+                // change — les deux couches existent à chaque angle,
+                // c'est ce que l'œil attend de l'eau.
+                let q = clamp(f, 0.25, 0.75);
+                if rand(state) < q {
+                    rd = reflect(rd, n);
+                    ro = p + n * SHADOW_BIAS;
+                    throughput *= f / q;
+                } else {
+                    rd = normalize(refr);
+                    ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
+                    // la teinte du verre, et le poids du tirage
+                    throughput *= hit.albedo * ((1.0 - f) / (1.0 - q));
+                }
             }
             prev_pdf = -1.0; // delta : la NEE ne concurrence jamais
             // La roulette russe s'applique AUSSI aux chaînes de verre :
@@ -2371,6 +2389,15 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // le reflet comme du bruit sur une surface colorée.
             diffuse = prim.albedo * (1.0 - prim.metallic) * (1.0 - prim.reflectivity);
             specular = mix(vec3f(prim.reflectivity), prim.albedo, prim.metallic);
+            // Une surface TRANSMISSIVE (verre, eau) : ce que le pixel
+            // montre est un mélange reflet/derrière — pour le débruiteur
+            // c'est une surface spéculaire, pas une matière diffuse à
+            // F0 2 % (il prenait le reflet du ciel pour du bruit et
+            // l'eau virait à l'étain).
+            if prim.transmission > 0.5 {
+                specular = vec3f(0.5);
+                diffuse = vec3f(0.0);
+            }
             // Clampée : les triangles de LAMPE transportent leur aire
             // dans ce champ (pour le MIS) — le débruiteur n'a pas à la voir.
             roughness = clamp(prim.roughness, 0.0, 1.0);

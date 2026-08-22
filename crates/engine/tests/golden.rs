@@ -903,24 +903,46 @@ fn dump_bac() {
     };
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
     std::fs::create_dir_all(&dir).unwrap();
-    let pixels = engine::offscreen::render_to_rgba_configured(
-        &gpu,
-        OffscreenMode::RayTraced,
-        WIDTH,
-        HEIGHT,
-        &camera,
-        TIME,
-        1,
-        engine::offscreen::OffscreenConfig {
-            average_frames: 64,
-            ..Default::default()
+    let mut shoot = |name: &str, cam: &Camera| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                average_frames: 64,
+                ..Default::default()
+            },
+        )
+        .expect("rendu bac");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    shoot("bac", &camera);
+    // Vu de DESSUS (l'aplomb : on doit voir le fond ET un voile de
+    // ciel) et en RASANT (le reflet domine mais le fond doit rester
+    // lisible) — les deux angles du verdict d'Anthony.
+    shoot(
+        "bac-dessus",
+        &Camera {
+            eye: glam::Vec3::new(9.0, 1.6, 8.2),
+            target: glam::Vec3::new(9.0, -0.8, 9.0),
+            ..Camera::default_orbit()
         },
-    )
-    .expect("rendu bac");
-    image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
-        .unwrap()
-        .save(dir.join("bac.png"))
-        .unwrap();
+    );
+    shoot(
+        "bac-rasant",
+        &Camera {
+            eye: glam::Vec3::new(7.3, -0.38, 7.3),
+            target: glam::Vec3::new(9.6, -0.72, 9.6),
+            ..Camera::default_orbit()
+        },
+    );
 }
 
 #[test]

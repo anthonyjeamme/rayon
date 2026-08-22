@@ -151,6 +151,9 @@ impl Triangle {
     pub fn water(mut self) -> Self {
         self.transmission = 2.0;
         self.reflectivity = 0.02; // F0 de l'eau (IOR 1,33)
+        // Le chemin verre ignore la rugosité (surface delta), mais le
+        // G-buffer la publie : DLSS doit traiter l'eau en MIROIR.
+        self.roughness = 0.05;
         self
     }
 
