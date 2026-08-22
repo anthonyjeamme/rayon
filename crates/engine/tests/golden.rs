@@ -1066,9 +1066,18 @@ fn dump_traine_dlss() {
             }
         }
     }
+    // Sous la lanterne, à la regarder presque à la verticale : la
+    // plaque émissive au centre du cadre, le CIEL derrière — le fond
+    // LOINTAIN où Anthony voit les comètes (sur fond proche, le mur
+    // est éclairé par la même lampe : le contraste est faible et la
+    // traînée invisible).
     let camera = Camera {
-        eye: lamp + glam::Vec3::new(0.3, -1.7, 2.4),
-        target: lamp + glam::Vec3::new(0.0, 0.9, 0.0),
+        eye: glam::Vec3::new(
+            lamp.x + 0.2,
+            (lamp.y - 1.9).max(-0.85),
+            lamp.z + 1.6,
+        ),
+        target: lamp + glam::Vec3::new(0.0, 0.1, 0.0),
         ..Camera::default_orbit()
     };
     let pixels = engine::offscreen::render_to_rgba_configured(
@@ -1094,6 +1103,38 @@ fn dump_traine_dlss() {
     image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
         .unwrap()
         .save(dir.join("traine-dlss.png"))
+        .unwrap();
+    // La CONTRE-ÉPREUVE : caméra POSÉE là où la dérive ARRIVE (l'œil a
+    // monté de drift × 60 frames pendant la chauffe). Ce qui reste dans
+    // le ciel ici est de la skybox (un rai peint n'est pas une comète) —
+    // seule la DIFFÉRENCE entre les deux images accuse le mouvement.
+    let lift = glam::Vec3::new(0.0, 0.072 * 60.0, 0.0);
+    let arrived = Camera {
+        eye: camera.eye + lift,
+        target: camera.target + lift,
+        ..camera
+    };
+    let still = engine::offscreen::render_to_rgba_configured(
+        &gpu,
+        OffscreenMode::RayTraced,
+        WIDTH,
+        HEIGHT,
+        &arrived,
+        TIME,
+        1,
+        engine::offscreen::OffscreenConfig {
+            restir_frames: 60,
+            restir_spatial: true,
+            radiance_cache: true,
+            dlss: true,
+            resident_radius: Some(1),
+            ..Default::default()
+        },
+    )
+    .expect("rendu témoin posé");
+    image::RgbaImage::from_raw(WIDTH, HEIGHT, still)
+        .unwrap()
+        .save(dir.join("traine-statique.png"))
         .unwrap();
 }
 

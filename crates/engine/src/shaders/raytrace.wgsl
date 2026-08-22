@@ -2540,8 +2540,19 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     accum[pixel_index] = total;
 
     let mean = total.rgb / max(total.a, 1.0);
-    // La version linéaire HDR (pré-tone mapping) : c'est elle que DLSS veut.
-    textureStore(out_hdr, vec2i(i32(gid.x), i32(gid.y)), vec4f(mean, 1.0));
+    // La version linéaire HDR (pré-tone mapping) : c'est elle que DLSS
+    // veut. ÉCRÊTÉE à 12 : une lampe non bornée (émission jusqu'à 28)
+    // laisse des COMÈTES dans l'historique du débruiteur dès que la
+    // caméra bouge devant un fond sombre et lointain (le ciel — vu au
+    // saut, sonde dump_traine_dlss). Le tone mapping sature bien avant
+    // 12 : l'écrêtage est invisible à l'image, seule l'énergie que le
+    // débruiteur traîne disparaît. L'accumulateur, lui, garde le brut —
+    // les mesures des tests ne passent pas par ici.
+    textureStore(
+        out_hdr,
+        vec2i(i32(gid.x), i32(gid.y)),
+        vec4f(min(mean, vec3f(12.0)), 1.0),
+    );
     // Le four blanc se mesure en linéaire, et à MI-ÉCHELLE (×0.5) : le
     // bruit de la roulette russe oscille autour de 1.0, et un clamp à 1.0
     // couperait sa moitié haute — perte d'énergie fantôme dans la mesure
@@ -2576,9 +2587,15 @@ fn dedup_main(@builtin(global_invocation_id) gid: vec3u) {
     }
     let key_uv = bitcast<u32>(center.d0.x);
     let key_li = u32(center.d0.w + 0.5);
+    // ÉCHANTILLONNAGE au pas de 2 : 81 taps couvrent la même fenêtre
+    // 17×17 que les 289 d'origine — D est une FRACTION de voisins
+    // porteurs de copie, le sous-échantillonnage en est un estimateur
+    // sans biais, et cCap ne le lit qu'à la puissance 0,1. Mesuré à la
+    // topbar : la passe pesait 2,5 ms sur 18 — plus que l'étage spatial
+    // entier, pour une carte de confiance.
     var copies = 0u;
-    for (var dy = -8; dy <= 8; dy++) {
-        for (var dx = -8; dx <= 8; dx++) {
+    for (var dy = -8; dy <= 8; dy += 2) {
+        for (var dx = -8; dx <= 8; dx += 2) {
             if dx == 0 && dy == 0 {
                 continue;
             }
@@ -2595,7 +2612,7 @@ fn dedup_main(@builtin(global_invocation_id) gid: vec3u) {
             }
         }
     }
-    dup_map[pixel_index] = f32(copies) / 288.0;
+    dup_map[pixel_index] = f32(copies) / 80.0;
 }
 
 // ------------------------------------------------- l'étage spatial ------
