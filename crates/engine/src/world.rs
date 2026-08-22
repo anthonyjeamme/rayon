@@ -44,8 +44,14 @@ pub const BUNKER_CENTER: [f32; 3] = [90.0, 1.0, 90.0];
 
 /// Un chunk généré : la matière et les lampes.
 pub struct Chunk {
-    /// Géométrie solide, en espace MONDE (le TLAS place à l'identité).
+    /// Géométrie solide HORS terrain (pylônes, bacs, reliques…), en
+    /// espace MONDE (le TLAS place à l'identité).
     pub solid: Vec<Triangle>,
+    /// Le TERRAIN du chunk en TROIS niveaux de détail (48², 16², 8²
+    /// cellules, jupes comprises) — les GROUPES DE MAILLAGE v1 : le
+    /// raytracer préconstruit un BLAS par niveau et choisit à la
+    /// frame, par distance, lequel le TLAS pose. Vides hors carte.
+    pub terrain_lods: [Vec<Triangle>; 3],
     /// Les lampes du chunk. Leur géométrie visible est ajoutée par
     /// l'assemblage (l'index global n'est connu qu'à ce moment-là).
     pub lights: Vec<QuadLight>,
@@ -121,6 +127,90 @@ fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
     let c = hashf(xi, zi + 1, salt);
     let d = hashf(xi + 1, zi + 1, salt);
     a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
+}
+
+/// Un PATCH de terrain : la grille cells×cells du chunk sur la fonction
+/// d'altitude globale — les sommets de bord tombent sur les mêmes
+/// coordonnées monde que ceux du voisin DE MÊME résolution, la couture
+/// y est exacte. Entre résolutions différentes, les JUPES (un rideau
+/// vertical d'un mètre sous chaque bord) masquent les fissures en T —
+/// le vieux remède des terrains à LOD, honnête et robuste.
+fn terrain_patch(origin: Vec3, cells: usize) -> Vec<Triangle> {
+    let step = CHUNK_SIZE / cells as f32;
+    let n_at = |x: f32, z: f32| -> Vec3 {
+        let e = 0.18;
+        let dx = terrain_height(x + e, z) - terrain_height(x - e, z);
+        let dz = terrain_height(x, z + e) - terrain_height(x, z - e);
+        Vec3::new(-dx, 2.0 * e, -dz).normalize()
+    };
+    let mut grid = Vec::with_capacity((cells + 1) * (cells + 1));
+    for j in 0..=cells {
+        for i in 0..=cells {
+            let x = origin.x + i as f32 * step;
+            let z = origin.z + j as f32 * step;
+            let p = Vec3::new(x, -1.0 + terrain_height(x, z), z);
+            grid.push((p, n_at(x, z)));
+        }
+    }
+    let albedo_of = |p: Vec3, n: Vec3| -> [f32; 3] {
+        let h = p.y + 1.0;
+        let prairie = [0.16, 0.24, 0.12];
+        let terre = [0.27, 0.23, 0.18];
+        let roche = [0.33, 0.31, 0.29];
+        let neige = [0.78, 0.80, 0.84];
+        let t = (h / 7.0).clamp(0.0, 1.0);
+        let mut c = [
+            prairie[0] + (terre[0] - prairie[0]) * t,
+            prairie[1] + (terre[1] - prairie[1]) * t,
+            prairie[2] + (terre[2] - prairie[2]) * t,
+        ];
+        if n.y < 0.78 {
+            c = roche;
+        }
+        if h > 10.0 {
+            let s = ((h - 10.0) / 3.0).clamp(0.0, 1.0);
+            for (ci, ni) in c.iter_mut().zip(neige) {
+                *ci += (ni - *ci) * s;
+            }
+        }
+        c
+    };
+    let mut out = Vec::with_capacity(cells * cells * 2 + cells * 8);
+    for j in 0..cells {
+        for i in 0..cells {
+            let (pa, na) = grid[j * (cells + 1) + i];
+            let (pb, nb) = grid[j * (cells + 1) + i + 1];
+            let (pc, nc) = grid[(j + 1) * (cells + 1) + i + 1];
+            let (pd, nd) = grid[(j + 1) * (cells + 1) + i];
+            let center = (pa + pc) * 0.5;
+            let alb = albedo_of(center, (na + nc).normalize());
+            out.push(Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03).with_roughness(0.92));
+            out.push(Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03).with_roughness(0.92));
+        }
+    }
+    // Les jupes : chaque arête de bord descend d'un mètre.
+    let roche = [0.30, 0.28, 0.26];
+    let mut skirt = |a: Vec3, b: Vec3| {
+        let a2 = a - Vec3::new(0.0, 1.0, 0.0);
+        let b2 = b - Vec3::new(0.0, 1.0, 0.0);
+        out.push(Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92));
+        out.push(Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92));
+    };
+    for k in 0..cells {
+        let (a, _) = grid[k];
+        let (b, _) = grid[k + 1];
+        skirt(a, b);
+        let (a, _) = grid[cells * (cells + 1) + k];
+        let (b, _) = grid[cells * (cells + 1) + k + 1];
+        skirt(b, a);
+        let (a, _) = grid[k * (cells + 1)];
+        let (b, _) = grid[(k + 1) * (cells + 1)];
+        skirt(b, a);
+        let (a, _) = grid[k * (cells + 1) + cells];
+        let (b, _) = grid[(k + 1) * (cells + 1) + cells];
+        skirt(a, b);
+    }
+    out
 }
 
 /// Somme d'octaves de bruit de valeur — le relief à toutes les échelles.
@@ -265,6 +355,7 @@ impl World {
                 solid,
                 lights,
                 flora: Vec::new(),
+                terrain_lods: [Vec::new(), Vec::new(), Vec::new()],
             };
         }
 
@@ -275,78 +366,20 @@ impl World {
                 solid,
                 lights,
                 flora: Vec::new(),
+                terrain_lods: [Vec::new(), Vec::new(), Vec::new()],
             };
         }
 
-        // LE TERRAIN : un patch de 48×48 cellules (25 cm) sur la
-        // fonction d'altitude GLOBALE — les sommets de bord tombent sur
-        // les mêmes coordonnées monde que ceux du chunk voisin, la
-        // couture est exacte par construction. Normales au gradient
-        // (différences centrées), couleur par pente et altitude :
-        // prairie, terre, roche aux pentes, neige aux sommets.
-        {
-            const CELLS: usize = 48;
-            let step = CHUNK_SIZE / CELLS as f32;
-            let h_at = |i: usize, j: usize| -> Vec3 {
-                let x = origin.x + i as f32 * step;
-                let z = origin.z + j as f32 * step;
-                Vec3::new(x, -1.0 + terrain_height(x, z), z)
-            };
-            let n_at = |p: Vec3| -> Vec3 {
-                let e = 0.18;
-                let dx = terrain_height(p.x + e, p.z) - terrain_height(p.x - e, p.z);
-                let dz = terrain_height(p.x, p.z + e) - terrain_height(p.x, p.z - e);
-                Vec3::new(-dx, 2.0 * e, -dz).normalize()
-            };
-            let mut grid = Vec::with_capacity((CELLS + 1) * (CELLS + 1));
-            for j in 0..=CELLS {
-                for i in 0..=CELLS {
-                    let p = h_at(i, j);
-                    grid.push((p, n_at(p)));
-                }
-            }
-            let albedo_of = |p: Vec3, n: Vec3| -> [f32; 3] {
-                let h = p.y + 1.0;
-                let prairie = [0.16, 0.24, 0.12];
-                let terre = [0.27, 0.23, 0.18];
-                let roche = [0.33, 0.31, 0.29];
-                let neige = [0.78, 0.80, 0.84];
-                let t = (h / 7.0).clamp(0.0, 1.0);
-                let mut c = [
-                    prairie[0] + (terre[0] - prairie[0]) * t,
-                    prairie[1] + (terre[1] - prairie[1]) * t,
-                    prairie[2] + (terre[2] - prairie[2]) * t,
-                ];
-                if n.y < 0.78 {
-                    c = roche;
-                }
-                if h > 10.0 {
-                    let s = ((h - 10.0) / 3.0).clamp(0.0, 1.0);
-                    for (ci, ni) in c.iter_mut().zip(neige) {
-                        *ci += (ni - *ci) * s;
-                    }
-                }
-                c
-            };
-            for j in 0..CELLS {
-                for i in 0..CELLS {
-                    let (pa, na) = grid[j * (CELLS + 1) + i];
-                    let (pb, nb) = grid[j * (CELLS + 1) + i + 1];
-                    let (pc, nc) = grid[(j + 1) * (CELLS + 1) + i + 1];
-                    let (pd, nd) = grid[(j + 1) * (CELLS + 1) + i];
-                    let center = (pa + pc) * 0.5;
-                    let alb = albedo_of(center, (na + nc).normalize());
-                    solid.push(
-                        Triangle::smooth(pa, pc, pb, na, nc, nb, alb, 0.03)
-                            .with_roughness(0.92),
-                    );
-                    solid.push(
-                        Triangle::smooth(pa, pd, pc, na, nd, nc, alb, 0.03)
-                            .with_roughness(0.92),
-                    );
-                }
-            }
-        }
+        // LE TERRAIN, en trois GROUPES de détail : 48² (25 cm), 16²
+        // (75 cm), 8² (1,5 m) — le raytracer pose l'un des trois par
+        // distance, chaque frame. Cuit trois fois la même fonction
+        // d'altitude : entre chunks de même niveau la couture est
+        // exacte, entre niveaux les jupes couvrent.
+        let terrain_lods = [
+            terrain_patch(origin, 48),
+            terrain_patch(origin, 16),
+            terrain_patch(origin, 8),
+        ];
         let playfield = ring <= 1;
 
         // Une boîte posée au sol : le legos de tout le chunk.
@@ -602,7 +635,12 @@ impl World {
             ));
         }
 
-        Chunk { solid, lights, flora }
+        Chunk {
+            solid,
+            lights,
+            flora,
+            terrain_lods,
+        }
     }
 
     /// Les couches de texture des briques (pour les tests).

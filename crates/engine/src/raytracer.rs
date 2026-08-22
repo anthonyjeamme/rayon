@@ -553,6 +553,36 @@ struct ChunkGpu {
     size: wgpu::BlasTriangleGeometrySizeDescriptor,
     blas: wgpu::Blas,
     tri_count: usize,
+    /// Les GROUPES de terrain : un BLAS par niveau de détail,
+    /// préconstruits — la sélection par distance ne fait que choisir
+    /// lequel le TLAS pose, chaque frame, sans rien reconstruire.
+    terrain: [TerrainLodGpu; 3],
+}
+
+/// Un niveau de terrain d'un chunk : son BLAS, prêt. Les triangles
+/// vivent dans le Chunk (assemblage des attributs + cuisson oracle).
+struct TerrainLodGpu {
+    _vertex_buffer: wgpu::Buffer,
+    _index_buffer: wgpu::Buffer,
+    size: wgpu::BlasTriangleGeometrySizeDescriptor,
+    blas: wgpu::Blas,
+    tri_count: usize,
+}
+
+/// Quel niveau de terrain pour ce chunk, vu de cet œil ? Des paliers
+/// nets — le BLAS étant préconstruit, le swap est gratuit ; le petit
+/// « pop » à la frontière est couvert par les jupes et la distance.
+fn terrain_lod_for(key: (i32, i32), eye: Vec3) -> usize {
+    let cx = (key.0 as f32 + 0.5) * crate::world::CHUNK_SIZE;
+    let cz = (key.1 as f32 + 0.5) * crate::world::CHUNK_SIZE;
+    let d = ((eye.x - cx).powi(2) + (eye.z - cz).powi(2)).sqrt();
+    if d < 30.0 {
+        0
+    } else if d < 60.0 {
+        1
+    } else {
+        2
+    }
 }
 
 /// Une VARIANTE de flore : le maillage LOCAL (attributs du groupé +
@@ -686,9 +716,13 @@ pub struct RayTracer {
     /// Les variantes de FLORE : maillage local + BLAS partagé chacune —
     /// instanciées par le TLAS dans chaque chunk résident.
     flora_slots: Vec<FloraGpu>,
-    /// La fin de la région [chunks | flore] du TLAS : les personnages
-    /// commencent là (réécrits chaque frame par refresh_tlas_instances).
+    /// La fin de la région [chunks | flore] du TLAS : le terrain puis
+    /// les personnages commencent là (réécrits chaque frame).
     tlas_flora_end: usize,
+    /// Le DÉCOUPAGE de static_region par chunk : (clé, plage des props,
+    /// plages des trois niveaux de terrain). Le TLAS pointe le niveau
+    /// choisi ; la cuisson oracle recopie props + niveau choisi.
+    chunk_regions: Vec<((i32, i32), std::ops::Range<usize>, [std::ops::Range<usize>; 3])>,
     /// Les instances de la horde : (espèce, transformation monde).
     instances: Vec<(u32, glam::Mat4)>,
     /// Les transformations de la frame PRÉCÉDENTE — les motion vectors
@@ -1947,6 +1981,7 @@ impl RayTracer {
             slots,
             flora_slots,
             tlas_flora_end: 0,
+            chunk_regions: Vec::new(),
             instances_prev: instances.clone(),
             instances,
             character_clips,
@@ -2289,6 +2324,29 @@ impl RayTracer {
             if !flat.is_empty() {
                 queue.write_buffer(&vertex_buffer, 0, bytemuck::cast_slice(&flat));
             }
+            // Les trois niveaux de terrain : un BLAS chacun, montés ici,
+            // construits avec la fournée.
+            let terrain = std::array::from_fn(|l| {
+                let tris = &chunk.terrain_lods[l];
+                let (vb, ib, size, blas) = make_blas_raw(
+                    &gpu.device,
+                    "BLAS terrain",
+                    tris.len().max(1),
+                    false,
+                );
+                let flat: Vec<[f32; 3]> =
+                    tris.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
+                if !flat.is_empty() {
+                    queue.write_buffer(&vb, 0, bytemuck::cast_slice(&flat));
+                }
+                TerrainLodGpu {
+                    _vertex_buffer: vb,
+                    _index_buffer: ib,
+                    size,
+                    blas,
+                    tri_count: tris.len(),
+                }
+            });
             self.chunks_gpu.insert(
                 key,
                 ChunkGpu {
@@ -2298,6 +2356,7 @@ impl RayTracer {
                     size,
                     blas,
                     tri_count,
+                    terrain,
                 },
             );
             fresh.push(key);
@@ -2310,9 +2369,9 @@ impl RayTracer {
                     });
             let entries: Vec<wgpu::BlasBuildEntry> = fresh
                 .iter()
-                .map(|k| {
+                .flat_map(|k| {
                     let c = &self.chunks_gpu[k];
-                    wgpu::BlasBuildEntry {
+                    std::iter::once(wgpu::BlasBuildEntry {
                         blas: &c.blas,
                         geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
                             wgpu::BlasTriangleGeometry {
@@ -2326,7 +2385,22 @@ impl RayTracer {
                                 transform_buffer_offset: None,
                             },
                         ]),
-                    }
+                    })
+                    .chain(c.terrain.iter().map(|t| wgpu::BlasBuildEntry {
+                        blas: &t.blas,
+                        geometry: wgpu::BlasGeometries::TriangleGeometries(vec![
+                            wgpu::BlasTriangleGeometry {
+                                size: &t.size,
+                                vertex_buffer: &t._vertex_buffer,
+                                first_vertex: 0,
+                                vertex_stride: 12,
+                                index_buffer: Some(&t._index_buffer),
+                                first_index: Some(0),
+                                transform_buffer: None,
+                                transform_buffer_offset: None,
+                            },
+                        ]),
+                    }))
                 })
                 .collect();
             encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
@@ -2337,13 +2411,25 @@ impl RayTracer {
         // lampes renumérotées GLOBALEMENT au passage (le triangle de
         // lampe porte l'index de SA lampe dans le buffer résident).
         self.static_region.clear();
+        self.chunk_regions.clear();
         let mut lights: Vec<QuadLight> = Vec::new();
         let mut bases: Vec<(usize, (i32, i32))> = Vec::new();
         for &key in &ready {
             let slot = &self.chunks_gpu[&key];
             bases.push((self.static_region.len(), key));
             let light_base = lights.len();
+            let props_start = self.static_region.len();
             self.static_region.extend(slot.chunk.geometry(light_base));
+            let props_end = self.static_region.len();
+            // Les trois niveaux de terrain, bout à bout : le TLAS ne
+            // posera qu'UN des trois, mais leurs attributs vivent tous
+            // dans le groupé (le swap de niveau est alors gratuit).
+            let lod_ranges = std::array::from_fn(|l| {
+                let start = self.static_region.len();
+                self.static_region.extend_from_slice(&slot.chunk.terrain_lods[l]);
+                start..self.static_region.len()
+            });
+            self.chunk_regions.push((key, props_start..props_end, lod_ranges));
             lights.extend_from_slice(&slot.chunk.lights);
         }
         assert!(
@@ -2407,16 +2493,16 @@ impl RayTracer {
             }
         }
         self.tlas_flora_end = idx;
-        self.refresh_tlas_instances();
+        self.refresh_tlas_instances(eye);
         self.resident = ready;
         true
     }
 
-    /// (Ré)écrit les instances de PERSONNAGES dans le TLAS, juste après
-    /// les chunks. À chaque frame en voie matérielle : le personnage
-    /// contrôlé change de transformation — les chunks, eux, ne bougent
-    /// qu'au passage d'une frontière (update_residency).
-    fn refresh_tlas_instances(&mut self) {
+    /// (Ré)écrit les instances par-FRAME du TLAS, après [chunks |
+    /// flore] : le TERRAIN (le niveau de détail choisi par distance —
+    /// les groupes de maillage v1) puis les PERSONNAGES. À chaque frame
+    /// en voie matérielle.
+    fn refresh_tlas_instances(&mut self, eye: Vec3) {
         let mut species_base = self.static_region.len();
         let species_bases: Vec<usize> = self
             .slots
@@ -2427,8 +2513,31 @@ impl RayTracer {
                 b
             })
             .collect();
+        let chunk_regions = &self.chunk_regions;
+        let chunks_gpu = &self.chunks_gpu;
         let tlas = &mut self.tlas;
         let mut idx = self.tlas_flora_end;
+        // Le terrain : UN niveau par chunk, celui que la distance élit.
+        // Le swap est gratuit (BLAS préconstruits, attributs déjà
+        // montés) — c'est toute l'architecture : choisir, pas refaire.
+        let identity = to_rows_4x3(&glam::Mat4::IDENTITY);
+        for (key, _props, lods) in chunk_regions {
+            let Some(cg) = chunks_gpu.get(key) else {
+                continue;
+            };
+            let lod = terrain_lod_for(*key, eye);
+            let t = &cg.terrain[lod];
+            if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+                continue;
+            }
+            tlas[idx] = Some(wgpu::TlasInstance::new(
+                &t.blas,
+                identity,
+                (lods[lod].start as u32) << 1,
+                0xFF,
+            ));
+            idx += 1;
+        }
         for (slot_index, m) in &self.instances {
             tlas[idx] = Some(wgpu::TlasInstance::new(
                 &self.slots[*slot_index as usize].blas,
@@ -2834,9 +2943,9 @@ impl RayTracer {
                         }
                     }
                 }
-                // Le personnage a pu bouger : son emplacement du TLAS
-                // porte sa transformation de CETTE frame.
-                self.refresh_tlas_instances();
+                // Le personnage a pu bouger (et le terrain changer de
+                // niveau) : leurs emplacements du TLAS se réécrivent.
+                self.refresh_tlas_instances(camera.eye);
                 let static_len = self.static_region.len();
                 // La région des espèces se mesure aux CAPACITÉS des
                 // slots (tri_count), pas aux poses du moment : les bases
@@ -2973,10 +3082,22 @@ impl RayTracer {
                 };
                 let mut current = std::mem::take(&mut self.current_triangles);
                 let mut prev = std::mem::take(&mut self.prev_triangles);
-                bake(false, &self.static_region, &self.slots, &self.instances, &mut current);
+                // Le statique de l'ORACLE : les props de chaque chunk +
+                // LE niveau de terrain que la voie matérielle pose
+                // (même sélection, même œil) — static_region contient
+                // les trois niveaux, en cuire plus d'un doublerait la
+                // matière et l'oracle divergerait.
+                let mut oracle_statics: Vec<Triangle> = Vec::new();
+                for (key, props, lods) in &self.chunk_regions {
+                    oracle_statics.extend_from_slice(&self.static_region[props.clone()]);
+                    let lod = terrain_lod_for(*key, camera.eye);
+                    oracle_statics
+                        .extend_from_slice(&self.static_region[lods[lod].clone()]);
+                }
+                bake(false, &oracle_statics, &self.slots, &self.instances, &mut current);
                 // La scène d'hier se cuit avec les transformations
                 // d'HIER : les motion vectors du personnage en dépendent.
-                bake(true, &self.static_region, &self.slots, &self.instances_prev, &mut prev);
+                bake(true, &oracle_statics, &self.slots, &self.instances_prev, &mut prev);
                 // La FLORE cuite en monde, recette du shader (mat3 de
                 // l'object_to_world sur les normales — l'échelle uniforme
                 // se lave à la normalisation) : l'oracle juge donc
