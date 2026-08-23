@@ -164,6 +164,15 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
             grid.push((p, n_at(x, z)));
         }
     }
+    // Les tuiles LOINTAINES (coquilles > 48 m de l'horizon) : TOUT y est
+    // prairie texturée. À ces distances le shader ne lit plus la texture
+    // (le fondu s'achève à 75 m) mais calcule le mélange herbe/terre PAR
+    // PIXEL — des taches organiques. Toute couleur posée PAR FACE y fait
+    // des carrés de 24-48 m : la roche gris neutre d'abord (blanche en
+    // plein soleil — les « carrés blancs » d'Anthony, 2026-08-23,
+    // vérifiés à la sonde de pixels), une palette par face ensuite
+    // (essayée : carrés encore, en couleur).
+    let far = size > 48.5;
     // La couleur de la face, et « est-ce de la PRAIRIE ? » — la prairie
     // porte la texture du sol, la roche et la neige gardent leur teinte.
     let albedo_of = |p: Vec3, n: Vec3| -> ([f32; 3], bool) {
@@ -181,6 +190,9 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
         if n.y < 0.78 {
             c = roche;
             grassy = false;
+        }
+        if far {
+            grassy = true;
         }
         // (La neige a vécu : posée PAR FACE, elle faisait des carrés de
         // 48 m sur les tuiles grossières de l'horizon. Elle reviendra
@@ -237,8 +249,23 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
     let mut skirt = |a: Vec3, b: Vec3| {
         let a2 = a - Vec3::new(0.0, depth, 0.0);
         let b2 = b - Vec3::new(0.0, depth, 0.0);
-        out.push(Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92));
-        out.push(Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92));
+        let mut t1 = Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92);
+        let mut t2 = Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92);
+        // Au loin, la jupe suit la prairie : un rideau de roche claire
+        // de 48 m face au soleil était le plus GRAND des carrés blancs.
+        // (UV dégénérés — le fondu par pixel fait la couleur, la
+        // texture n'est jamais lue à ces distances.)
+        if far && ground.base > 0.0 {
+            let uv = |p: Vec3| -> [f32; 2] { [p.x / 2.5, p.z / 2.5] };
+            t1 = t1.with_uvs(uv(a), uv(b), uv(b2));
+            t2 = t2.with_uvs(uv(a), uv(b2), uv(a2));
+            for t in [&mut t1, &mut t2] {
+                t.albedo = [1.0, 1.0, 1.0];
+                t.textured = ground.base;
+            }
+        }
+        out.push(t1);
+        out.push(t2);
     };
     for k in 0..cells {
         let (a, _) = grid[k];

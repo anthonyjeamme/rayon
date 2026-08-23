@@ -37,13 +37,12 @@ quand on saute, les lumieres font des trainés, surtout sur le skybox
 
 
 
-Pour la suite, mon ordre : 1) la translucidité du feuillage (court, et ça soigne ton contraste) ; 2) le gros morceau Nanite — la hiérarchie d'amas avec simplification QEM à frontières verrouillées, pour qu'un même mur ou un même arbre mélange des niveaux différents selon la distance de chaque partie (le v1 « un niveau par instance » est maintenant prouvé sur terrain, murs et arbres — c'est la marche d'après) ; 3) en fond de tiroir : les comètes (parquées), et la collision avec les props (le perso traverse toujours pylônes et murs).
+- le gros morceau Nanite — la hiérarchie d'amas avec simplification QEM à frontières verrouillées, pour qu'un même mur ou un même arbre mélange des niveaux différents selon la distance de chaque partie (le v1 « un niveau par instance » est maintenant prouvé sur terrain, murs et arbres — c'est la marche d'après) ;
+/// Géométrie 8. Nanite v2 — hiérarchie d'amas QEM à frontières verrouillées, pour qu'un même mur mélange les niveaux selon la distance de chaque partie. Le v1 « un niveau par instance » est prouvé ; c'est LE gros morceau.
 
 
 
 
-
-0. Retirer les carré "rock" sur les surface penchées
 1. Translucidité du feuillage — court, et ça soigne le contraste ombre/vert de la forêt.
 2. Lampes et émissifs du Bistro (KHR_lights) + décodage des normal maps ddna — pour que le village vive de nuit.
 3. étage spatial de ReSTIR
@@ -59,8 +58,7 @@ Les traînées des lumières au saut (ta note avec le screenshot) — c'est la r
 
 
 
-Test de la chambre noire (ta note) — pièce fermée, soleil dehors, zéro fuite : un excellent oracle de qualité.
-Géométrie 8. Nanite v2 — hiérarchie d'amas QEM à frontières verrouillées, pour qu'un même mur mélange les niveaux selon la distance de chaque partie. Le v1 « un niveau par instance » est prouvé ; c'est LE gros morceau.
+
 
 9. Résidence partielle des scènes invitées — aujourd'hui le Bistro c'est tout ou rien ; le streamer par morceaux comme les chunks.
 
@@ -72,7 +70,7 @@ Robustesse / dette 12. Compression GPU des textures (BCn au lieu de PNG décodé
 
 
 
-
+La transparence ![](attachments/1787444996447-image.png)  met du temps a se stabiliser -> pas ouf
 
 
 

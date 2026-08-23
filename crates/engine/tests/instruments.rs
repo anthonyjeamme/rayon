@@ -907,6 +907,21 @@ fn dump_foret() {
     );
     // Le rendu éclairé + les chronos par passe : LA mesure de charge.
     shoot("foret-sommet", &sommet, None, true);
+    // Les CHAÎNES lointaines de près : le patchwork clair/sombre des
+    // grandes cellules de l'horizon (constat d'Anthony, 2026-08-23 —
+    // « carrés blancs ») se juge ici, en éclairé ET en albédo.
+    let chaines = Camera {
+        eye: glam::Vec3::new(0.0, -10.0, 480.0),
+        target: glam::Vec3::new(120.0, 30.0, 1100.0),
+        ..Camera::default_orbit()
+    };
+    shoot(
+        "chaines-albedo",
+        &chaines,
+        Some(engine::raytracer::DebugView::Albedo),
+        false,
+    );
+    shoot("chaines", &chaines, None, false);
 }
 
 /// LA SCÈNE INVITÉE : le Bistro posé dans sa clairière — une vue
