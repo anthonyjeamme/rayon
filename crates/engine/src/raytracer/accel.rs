@@ -299,13 +299,15 @@ pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
 /// résidence est FORCÉ en L2 : ses cellules de 2 m vivent sur la même
 /// grille et la même bande de relief que la coquille voisine — la
 /// couture du carré est exacte au bit près, sans jupe qui travaille.
-pub(crate) fn terrain_lod_for(key: (i32, i32), eye: Vec3, mobile: bool) -> usize {
-    if mobile {
-        let tiles = (crate::world::SHELL_TILE / crate::world::CHUNK_SIZE) as i32;
-        let sx = ((eye.x / crate::world::SHELL_TILE).floor() as i32).clamp(-7, 6);
-        let sz = ((eye.z / crate::world::SHELL_TILE).floor() as i32).clamp(-7, 6);
-        let (min_x, max_x) = ((sx - 1) * tiles, (sx + 2) * tiles - 1);
-        let (min_z, max_z) = ((sz - 1) * tiles, (sz + 2) * tiles - 1);
+pub(crate) fn terrain_lod_for(
+    key: (i32, i32),
+    eye: Vec3,
+    square: Option<(i32, i32, i32, i32)>,
+) -> usize {
+    // Le bord du carré RÉSIDENT — celui qui est à l'écran, pas celui
+    // que l'œil élirait : pendant qu'un nouveau carré cuit, l'ancien
+    // reste affiché et son anneau L2 doit rester cousu à la coquille.
+    if let Some((min_x, max_x, min_z, max_z)) = square {
         if key.0 == min_x || key.0 == max_x || key.1 == min_z || key.1 == max_z {
             return 2;
         }
@@ -420,10 +422,10 @@ impl RayTracer {
             self.loader.evict_far(eye, 260.0);
         }
         let blocking = !self.async_chunks || self.chunks_gpu.is_empty();
-        for &key in &desired {
-            if blocking {
-                self.loader.get_now(key);
-            } else {
+        if blocking {
+            self.loader.get_now_all(&desired);
+        } else {
+            for &key in &desired {
                 self.loader.request(key);
             }
         }
@@ -433,6 +435,18 @@ impl RayTracer {
             .filter(|&k| self.loader.get(k).is_some())
             .collect();
         if ready == self.resident {
+            return false;
+        }
+        // On n'échange JAMAIS un carré incomplet : chaque échange refait
+        // l'assemblage statique en entier (~170 Mo ×2 pages vers le GPU)
+        // — le faire à chaque chunk livré était les « lenteurs par
+        // à-coup » d'Anthony (2026-08-23). Et l'éclipse des tuiles
+        // d'horizon (rect englobant des prêts) supposait le carré plein :
+        // sur un carré troué, elle retirait la coquille au-dessus de
+        // chunks pas encore livrés — des TROUS transitoires. On garde
+        // donc l'ancien carré à l'écran jusqu'à ce que le nouveau soit
+        // entier : un seul échange, jamais de vide.
+        if ready.len() < desired.len() && !self.resident.is_empty() {
             return false;
         }
 
@@ -700,9 +714,30 @@ impl RayTracer {
             }
         }
         self.tlas_flora_end = idx;
-        self.refresh_tlas_instances(eye);
+        // Le carré résident AVANT le rafraîchissement : l'anneau L2 du
+        // bord se juge sur ce qui est réellement affiché.
         self.resident = ready;
+        self.refresh_tlas_instances(eye);
         true
+    }
+
+    /// Les bornes (chunks inclus) du carré résident AFFICHÉ — None hors
+    /// monde ouvert. C'est sur CE rect que l'anneau du bord reste en L2,
+    /// cousu à la coquille : pas sur la tuile de l'œil, qui peut avoir
+    /// changé pendant que le nouveau carré cuit encore.
+    pub(crate) fn resident_square(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.resident_radius >= 0 || self.resident.is_empty() {
+            return None;
+        }
+        let (mut min_x, mut max_x) = (i32::MAX, i32::MIN);
+        let (mut min_z, mut max_z) = (i32::MAX, i32::MIN);
+        for &(x, z) in &self.resident {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_z = min_z.min(z);
+            max_z = max_z.max(z);
+        }
+        Some((min_x, max_x, min_z, max_z))
     }
 
     /// (Ré)écrit les instances par-FRAME du TLAS, après [chunks |
@@ -723,6 +758,7 @@ impl RayTracer {
         let flora_total: usize = self.flora_slots.iter().map(|f| f.tri_count).sum();
         let chunk_regions = &self.chunk_regions;
         let chunks_gpu = &self.chunks_gpu;
+        let square = self.resident_square();
         let building_slots = &self.building_slots;
         let tree_slots = &self.tree_slots;
         let tlas = &mut self.tlas;
@@ -782,7 +818,7 @@ impl RayTracer {
             let Some(cg) = chunks_gpu.get(key) else {
                 continue;
             };
-            let lod = terrain_lod_for(*key, eye, self.resident_radius < 0);
+            let lod = terrain_lod_for(*key, eye, square);
             let t = &cg.terrain[lod];
             if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
                 continue;

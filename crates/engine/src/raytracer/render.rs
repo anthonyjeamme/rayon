@@ -83,7 +83,10 @@ impl RayTracer {
             self.triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("triangles"),
                 size: (needed * std::mem::size_of::<Triangle>()) as u64,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                // COPY_SRC : recopie GPU→GPU vers la page « d'hier ».
+                usage: wgpu::BufferUsages::STORAGE
+                    | wgpu::BufferUsages::COPY_DST
+                    | wgpu::BufferUsages::COPY_SRC,
                 mapped_at_creation: false,
             });
             self.prev_triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -254,15 +257,12 @@ impl RayTracer {
                 // c'est ici qu'elles trouveront de la place.
                 self.ensure_scene_capacity(&gpu.device, total, false);
                 if !self.hw_static_valid {
-                    // Le statique, pour les DEUX pages : immobile, sa
-                    // position d'hier EST sa position d'aujourd'hui.
+                    // Le statique : UNE traversée du bus, puis la page
+                    // « d'hier » se recopie GPU→GPU (immobile, sa
+                    // position d'hier EST sa position d'aujourd'hui —
+                    // et ~170 Mo de moins par échange de résidence).
                     queue.write_buffer(
                         &self.triangle_buffer,
-                        0,
-                        bytemuck::cast_slice(&self.static_region),
-                    );
-                    queue.write_buffer(
-                        &self.prev_triangle_buffer,
                         0,
                         bytemuck::cast_slice(&self.static_region),
                     );
@@ -283,14 +283,28 @@ impl RayTracer {
                                 off,
                                 bytemuck::cast_slice(&f.tris),
                             );
-                            queue.write_buffer(
-                                &self.prev_triangle_buffer,
-                                off,
-                                bytemuck::cast_slice(&f.tris),
-                            );
                         }
                         off += (f.tri_count * std::mem::size_of::<Triangle>()) as u64;
                     }
+                    // Tout l'immobile d'un bloc : [statique | espèces |
+                    // flore … scène]. La tranche des espèces au milieu
+                    // sera réécrite par la frame juste après — copier
+                    // large et laisser la frame repasser dessus est
+                    // plus simple que deux copies trouées.
+                    let immobile_end = off;
+                    let mut enc =
+                        gpu.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("page d'hier du statique"),
+                            });
+                    enc.copy_buffer_to_buffer(
+                        &self.triangle_buffer,
+                        0,
+                        &self.prev_triangle_buffer,
+                        0,
+                        immobile_end,
+                    );
+                    queue.submit([enc.finish()]);
                     self.hw_static_valid = true;
                 }
                 let tail_off = (static_len * std::mem::size_of::<Triangle>()) as u64;
@@ -380,9 +394,10 @@ impl RayTracer {
                 // les trois niveaux, en cuire plus d'un doublerait la
                 // matière et l'oracle divergerait.
                 let mut oracle_statics: Vec<Triangle> = Vec::new();
+                let square = self.resident_square();
                 for (key, props, lods) in &self.chunk_regions {
                     oracle_statics.extend_from_slice(&self.static_region[props.clone()]);
-                    let lod = terrain_lod_for(*key, camera.eye, self.resident_radius < 0);
+                    let lod = terrain_lod_for(*key, camera.eye, square);
                     oracle_statics
                         .extend_from_slice(&self.static_region[lods[lod].clone()]);
                 }

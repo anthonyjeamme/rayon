@@ -22,6 +22,9 @@ pub(crate) struct Assets {
     pub(crate) dirt: BrickMaps,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
     pub(crate) flora: Vec<Vec<Triangle>>,
+    /// Les indices de flore admis en PRAIRIE (les brins, pas les
+    /// nappes denses qui s'auto-ombrent en noir).
+    pub(crate) prairie_variants: Vec<u32>,
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
     /// La scène invitée (RAYON_SCENE), déjà en espace scène.
     pub(crate) scene: Vec<Triangle>,
@@ -323,6 +326,22 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             }
         }
     };
+    // Les variantes admises en PRAIRIE : celles dont les UV restent
+    // dans la moitié gauche de l'atlas — les brins. Les îlots de
+    // droite (u > 0,75) sont les NAPPES DENSES du pack : leurs cartons
+    // opaques aux rayons d'ombre se croisent et s'ombrent mutuellement
+    // en NOIR (sonde probe_herbe_variantes — variantes 1 et 2 chez
+    // nous). Le jardin de démo les garde (références des tests).
+    let prairie_variants: Vec<u32> = flora
+        .iter()
+        .enumerate()
+        .filter(|(_, tris)| {
+            tris.iter()
+                .flat_map(|t| [t.uv0[0], t.uv1[0], t.uv2[0]])
+                .all(|u| u <= 0.75)
+        })
+        .map(|(i, _)| i as u32)
+        .collect();
 
     // Le SOL (Megascans wild_grass, assets/textures) : la prairie cesse
     // d'être une couleur plate — couleur, relief et rugosité, en UV
@@ -631,9 +650,47 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         // Niveau 0 puis la chaîne : chaque niveau est la moyenne 2×2
         // du précédent. (Les couleurs sont encodées sRGB — la moyenne
         // en octets est légèrement sombre, l'approximation classique.)
+        //
+        // L'ALPHA des découpes doit garder sa COUVERTURE à chaque
+        // niveau : moyenné brut, il converge vers ~0,4-0,5 partout —
+        // et le test « a ≥ 0,5 » rendait les cartons d'herbe OPAQUES
+        // en entier dès le mip 3 (les piliers gris du contre-jour, les
+        // « trous » noirs de la capture d'Anthony, 2026-08-23 soir).
+        // Remède classique : à chaque niveau, remettre l'alpha à
+        // l'échelle pour que la même FRACTION de texels passe la
+        // coupure qu'au niveau 0. Les cartes opaques (couverture 1)
+        // ne sont pas touchées.
+        let coverage = |px: &[u8], thresh: f32| -> f64 {
+            let n = (px.len() / 4).max(1);
+            px.chunks_exact(4).filter(|p| p[3] as f32 >= thresh).count() as f64 / n as f64
+        };
+        let cov0 = coverage(data, 128.0);
+        let preserve_coverage = cov0 > 0.001 && cov0 < 0.999;
         let mut level_data = data.clone();
+        let mut upload;
         let mut dim = layer_dim;
         for level in 0..mip_levels {
+            // La copie ENVOYÉE : alpha remis à l'échelle. La chaîne de
+            // calcul (level_data) reste brute — l'échelle ne doit pas
+            // se composer de niveau en niveau.
+            upload = level_data.clone();
+            if level > 0 && preserve_coverage {
+                let (mut lo, mut hi) = (0.25f32, 8.0f32);
+                for _ in 0..24 {
+                    let mid = 0.5 * (lo + hi);
+                    // a·k ≥ 127,5 ⇔ a ≥ 127,5/k : la couverture croît
+                    // avec k, la dichotomie s'y appuie.
+                    if coverage(&level_data, 127.5 / mid) < cov0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let k = 0.5 * (lo + hi);
+                for p in upload.chunks_exact_mut(4) {
+                    p[3] = (p[3] as f32 * k).min(255.0) as u8;
+                }
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &texture_array,
@@ -645,7 +702,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                &level_data,
+                &upload,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
                     bytes_per_row: Some(4 * dim),
@@ -664,14 +721,31 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             let mut next = vec![0u8; (half * half * 4) as usize];
             for y in 0..half as usize {
                 for x in 0..half as usize {
-                    for c in 0..4 {
-                        let a = level_data[((2 * y) * dim as usize + 2 * x) * 4 + c] as u16;
-                        let b = level_data[((2 * y) * dim as usize + 2 * x + 1) * 4 + c] as u16;
-                        let d = level_data[((2 * y + 1) * dim as usize + 2 * x) * 4 + c] as u16;
-                        let e =
-                            level_data[((2 * y + 1) * dim as usize + 2 * x + 1) * 4 + c] as u16;
-                        next[(y * half as usize + x) * 4 + c] = ((a + b + d + e + 2) / 4) as u8;
+                    let px = |dy: usize, dx: usize| {
+                        &level_data[((2 * y + dy) * dim as usize + 2 * x + dx) * 4..][..4]
+                    };
+                    let quad = [px(0, 0), px(0, 1), px(1, 0), px(1, 1)];
+                    // Le RGB se moyenne PONDÉRÉ PAR L'ALPHA : sous les
+                    // texels transparents d'un feuillage découpé, le RGB
+                    // est noir — la moyenne brute le saignait dans les
+                    // brins, et les touffes d'herbe viraient en taches
+                    // noires au loin (les « trous » de la capture
+                    // d'Anthony, 2026-08-23 soir). Les cartes opaques
+                    // (sol, normales, rugosité : alpha 255 partout)
+                    // retombent exactement sur la moyenne brute.
+                    let wa: u32 = quad.iter().map(|p| p[3] as u32).sum();
+                    let out = &mut next[(y * half as usize + x) * 4..][..4];
+                    for c in 0..3 {
+                        let plain: u32 = quad.iter().map(|p| p[c] as u32).sum();
+                        out[c] = if wa > 0 {
+                            let weighted: u32 =
+                                quad.iter().map(|p| p[c] as u32 * p[3] as u32).sum();
+                            ((weighted + wa / 2) / wa) as u8
+                        } else {
+                            ((plain + 2) / 4) as u8
+                        };
                     }
+                    out[3] = ((wa + 2) / 4) as u8;
                 }
             }
             level_data = next;
@@ -788,6 +862,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         dirt,
         building_lods,
         flora,
+        prairie_variants,
         tree_lods,
         scene,
         scene_lights,

@@ -1948,3 +1948,44 @@ fn dump_hw_sw_pair() {
     );
 }
 
+
+/// SONDE CPU : la carte d'identité UV des variantes d'herbe. Les
+/// variantes « nappe dense » (îlots à droite de l'atlas, u > ~0,7)
+/// s'auto-ombrent en noir (cartons opaques aux rayons d'ombre qui se
+/// croisent) — la prairie doit les écarter. Impression des bornes UV
+/// et de l'aire moyenne des cartons par variante.
+#[test]
+#[ignore]
+fn probe_herbe_variantes() {
+    let vars = engine::mesh::load_gltf_variants(
+        concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/nature/grass/vlkhcbxia_tier_1.gltf"
+        ),
+        "_LOD2",
+        1.0,
+        0.0,
+        0.0,
+    )
+    .expect("herbe");
+    for (i, v) in vars.iter().enumerate() {
+        let (mut u0, mut u1) = (f32::INFINITY, f32::NEG_INFINITY);
+        let mut area = 0.0f64;
+        for t in v {
+            for uv in [t.uv0, t.uv1, t.uv2] {
+                u0 = u0.min(uv[0]);
+                u1 = u1.max(uv[0]);
+            }
+            let e1 = [t.v1[0] - t.v0[0], t.v1[1] - t.v0[1], t.v1[2] - t.v0[2]];
+            let e2 = [t.v2[0] - t.v0[0], t.v2[1] - t.v0[1], t.v2[2] - t.v0[2]];
+            let cx = e1[1] * e2[2] - e1[2] * e2[1];
+            let cy = e1[2] * e2[0] - e1[0] * e2[2];
+            let cz = e1[0] * e2[1] - e1[1] * e2[0];
+            area += 0.5 * ((cx * cx + cy * cy + cz * cz) as f64).sqrt();
+        }
+        println!(
+            "variante {i} : {} tris, u [{u0:.2}..{u1:.2}], aire {area:.2}",
+            v.len()
+        );
+    }
+}

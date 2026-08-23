@@ -296,6 +296,7 @@ impl RayTracer {
             dirt,
             building_lods,
             flora,
+            prairie_variants,
             tree_lods,
             scene,
             scene_lights,
@@ -327,6 +328,7 @@ impl RayTracer {
         // oracles). Le BÂTIMENT aussi a quitté le monde : c'est une
         // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
+        world.set_prairie_variants(prairie_variants);
         world.set_ground_maps(ground);
         world.set_ground_disp(ground_disp);
         let loader = crate::world::ChunkLoader::new(world);
@@ -354,7 +356,11 @@ impl RayTracer {
         let triangle_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("triangles"),
             size: (triangle_count * std::mem::size_of::<Triangle>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            // COPY_SRC : la page « d'hier » du statique se recopie
+            // GPU→GPU depuis celle-ci à l'échange de résidence.
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
             mapped_at_creation: false,
         });
         // Les buffers RÉSERVÉS aux oracles logiciels (positions chaudes,

@@ -112,6 +112,9 @@ pub struct World {
     /// les maillages vivent chez le raytracer (BLAS partagés), le monde
     /// ne sème que des transformations.
     flora_variants: usize,
+    /// Les variantes ADMISES en prairie (voir set_prairie_variants) —
+    /// vide : toutes.
+    prairie_variants: Vec<u32>,
     /// Les cartes du SOL (couleur/relief/rugosité de la prairie) —
     /// zéros par défaut : terrain aux couleurs unies (les tests du
     /// monde n'ont pas de tableau de textures).
@@ -466,6 +469,7 @@ impl World {
         Self {
             brick,
             flora_variants: 0,
+            prairie_variants: Vec::new(),
             ground: BrickMaps::default(),
             ground_disp: crate::displace::HeightMap::flat(),
             cache: HashMap::new(),
@@ -483,6 +487,15 @@ impl World {
     /// première génération.
     pub fn set_flora_variants(&mut self, count: usize) {
         self.flora_variants = count;
+    }
+
+    /// Les variantes admises dans la PRAIRIE (indices dans la flore).
+    /// Les « nappes denses » du pack en sont écartées : leurs cartons
+    /// opaques aux rayons d'ombre se croisent et s'ombrent en NOIR
+    /// (les taches de la capture d'Anthony, 2026-08-23 soir). Vide =
+    /// toutes les variantes (l'ancien tirage).
+    pub fn set_prairie_variants(&mut self, allowed: Vec<u32>) {
+        self.prairie_variants = allowed;
     }
 
     /// Déclare les cartes du SOL (couches du tableau de textures). À
@@ -632,14 +645,24 @@ impl World {
         // des oracles ne la voit jamais.
         let mut prairie: Vec<(u32, glam::Mat4)> = Vec::new();
         if self.flora_variants > 0 && ring >= 3 {
-            for gz in 0..5u32 {
-                for gx in 0..5u32 {
-                    let salt = 2000 + gz * 5 + gx;
+            // 8×8 : la grille 5×5 faisait une steppe clairsemée (une
+            // touffe par 5,8 m² — la capture d'Anthony, 2026-08-23
+            // soir). 64 touffes par chunk = une par 2,25 m², ~9 000
+            // instances TLAS sur le carré résident : sous le plafond
+            // (16 384), et le coût GPU se mesure aux vues prairie.
+            const GRID: u32 = 8;
+            for gz in 0..GRID {
+                for gx in 0..GRID {
+                    let salt = 2000 + gz * GRID + gx;
+                    // Les décalages de sel s'espacent de 64 (la taille
+                    // de la grille) : deux cellules ne partagent jamais
+                    // un tirage.
                     let px = origin.x
-                        + (gx as f32 + 0.15 + hashf(cx, cz, salt) * 0.7) * (CHUNK_SIZE / 5.0);
+                        + (gx as f32 + 0.15 + hashf(cx, cz, salt) * 0.7)
+                            * (CHUNK_SIZE / GRID as f32);
                     let pz = origin.z
-                        + (gz as f32 + 0.15 + hashf(cx, cz, salt + 25) * 0.7)
-                            * (CHUNK_SIZE / 5.0);
+                        + (gz as f32 + 0.15 + hashf(cx, cz, salt + 64) * 0.7)
+                            * (CHUNK_SIZE / GRID as f32);
                     // De l'herbe seulement : plaque d'herbe du masque
                     // (jumeau du shader), hors flaque, pente douce.
                     let gmask = 0.7 * gnoise_cpu(px * 0.026, pz * 0.026)
@@ -657,9 +680,14 @@ impl World {
                         continue; // pente raide : la roche reste nue
                     }
                     let hy = terrain_height(px, pz);
-                    let var = (hash(cx, cz, salt + 50) as usize) % self.flora_variants;
-                    let yaw = hashf(cx, cz, salt + 75) * std::f32::consts::TAU;
-                    let scale = 1.8 + hashf(cx, cz, salt + 100) * 1.4;
+                    let var = if self.prairie_variants.is_empty() {
+                        ((hash(cx, cz, salt + 128) as usize) % self.flora_variants) as u32
+                    } else {
+                        self.prairie_variants
+                            [(hash(cx, cz, salt + 128) as usize) % self.prairie_variants.len()]
+                    };
+                    let yaw = hashf(cx, cz, salt + 192) * std::f32::consts::TAU;
+                    let scale = 1.8 + hashf(cx, cz, salt + 256) * 1.4;
                     prairie.push((
                         var as u32,
                         glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
@@ -998,18 +1026,33 @@ impl ChunkLoader {
         let gen = Arc::new(gen);
         let (req_tx, req_rx) = std::sync::mpsc::channel::<(i32, i32)>();
         let (res_tx, res_rx) = std::sync::mpsc::channel();
-        let worker = gen.clone();
-        std::thread::Builder::new()
-            .name("chunk-loader".into())
-            .spawn(move || {
-                while let Ok((cx, cz)) = req_rx.recv() {
+        // PLUSIEURS fournils : au passage d'une tuile de 48 m, le carré
+        // mobile réclame ~48 chunks d'un coup — un seul thread les
+        // cuisait en file (des secondes de carré incomplet). La recette
+        // étant pure (`&self`, déterministe au bit près), les cuissons
+        // se partagent sans autre précaution qu'un tour de rôle sur la
+        // file des demandes.
+        let req_rx = Arc::new(std::sync::Mutex::new(req_rx));
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(2)
+            .clamp(2, 6);
+        for w in 0..workers {
+            let rx = req_rx.clone();
+            let tx = res_tx.clone();
+            let worker = gen.clone();
+            std::thread::Builder::new()
+                .name(format!("chunk-loader-{w}"))
+                .spawn(move || loop {
+                    let key = { rx.lock().expect("file chunk-loader").recv() };
+                    let Ok((cx, cz)) = key else { break };
                     let chunk = Arc::new(worker.generate(cx, cz));
-                    if res_tx.send(((cx, cz), chunk)).is_err() {
+                    if tx.send(((cx, cz), chunk)).is_err() {
                         break; // le raytracer est parti : plus personne à livrer
                     }
-                }
-            })
-            .expect("thread chunk-loader");
+                })
+                .expect("thread chunk-loader");
+        }
         Self {
             gen,
             req_tx,
@@ -1052,6 +1095,51 @@ impl ChunkLoader {
     /// Le chunk, s'il est livré.
     pub fn get(&self, key: (i32, i32)) -> Option<&Arc<Chunk>> {
         self.ready.get(&key)
+    }
+
+    /// Le chemin BLOQUANT en LOT (tests, captures, toute première
+    /// frame) : cuit tous les manquants d'un coup, répartis sur les
+    /// cœurs — la première image d'un carré de 144 chunks n'attend
+    /// plus une file d'un seul thread.
+    pub fn get_now_all(&mut self, keys: &[(i32, i32)]) {
+        let missing: Vec<(i32, i32)> = keys
+            .iter()
+            .copied()
+            .filter(|k| !self.ready.contains_key(k))
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let gen = &self.gen;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(missing.len());
+        let done: Vec<((i32, i32), Arc<Chunk>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    s.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some(&(cx, cz)) = missing.get(i) else {
+                                break;
+                            };
+                            out.push(((cx, cz), Arc::new(gen.generate(cx, cz))));
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().expect("cuisson bloquante"))
+                .collect()
+        });
+        for (k, c) in done {
+            self.ready.insert(k, c);
+        }
     }
 
     /// Le chemin BLOQUANT (tests, captures, toute première frame) :
