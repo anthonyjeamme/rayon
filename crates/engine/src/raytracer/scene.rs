@@ -191,7 +191,14 @@ pub struct QuadLight {
     /// vectoriel à chaque fois. Logée dans le rembourrage du vec3.
     pub area: f32,
     pub edge1: [f32; 3],
-    _pad1: f32,
+    /// La PORTÉE : la fenêtre de sélection du shader s'annule au-delà
+    /// (light_window). Calculée de l'intensité — la distance où la
+    /// contribution devient invisible (lum × aire / d² = 5e-4, seuil
+    /// choisi pour que la flaque d'une lanterne reste entière même en
+    /// ambiance de NUIT). Les lanternes à géométrie récupèrent le peu
+    /// tronqué par les rayons BRDF (MIS) ; les panneaux sans matière du
+    /// Bistro le perdent.
+    pub range: f32,
     pub edge2: [f32; 3],
     _pad2: f32,
     pub emission: [f32; 3],
@@ -200,11 +207,13 @@ pub struct QuadLight {
 
 impl QuadLight {
     pub fn new(corner: Vec3, edge1: Vec3, edge2: Vec3, emission: [f32; 3]) -> Self {
+        let area = edge1.cross(edge2).length();
+        let lum = 0.2126 * emission[0] + 0.7152 * emission[1] + 0.0722 * emission[2];
         Self {
             corner: corner.to_array(),
-            area: edge1.cross(edge2).length(),
+            area,
             edge1: edge1.to_array(),
-            _pad1: 0.0,
+            range: (lum.max(0.0) * area / 5e-4).sqrt().clamp(10.0, 200.0),
             edge2: edge2.to_array(),
             _pad2: 0.0,
             emission,

@@ -323,7 +323,9 @@ struct QuadLight {
     // L'aire du panneau, précalculée côté CPU (lue N fois par rebond).
     area: f32,
     edge1: vec3f,
-    _p1: f32,
+    // La PORTÉE (calculée de l'intensité côté CPU) : la fenêtre de
+    // sélection s'annule au-delà — voir light_window.
+    range: f32,
     edge2: vec3f,
     _p2: f32,
     emission: vec3f,
@@ -693,11 +695,24 @@ fn sample_ggx_vndf(ve: vec3f, alpha: f32, u1: f32, u2: f32) -> vec3f {
 // rayon — seul le survivant du réservoir paie son rayon d'ombre.
 const MAX_RIS_CANDIDATES: u32 = 6u;
 
+// La fenêtre de PORTÉE d'une lampe : au-delà, sélection ET cible
+// tombent à zéro en dégradé. Là où plus AUCUNE lampe ne porte (la
+// forêt, la montagne), le point n'échantillonne plus rien — et le
+// village aux ~200 lampes cesse de peser sur chaque pixel du monde.
+// Le peu d'énergie tronquée : les lanternes à GÉOMÉTRIE la récupèrent
+// par les rayons BRDF (le MIS rend le poids 1 quand sel_w s'annule) ;
+// seuls les panneaux sans matière du Bistro la perdent — la portée est
+// calée là où leur contribution devient invisible.
+fn light_window(d2: f32, range: f32) -> f32 {
+    let r2 = range * range;
+    return 1.0 - smoothstep(0.64 * r2, r2, d2);
+}
+
 fn light_weight(p: vec3f, i: u32) -> f32 {
     let l = lights[i];
     let center = l.corner + 0.5 * (l.edge1 + l.edge2);
     let d2 = max(dot(center - p, center - p), 1e-2);
-    return luminance(l.emission) * l.area / d2;
+    return luminance(l.emission) * l.area / d2 * light_window(d2, l.range);
 }
 
 // La somme des poids — le dénominateur de la probabilité de sélection.
@@ -1420,7 +1435,8 @@ fn geom_target(x: vec3f, nrm: vec3f, li: u32, luv: vec2f) -> f32 {
         return 0.0;
     }
     let cos_l = abs(dot(cross_e / max(area, 1e-6), ldir));
-    return luminance(light.emission) * cos_s * cos_l * area / d2;
+    return luminance(light.emission) * cos_s * cos_l * area / d2
+        * light_window(d2, light.range);
 }
 
 fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
@@ -1438,7 +1454,10 @@ fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
     let cos_surface = dot(sp.n, ldir);
     // La lampe éclaire des deux côtés (abs) — panneau lumineux.
     let cos_light = abs(dot(light_n, ldir));
-    if cos_surface <= 0.0 || cos_light <= 0.0 {
+    // Hors PORTÉE : p̂ = 0, cohérent avec light_weight et geom_target —
+    // le réservoir ne peut pas transporter d'échantillon hors fenêtre.
+    let window = light_window(dist * dist, light.range);
+    if cos_surface <= 0.0 || cos_light <= 0.0 || window <= 0.0 {
         return out; // p̂ = 0 : le réservoir n'en voudra pas
     }
     let ll = vec3f(dot(ldir, sp.tang), dot(ldir, sp.bitan), cos_surface);
@@ -1462,7 +1481,7 @@ fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
     let w_s = pdf_light * pdf_light
         / max(pdf_light * pdf_light + pdf_spec * pdf_spec, 1e-8);
 
-    out.contrib = (f_d + f_s * w_s) * cos_surface * light.emission;
+    out.contrib = (f_d + f_s * w_s) * cos_surface * light.emission * window;
     out.p_hat = luminance(out.contrib);
     out.dir = ldir;
     out.dist = dist;
