@@ -164,17 +164,15 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
             grid.push((p, n_at(x, z)));
         }
     }
-    // Les tuiles LOINTAINES (coquilles > 48 m de l'horizon) : TOUT y est
-    // prairie texturée. À ces distances le shader ne lit plus la texture
-    // (le fondu s'achève à 75 m) mais calcule le mélange herbe/terre PAR
-    // PIXEL — des taches organiques. Toute couleur posée PAR FACE y fait
-    // des carrés de 24-48 m : la roche gris neutre d'abord (blanche en
-    // plein soleil — les « carrés blancs » d'Anthony, 2026-08-23,
-    // vérifiés à la sonde de pixels), une palette par face ensuite
-    // (essayée : carrés encore, en couleur).
-    let far = size > 48.5;
-    // La couleur de la face, et « est-ce de la PRAIRIE ? » — la prairie
-    // porte la texture du sol, la roche et la neige gardent leur teinte.
+    // TOUT le terrain est prairie texturée, à toutes les échelles : la
+    // ROCHE des pentes se décide PAR PIXEL dans le shader (dégradé sur
+    // la normale interpolée). Toute couleur posée PAR FACE fait des
+    // carrés — 24-48 m sur les chaînes, 3-6 m sur les pentes du plateau
+    // via les niveaux L1/L2 (les « carrés blancs » d'Anthony,
+    // 2026-08-23, deux fois : au loin puis de près, vérifiés à la
+    // sonde de pixels — la roche gris neutre vire au blanc au soleil).
+    // Les couleurs par face ci-dessous ne servent plus que de repli
+    // quand la texture du sol manque.
     let albedo_of = |p: Vec3, n: Vec3| -> ([f32; 3], bool) {
         let h = p.y + 1.0;
         let prairie = [0.16, 0.24, 0.12];
@@ -191,7 +189,7 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
             c = roche;
             grassy = false;
         }
-        if far {
+        if ground.base > 0.0 {
             grassy = true;
         }
         // (La neige a vécu : posée PAR FACE, elle faisait des carrés de
@@ -244,18 +242,20 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
     // Les jupes : chaque arête de bord descend — d'autant plus profond
     // que les cellules sont grandes (l'écart possible entre voisins de
     // résolutions différentes grandit avec la taille de cellule).
-    let depth = (step * 1.5).max(1.0);
+    // Profondes : entre un patch fin et un voisin grossier sur une
+    // PENTE, l'écart d'altitude dépasse largement l'ancien step × 1,5 —
+    // les « trous » aux jonctions vus par Anthony (2026-08-23).
+    let depth = (step * 5.0).max(3.0);
     let roche = [0.30, 0.28, 0.26];
     let mut skirt = |a: Vec3, b: Vec3| {
         let a2 = a - Vec3::new(0.0, depth, 0.0);
         let b2 = b - Vec3::new(0.0, depth, 0.0);
         let mut t1 = Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92);
         let mut t2 = Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92);
-        // Au loin, la jupe suit la prairie : un rideau de roche claire
-        // de 48 m face au soleil était le plus GRAND des carrés blancs.
-        // (UV dégénérés — le fondu par pixel fait la couleur, la
-        // texture n'est jamais lue à ces distances.)
-        if far && ground.base > 0.0 {
+        // La jupe suit la prairie (verticale, le shader la peindra en
+        // roche par pixel — sa normale est couchée). UV dégénérés : de
+        // près la texture s'étire, de loin elle n'est jamais lue.
+        if ground.base > 0.0 {
             let uv = |p: Vec3| -> [f32; 2] { [p.x / 2.5, p.z / 2.5] };
             t1 = t1.with_uvs(uv(a), uv(b), uv(b2));
             t2 = t2.with_uvs(uv(a), uv(b2), uv(a2));

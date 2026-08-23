@@ -732,6 +732,21 @@ const ALPHA_CUTOFF: f32 = 0.5;
 // profondeur de la couronne fait l'atténuation, gratuitement.
 const LEAF_TRANSLUCENCY: f32 = 0.35;
 
+// La ROCHE des pentes, décidée PAR PIXEL sur la normale interpolée —
+// sombre et chaude : le gris neutre 0.33 posé PAR FACE virait au blanc
+// en plein soleil et faisait des carrés à toutes les échelles (48 m
+// des chaînes, 3-6 m des niveaux L1/L2 du plateau).
+const ROCK_ALBEDO: vec3f = vec3f(0.20, 0.18, 0.16);
+
+// Les FLAQUES : sur sol VRAIMENT plat (l'eau calme est de niveau — sur
+// une pente même douce elle lit « film plastique »), un bruit dédié
+// creuse des miroirs d'eau épars de 1-3 m — albédo assombri (sol
+// mouillé), rugosité d'eau calme, relief aplani.
+fn puddle_mask(wp: vec2f, ny: f32) -> f32 {
+    return smoothstep(0.68, 0.74, gnoise(wp * 0.35 + vec2f(37.0, 91.0)))
+        * smoothstep(0.985, 0.995, ny);
+}
+
 struct Hit {
     ok: bool,
     t: f32,
@@ -932,8 +947,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             let ground_fade = select(0.0, smoothstep(45.0, 75.0, hit.t), is_ground);
             // Le masque herbe/terre, par pixel sur la position monde.
             var gmask = 0.0;
+            var puddle = 0.0;
+            let ny_geo = n.y;
+            let n_geo = n;
             if is_ground && u.dirt_base > 0.5 {
-                gmask = ground_mask((ro + rd * hit.t).xz);
+                let wp = (ro + rd * hit.t).xz;
+                gmask = ground_mask(wp);
+                puddle = puddle_mask(wp, ny_geo);
             }
             // Le relief : la couche du set DOMINANT — le fondu des
             // albédos couvre la frontière, le saut ne se voit pas.
@@ -944,6 +964,9 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             if normal_layer > 0.5 && ground_fade < 0.99
                 && (u.furnace == 0u || u.furnace == 3u) {
                 n = apply_normal_map(tri, n, uv, normal_layer);
+                // L'eau calme d'une flaque est PLATE : le relief du sol
+                // se noie à proportion.
+                n = normalize(mix(n, n_geo, puddle));
             }
             if skinned {
                 // Du local au monde : la rotation de l'instance pour la
@@ -977,6 +1000,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 albedo *= mix(texel.rgb, far, ground_fade);
                 alpha = texel.a;
             }
+            if is_ground {
+                // La ROCHE par pixel (pente de la normale interpolée,
+                // en dégradé) puis l'eau des FLAQUES qui fonce le sol.
+                let rock_w = 1.0 - smoothstep(0.72, 0.82, ny_geo);
+                albedo = mix(albedo, ROCK_ALBEDO, rock_w);
+                albedo = mix(albedo, albedo * 0.4, puddle);
+            }
             var emission = tri.emission;
             if tri.emissive_tex > 0.5 {
                 let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
@@ -1008,6 +1038,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 roughness *= textureSampleLevel(
                     data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
             }
+            // L'eau calme d'une flaque : un quasi-miroir.
+            roughness = mix(roughness, 0.04, puddle);
 
             best.ok = true;
             best.t = hit.t;
@@ -1112,8 +1144,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let is_ground = u.ground_layer > 0.5 && tri.textured == u.ground_layer;
         let ground_fade = select(0.0, smoothstep(45.0, 75.0, best.t), is_ground);
         var gmask = 0.0;
+        var puddle = 0.0;
+        let ny_geo = best.normal.y;
+        let n_geo = best.normal;
         if is_ground && u.dirt_base > 0.5 {
-            gmask = ground_mask((ro + rd * best.t).xz);
+            let wp = (ro + rd * best.t).xz;
+            gmask = ground_mask(wp);
+            puddle = puddle_mask(wp, ny_geo);
         }
         if tri.textured > 0.5 {
             var texel = vec4f(1.0);
@@ -1127,6 +1164,13 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             let far = mix(GROUND_FAR_COLOR, DIRT_FAR_COLOR, gmask * gmask);
             albedo *= mix(texel.rgb, far, ground_fade);
             alpha = texel.a;
+        }
+        if is_ground {
+            // La ROCHE par pixel puis les FLAQUES — même contrat que la
+            // voie matérielle ci-dessus.
+            let rock_w = 1.0 - smoothstep(0.72, 0.82, ny_geo);
+            albedo = mix(albedo, ROCK_ALBEDO, rock_w);
+            albedo = mix(albedo, albedo * 0.4, puddle);
         }
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
         best.foliage = tri.alpha_mask > 1.5;
@@ -1153,6 +1197,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         if normal_layer > 0.5 && ground_fade < 0.99
             && (u.furnace == 0u || u.furnace == 3u) {
             best.normal = apply_normal_map(tri, best.normal, uv, normal_layer);
+            // L'eau calme d'une flaque est PLATE : relief noyé.
+            best.normal = normalize(mix(best.normal, n_geo, puddle));
         }
         best.albedo = albedo;
         best.reflectivity = tri.reflectivity;
@@ -1167,6 +1213,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.roughness *= textureSampleLevel(
                 data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
         }
+        // L'eau calme d'une flaque : un quasi-miroir.
+        best.roughness = mix(best.roughness, 0.04, puddle);
         best.emission = emission;
         let prev = prev_triangles[u32(best.tri)];
         best.prev_pos = prev.v0 * w0 + prev.v1 * best.bu + prev.v2 * best.bv;

@@ -932,6 +932,23 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("contrejour-herbe", &contrejour, None, false);
+    // La DESCENTE du plateau : là où les niveaux L1/L2 montraient leurs
+    // faces roche en carrés blancs (capture d'Anthony) — la roche par
+    // pixel doit y faire un dégradé, et les jupes boucher les trous.
+    let descente = Camera {
+        eye: glam::Vec3::new(2.0, 1.0, 26.0),
+        target: glam::Vec3::new(10.0, -12.0, 80.0),
+        ..Camera::default_orbit()
+    };
+    shoot("descente", &descente, None, false);
+    // Les FLAQUES : caméra au ras du plateau, regard rasant — les
+    // miroirs d'eau doivent refléter le ciel.
+    let flaques = Camera {
+        eye: glam::Vec3::new(3.0, -0.2, 3.0),
+        target: glam::Vec3::new(14.0, -1.8, 20.0),
+        ..Camera::default_orbit()
+    };
+    shoot("flaques", &flaques, None, false);
 }
 
 /// LA SCÈNE INVITÉE : le Bistro posé dans sa clairière — une vue
