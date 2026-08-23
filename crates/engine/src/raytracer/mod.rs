@@ -54,6 +54,8 @@ pub struct RayTracer {
     tonemap_blit_pipeline: wgpu::RenderPipeline,
     uniform_buffer: wgpu::Buffer,
     light_buffer: wgpu::Buffer,
+    /// La grille XZ des lampes à portée (voir accel::light_grid).
+    light_grid_buffer: wgpu::Buffer,
     light_count: u32,
     triangle_buffer: wgpu::Buffer,
     /// Les positions seules (buffer « chaud » de la traversée logicielle).
@@ -262,6 +264,16 @@ impl RayTracer {
         let light_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("lampes"),
             size: (LIGHT_CAPACITY * std::mem::size_of::<QuadLight>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        // La GRILLE de lampes (voir accel::light_grid) : en-tête (4 u32)
+        // + cellules (offset, count) + liste d'index. Créée à zéro :
+        // dim = 0 signifie « pas de grille », le shader retombe sur la
+        // liste identité.
+        let light_grid_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("grille de lampes"),
+            size: (accel::LIGHT_GRID_U32S * 4) as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -546,6 +558,7 @@ impl RayTracer {
             &pipes.blit_layout,
             &uniform_buffer,
             &light_buffer,
+            &light_grid_buffer,
             &triangle_buffer,
             &tri_pos_buffer,
             &prev_triangle_buffer,
@@ -576,6 +589,7 @@ impl RayTracer {
             tonemap_blit_pipeline: pipes.tonemap_blit_pipeline,
             uniform_buffer,
             light_buffer,
+            light_grid_buffer,
             light_count: 0,
             triangle_buffer,
             tri_pos_buffer,

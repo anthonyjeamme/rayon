@@ -29,6 +29,7 @@ impl RayTracer {
         blit_layout: &wgpu::BindGroupLayout,
         uniform_buffer: &wgpu::Buffer,
         light_buffer: &wgpu::Buffer,
+        light_grid_buffer: &wgpu::Buffer,
         triangle_buffer: &wgpu::Buffer,
         tri_pos_buffer: &wgpu::Buffer,
         prev_triangle_buffer: &wgpu::Buffer,
@@ -234,6 +235,10 @@ impl RayTracer {
                     binding: 25,
                     resource: cache_buffer.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 26,
+                    resource: light_grid_buffer.as_entire_binding(),
+                },
             ],
         });
         let blit_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -270,6 +275,7 @@ impl RayTracer {
             &self.blit_layout,
             &self.uniform_buffer,
             &self.light_buffer,
+            &self.light_grid_buffer,
             &self.triangle_buffer,
             &self.tri_pos_buffer,
             &self.prev_triangle_buffer,
@@ -577,6 +583,18 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
                 visibility: wgpu::ShaderStages::COMPUTE,
                 ty: wgpu::BindingType::Buffer {
                     ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            // 26 : la GRILLE de lampes (en-tête + cellules + index) —
+            // la boucle « toutes les lampes » devient locale.
+            wgpu::BindGroupLayoutEntry {
+                binding: 26,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
                     has_dynamic_offset: false,
                     min_binding_size: None,
                 },

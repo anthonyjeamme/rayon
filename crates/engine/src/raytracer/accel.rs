@@ -25,6 +25,81 @@ pub(crate) struct CharacterSlot {
 /// — de la marge.
 pub(crate) const LIGHT_CAPACITY: usize = 512;
 
+/// La GRILLE de lampes : un carré de cellules XZ posé sur la boîte des
+/// lampes ± leur portée. Chaque cellule liste les lampes dont la
+/// fenêtre de portée peut l'atteindre — la sélection pondérée itère la
+/// LISTE LOCALE (souvent vide dans la nature, ~dizaines au village) au
+/// lieu des ~200 lampes résidentes à chaque impact. La liste est
+/// CONSERVATRICE (distance cellule→centre ≤ portée) : toute lampe de
+/// poids non nul y figure, l'estimateur ne change pas d'un bit.
+pub(crate) const LIGHT_GRID_DIM: usize = 48;
+/// Capacité du buffer en u32 : en-tête (4) + cellules (2 par case) +
+/// liste d'index (le reste).
+pub(crate) const LIGHT_GRID_U32S: usize =
+    4 + 2 * LIGHT_GRID_DIM * LIGHT_GRID_DIM + 262_144;
+
+/// Construit le contenu du buffer de grille. Layout (u32) :
+/// [0] origine x (bits f32), [1] origine z, [2] 1/cellule (bits f32),
+/// [3] dim (0 = pas de grille), puis dim² paires (offset absolu, count),
+/// puis les index de lampes.
+pub(crate) fn light_grid(lights: &[QuadLight]) -> Vec<u32> {
+    let dim = LIGHT_GRID_DIM;
+    let mut out = vec![0u32; 4 + 2 * dim * dim];
+    if lights.is_empty() {
+        return out; // dim = 0 : le shader retombe sur la liste identité
+    }
+    let centers: Vec<(f32, f32, f32)> = lights
+        .iter()
+        .map(|l| {
+            (
+                l.corner[0] + 0.5 * (l.edge1[0] + l.edge2[0]),
+                l.corner[2] + 0.5 * (l.edge1[2] + l.edge2[2]),
+                l.range,
+            )
+        })
+        .collect();
+    let mut min = (f32::MAX, f32::MAX);
+    let mut max = (f32::MIN, f32::MIN);
+    for &(cx, cz, r) in &centers {
+        min.0 = min.0.min(cx - r);
+        min.1 = min.1.min(cz - r);
+        max.0 = max.0.max(cx + r);
+        max.1 = max.1.max(cz + r);
+    }
+    let extent = (max.0 - min.0).max(max.1 - min.1).max(1.0);
+    let cell = extent / dim as f32;
+    out[0] = f32::to_bits(min.0);
+    out[1] = f32::to_bits(min.1);
+    out[2] = f32::to_bits(1.0 / cell);
+    out[3] = dim as u32;
+    for cz in 0..dim {
+        for cx in 0..dim {
+            let x0 = min.0 + cx as f32 * cell;
+            let z0 = min.1 + cz as f32 * cell;
+            let offset = out.len() as u32;
+            let mut count = 0u32;
+            for (i, &(lx, lz, r)) in centers.iter().enumerate() {
+                // Distance du centre de lampe à la CASE (AABB XZ).
+                let dx = (x0 - lx).max(lx - (x0 + cell)).max(0.0);
+                let dz = (z0 - lz).max(lz - (z0 + cell)).max(0.0);
+                if dx * dx + dz * dz <= r * r {
+                    out.push(i as u32);
+                    count += 1;
+                }
+            }
+            let base = 4 + 2 * (cz * dim + cx);
+            out[base] = offset;
+            out[base + 1] = count;
+        }
+    }
+    assert!(
+        out.len() <= LIGHT_GRID_U32S,
+        "grille de lampes pleine ({} u32)",
+        out.len()
+    );
+    out
+}
+
 /// Plafond d'instances du TLAS : chunks + bouquets d'herbe + horizon
 /// (~1700), et la FORÊT (quelques milliers d'arbres) — de la marge
 /// pour les prochains semis.
@@ -497,6 +572,11 @@ impl RayTracer {
             queue.write_buffer(&self.light_buffer, 0, bytemuck::cast_slice(&lights));
         }
         self.light_count = lights.len() as u32;
+        queue.write_buffer(
+            &self.light_grid_buffer,
+            0,
+            bytemuck::cast_slice(&light_grid(&lights)),
+        );
 
         // Le TLAS : les chunks à l'identité, puis la FLORE instanciée,
         // puis la horde. custom_data encode (base d'attributs << 1) |

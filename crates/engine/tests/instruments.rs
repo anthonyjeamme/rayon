@@ -921,7 +921,7 @@ fn dump_foret() {
         Some(engine::raytracer::DebugView::Albedo),
         false,
     );
-    shoot("chaines", &chaines, None, false);
+    shoot("chaines", &chaines, None, true);
     // Le CONTRE-JOUR : caméra basse dans l'herbe du spawn, regard vers
     // le soleil (il vient de (0.45, 1, 0.25) — light_dir inversée). Les
     // brins et feuilles traversés doivent s'allumer en vert lumineux,
@@ -940,7 +940,7 @@ fn dump_foret() {
         target: glam::Vec3::new(10.0, -12.0, 80.0),
         ..Camera::default_orbit()
     };
-    shoot("descente", &descente, None, false);
+    shoot("descente", &descente, None, true);
     // Les FLAQUES : caméra au ras du plateau, regard rasant — les
     // miroirs d'eau doivent refléter le ciel.
     let flaques = Camera {

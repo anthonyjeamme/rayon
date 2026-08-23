@@ -148,6 +148,12 @@ struct CacheEntry {
 }
 @group(0) @binding(25) var<storage, read_write> radiance_cache: array<CacheEntry>;
 
+// La GRILLE de lampes (voir accel::light_grid) : en-tête [origine x,
+// origine z, 1/cellule (bits f32), dim], puis dim² paires (offset
+// absolu, count), puis les index de lampes. dim = 0 : pas de grille,
+// la liste identité (toutes les lampes) prend le relais.
+@group(0) @binding(26) var<storage, read> light_grid: array<u32>;
+
 // 2²⁰ cellules × 32 o = 32 Mo. Les cellules ACTIVES (traversées par des
 // chemins d'une frame) se comptent en dizaines de milliers : la table
 // est creuse, les collisions rares — et détectées par l'empreinte.
@@ -715,11 +721,40 @@ fn light_weight(p: vec3f, i: u32) -> f32 {
     return luminance(l.emission) * l.area / d2 * light_window(d2, l.range);
 }
 
+// La LISTE LOCALE des lampes à portée de p : (offset dans light_grid,
+// nombre). La liste d'une cellule est CONSERVATRICE — toute lampe de
+// poids non nul y figure, les sommes et les pdf ne changent pas d'un
+// bit ; seule la boucle raccourcit (vide dans la nature, quelques
+// dizaines au village au lieu des ~200 résidentes).
+fn light_list(p: vec3f) -> vec2u {
+    let dim = light_grid[3];
+    if dim == 0u {
+        return vec2u(0xFFFFFFFFu, u.light_count); // liste identité
+    }
+    let inv = bitcast<f32>(light_grid[2]);
+    let cx = i32(floor((p.x - bitcast<f32>(light_grid[0])) * inv));
+    let cz = i32(floor((p.z - bitcast<f32>(light_grid[1])) * inv));
+    if cx < 0 || cz < 0 || cx >= i32(dim) || cz >= i32(dim) {
+        return vec2u(0u, 0u); // hors de la boîte : aucune lampe ne porte
+    }
+    let base = 4u + 2u * (u32(cz) * dim + u32(cx));
+    return vec2u(light_grid[base], light_grid[base + 1u]);
+}
+
+// L'index GLOBAL de la k-ième lampe de la liste.
+fn light_at(l: vec2u, k: u32) -> u32 {
+    if l.x == 0xFFFFFFFFu {
+        return k;
+    }
+    return light_grid[l.x + k];
+}
+
 // La somme des poids — le dénominateur de la probabilité de sélection.
 fn light_total_weight(p: vec3f) -> f32 {
+    let l = light_list(p);
     var total = 0.0;
-    for (var i = 0u; i < u.light_count; i++) {
-        total += light_weight(p, i);
+    for (var k = 0u; k < l.y; k++) {
+        total += light_weight(p, light_at(l, k));
     }
     return total;
 }
@@ -2001,7 +2036,11 @@ fn trace_path(
             //    estimateur, à l'arrondi près. L'étage suivant de ReSTIR
             //    — réutiliser les réservoirs des voisins et de la frame
             //    d'avant — se branchera ici.
-            let total_w = light_total_weight(p);
+            let llist = light_list(p);
+            var total_w = 0.0;
+            for (var k = 0u; k < llist.y; k++) {
+                total_w += light_weight(p, light_at(llist, k));
+            }
             if u.light_count > 0u && total_w > 1e-8 {
                 let m_candidates = select(1u, MAX_RIS_CANDIDATES, bounce == 0u);
                 // DEUX familles de candidats, mariées par MIS-RIS :
@@ -2014,7 +2053,11 @@ fn trace_path(
                 // stratégies (heuristique d'équilibre, MIS-RIS de
                 // Talbot) : c'est ce dénominateur partagé qui garde
                 // l'estimateur sans biais malgré les provenances mixtes.
-                let n_lights = f32(u.light_count);
+                // Le dénominateur des candidats UNIFORMES : la taille de
+                // la liste locale (le tirage se fait dedans — les lampes
+                // hors liste ont un poids strictement nul, le support ne
+                // change pas).
+                let n_lights = f32(llist.y);
                 let sp = ShadePoint(
                     p, n, tang, bitan, vl,
                     fresnel, albedo, f0,
@@ -2031,19 +2074,20 @@ fn trace_path(
                 for (var c = 0u; c < m_candidates; c++) {
                     var li = 0u;
                     if c == 0u {
-                        // La marche de CDF pondérée (comme avant).
+                        // La marche de CDF pondérée, sur la liste locale.
                         var pick = rand(state) * total_w;
-                        li = u.light_count - 1u;
-                        for (var i = 0u; i < u.light_count; i++) {
-                            let wi = light_weight(p, i);
+                        li = light_at(llist, llist.y - 1u);
+                        for (var k = 0u; k < llist.y; k++) {
+                            let cand = light_at(llist, k);
+                            let wi = light_weight(p, cand);
                             if pick < wi {
-                                li = i;
+                                li = cand;
                                 break;
                             }
                             pick -= wi;
                         }
                     } else {
-                        li = min(u32(rand(state) * n_lights), u.light_count - 1u);
+                        li = light_at(llist, min(u32(rand(state) * n_lights), llist.y - 1u));
                     }
                     let lu = rand(state);
                     let lv = rand(state);
