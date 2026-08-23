@@ -68,6 +68,7 @@ Robustesse / dette 12. Compression GPU des textures (BCn au lieu de PNG décodé
 
 
 
+Brouillard volumétrique
 
 
 La transparence ![](attachments/1787444996447-image.png)  met du temps a se stabiliser -> pas ouf

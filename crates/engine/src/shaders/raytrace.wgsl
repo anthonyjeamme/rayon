@@ -725,6 +725,13 @@ fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
 // 0.5 est la convention glTF (alphaCutoff par défaut).
 const ALPHA_CUTOFF: f32 = 0.5;
 
+// La part du soleil qu'une FEUILLE à contre-jour laisse traverser en
+// diffus (lame mince, teintée par son albédo — le vert lumineux des
+// canopées). Le feuillage restant opaque aux rayons d'ombre, seules
+// les feuilles que le soleil atteint par l'arrière s'allument : la
+// profondeur de la couronne fait l'atténuation, gratuitement.
+const LEAF_TRANSLUCENCY: f32 = 0.35;
+
 struct Hit {
     ok: bool,
     t: f32,
@@ -762,6 +769,9 @@ struct Hit {
     // L'impact est tombé dans un TROU d'une découpe alpha : la surface
     // n'existe pas ici, le rayon doit continuer derrière.
     masked_out: bool,
+    // Du FEUILLAGE (alpha_mask = 2) : lame mince translucide — le
+    // soleil dans le dos traverse en diffus (contre-jour vert).
+    foliage: bool,
 };
 
 struct TriHit {
@@ -877,6 +887,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.glow = vec3f(0.0);
     best.prev_valid = false;
     best.masked_out = false;
+    best.foliage = false;
 
     if u.traversal == 2u {
         // La voie matérielle : les cœurs RT répondent directement.
@@ -1016,6 +1027,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             best.prev_pos = prev_pos;
             best.prev_valid = true;
             best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
+            best.foliage = tri.alpha_mask > 1.5;
         }
     } else if u.traversal == 1u {
         let safe_rd = select(rd, vec3f(1e-8), abs(rd) < vec3f(1e-8));
@@ -1117,6 +1129,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             alpha = texel.a;
         }
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
+        best.foliage = tri.alpha_mask > 1.5;
         var emission = tri.emission;
         if tri.emissive_tex > 0.5 {
             let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
@@ -1821,6 +1834,16 @@ fn trace_path(
                         * ms_compensation(f_sun, vl.z, hit.roughness);
                     let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
                     radiance += throughput * (f_d + f_s) * n_dot_l
+                        * SUN_ENERGY * 3.14159265;
+                } else if hit.foliage && n_dot_l < 0.0
+                    && !occluded_within(p - n * SHADOW_BIAS, sun_dir, 1e30) {
+                    // FEUILLE À CONTRE-JOUR : une part du soleil traverse
+                    // la lame mince en diffus, teintée par l'albédo. Pas
+                    // de spéculaire (il vit du bon côté). Le rayon
+                    // d'ombre part du DOS — la feuille, opaque aux
+                    // ombres, s'éclipserait elle-même depuis la face.
+                    let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
+                    radiance += throughput * f_d * LEAF_TRANSLUCENCY * (-n_dot_l)
                         * SUN_ENERGY * 3.14159265;
                 }
             }

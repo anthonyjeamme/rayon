@@ -922,6 +922,16 @@ fn dump_foret() {
         false,
     );
     shoot("chaines", &chaines, None, false);
+    // Le CONTRE-JOUR : caméra basse dans l'herbe du spawn, regard vers
+    // le soleil (il vient de (0.45, 1, 0.25) — light_dir inversée). Les
+    // brins et feuilles traversés doivent s'allumer en vert lumineux,
+    // pas rester noirs — la translucidité de la lame mince.
+    let contrejour = Camera {
+        eye: glam::Vec3::new(2.0, -0.4, 2.0),
+        target: glam::Vec3::new(2.0 + 9.0, -0.4 + 5.0, 2.0 + 5.0),
+        ..Camera::default_orbit()
+    };
+    shoot("contrejour-herbe", &contrejour, None, false);
 }
 
 /// LA SCÈNE INVITÉE : le Bistro posé dans sa clairière — une vue
