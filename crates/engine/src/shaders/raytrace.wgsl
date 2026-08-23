@@ -430,7 +430,23 @@ fn tex_layer(slot: f32) -> u32 {
 //
 // La tangente se déduit des UV : on cherche la combinaison des arêtes du
 // triangle qui fait avancer U sans faire bouger V.
-fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f, map: f32) -> vec3f {
+// Le NIVEAU DE MIP d'un impact : l'empreinte du pixel à cette distance
+// (angle du pixel × t, élargie en incidence rasante), convertie en
+// texels par la densité UV du triangle. Sans lui, chaque lecture
+// lointaine piochait un point incohérent de la carte pleine — le
+// speckle scintillant du sol et des murs, et le cache texture froid
+// (×13 mesuré à l'époque du fondu de distance).
+fn mip_level(tri: Triangle, t: f32, cos_i: f32) -> f32 {
+    let density = max(
+        length(tri.uv1 - tri.uv0) / max(length(tri.v1 - tri.v0), 1e-4),
+        length(tri.uv2 - tri.uv0) / max(length(tri.v2 - tri.v0), 1e-4),
+    );
+    let footprint = t * 2.0 * u.half_h / f32(u.size.y) / max(cos_i, 0.2);
+    let texels = footprint * density * f32(textureDimensions(base_tex).x);
+    return clamp(log2(max(texels, 1.0)), 0.0, 5.0);
+}
+
+fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f, map: f32, mip: f32) -> vec3f {
     let e1 = tri.v1 - tri.v0;
     let e2 = tri.v2 - tri.v0;
     let d1 = tri.uv1 - tri.uv0;
@@ -448,7 +464,7 @@ fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f, map: f32) -> vec3f {
     // La carte encode [-1,1] dans [0,1] : on déplie. Ces cartes ne
     // s'écartent du plat que sur les JOINTS — coucher davantage les deux
     // axes tangents creuse le relief sans toucher la géométrie.
-    let m = textureSampleLevel(data_tex, base_sampler, uv, layer, 0.0).xyz * 2.0 - 1.0;
+    let m = textureSampleLevel(data_tex, base_sampler, uv, layer, mip).xyz * 2.0 - 1.0;
     return normalize(t * m.x + b * m.y + n * m.z);
 }
 
@@ -1022,6 +1038,9 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             // La normale GÉOMÉTRIQUE de la face (en LOCAL pour une
             // instance animée — tournée monde plus bas, avec l'autre).
             var face_n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+            // L'empreinte du pixel en texels : le niveau de mip de
+            // toutes les lectures de cet impact.
+            let mip = mip_level(tri, hit.t, abs(dot(face_n, rd)));
             if is_ground && u.dirt_base > 0.5 {
                 let wp = (ro + rd * hit.t).xz;
                 gmask = ground_mask(wp);
@@ -1041,7 +1060,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
             if normal_layer > 0.5 && ground_fade < 0.99
                 && (u.furnace == 0u || u.furnace == 3u) {
-                n = apply_normal_map(tri, n, uv, normal_layer);
+                n = apply_normal_map(tri, n, uv, normal_layer, mip);
                 // L'eau calme d'une flaque est PLATE : le relief du sol
                 // se noie à proportion.
                 n = normalize(mix(n, n_geo, puddle));
@@ -1082,9 +1101,9 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             if tri.textured > 0.5 {
                 var texel = vec4f(1.0);
                 if ground_fade < 1.0 {
-                    texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                    texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), mip);
                     if gmask > 0.001 {
-                        let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), 0.0);
+                        let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), mip);
                         texel = mix(texel, dirt, gmask);
                     }
                 }
@@ -1104,7 +1123,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
             var emission = tri.emission;
             if tri.emissive_tex > 0.5 {
-                let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+                let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), mip).rgb;
                 if emission.r + emission.g + emission.b > 0.0 {
                     // Matériau émissif de SCÈNE : facteur × texture —
                     // l'abat-jour garde son dégradé, la matière brille
@@ -1131,7 +1150,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
             if rough_layer > 0.5 && ground_fade < 0.99 {
                 roughness *= textureSampleLevel(
-                    data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
+                    data_tex, base_sampler, uv, tex_layer(rough_layer), mip).r;
             }
             // L'eau calme d'une flaque : un quasi-miroir.
             roughness = mix(roughness, 0.04, puddle);
@@ -1244,6 +1263,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         let n_geo = best.normal;
         let face_n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
         best.backface = dot(face_n, rd) > 0.0;
+        let mip = mip_level(tri, best.t, abs(dot(face_n, rd)));
         {
             // Le relèvement anti-terminateur (voir struct Hit).
             let pw = ro + rd * best.t;
@@ -1265,9 +1285,9 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         if tri.textured > 0.5 {
             var texel = vec4f(1.0);
             if ground_fade < 1.0 {
-                texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), 0.0);
+                texel = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.textured), mip);
                 if gmask > 0.001 {
-                    let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), 0.0);
+                    let dirt = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(u.dirt_base), mip);
                     texel = mix(texel, dirt, gmask);
                 }
             }
@@ -1286,7 +1306,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.foliage = tri.alpha_mask > 1.5;
         var emission = tri.emission;
         if tri.emissive_tex > 0.5 {
-            let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+            let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), mip).rgb;
             if emission.r + emission.g + emission.b > 0.0 {
                 // Scène : facteur × texture — même contrat que la voie
                 // matérielle ci-dessus (matière qui brille, pas une lampe).
@@ -1306,7 +1326,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
         if normal_layer > 0.5 && ground_fade < 0.99
             && (u.furnace == 0u || u.furnace == 3u) {
-            best.normal = apply_normal_map(tri, best.normal, uv, normal_layer);
+            best.normal = apply_normal_map(tri, best.normal, uv, normal_layer, mip);
             // L'eau calme d'une flaque est PLATE : relief noyé.
             best.normal = normalize(mix(best.normal, n_geo, puddle));
         }
@@ -1321,7 +1341,7 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         }
         if rough_layer > 0.5 && ground_fade < 0.99 {
             best.roughness *= textureSampleLevel(
-                data_tex, base_sampler, uv, tex_layer(rough_layer), 0.0).r;
+                data_tex, base_sampler, uv, tex_layer(rough_layer), mip).r;
         }
         // L'eau calme d'une flaque : un quasi-miroir.
         best.roughness = mix(best.roughness, 0.04, puddle);

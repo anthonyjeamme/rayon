@@ -584,6 +584,12 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     } else {
         (texture_dim, layers.len() as u32)
     };
+    // Les MIPMAPS : 6 niveaux (1024 → 32) moyennés 2×2 au chargement.
+    // Sans eux, chaque texel lointain lisait un point incohérent de la
+    // carte pleine résolution — le speckle scintillant du sol et des
+    // murs, et un cache texture qui s'effondrait (×13 mesuré, d'où le
+    // fondu de distance du sol — les mips sont le vrai remède).
+    let mip_levels = if layers.is_empty() { 1 } else { 6u32.min(layer_dim.ilog2()) };
     let texture_array = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("textures personnages"),
         size: wgpu::Extent3d {
@@ -591,7 +597,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             height: layer_dim,
             depth_or_array_layers: layer_count,
         },
-        mip_level_count: 1,
+        mip_level_count: mip_levels,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         // Stockage LINÉAIRE, avec une seconde vue sRGB : les mêmes
@@ -620,29 +626,55 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         );
     }
     for (i, data) in layers.iter().enumerate() {
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &texture_array,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: i as u32,
+        // Niveau 0 puis la chaîne : chaque niveau est la moyenne 2×2
+        // du précédent. (Les couleurs sont encodées sRGB — la moyenne
+        // en octets est légèrement sombre, l'approximation classique.)
+        let mut level_data = data.clone();
+        let mut dim = layer_dim;
+        for level in 0..mip_levels {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture_array,
+                    mip_level: level,
+                    origin: wgpu::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: i as u32,
+                    },
+                    aspect: wgpu::TextureAspect::All,
                 },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4 * layer_dim),
-                rows_per_image: Some(layer_dim),
-            },
-            wgpu::Extent3d {
-                width: layer_dim,
-                height: layer_dim,
-                depth_or_array_layers: 1,
-            },
-        );
+                &level_data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(4 * dim),
+                    rows_per_image: Some(dim),
+                },
+                wgpu::Extent3d {
+                    width: dim,
+                    height: dim,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if level + 1 == mip_levels {
+                break;
+            }
+            let half = dim / 2;
+            let mut next = vec![0u8; (half * half * 4) as usize];
+            for y in 0..half as usize {
+                for x in 0..half as usize {
+                    for c in 0..4 {
+                        let a = level_data[((2 * y) * dim as usize + 2 * x) * 4 + c] as u16;
+                        let b = level_data[((2 * y) * dim as usize + 2 * x + 1) * 4 + c] as u16;
+                        let d = level_data[((2 * y + 1) * dim as usize + 2 * x) * 4 + c] as u16;
+                        let e =
+                            level_data[((2 * y + 1) * dim as usize + 2 * x + 1) * 4 + c] as u16;
+                        next[(y * half as usize + x) * 4 + c] = ((a + b + d + e + 2) / 4) as u8;
+                    }
+                }
+            }
+            level_data = next;
+            dim = half;
+        }
     }
     drop(layers);
     // Deux lectures des mêmes octets : sRGB pour les couleurs,
@@ -663,6 +695,8 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         address_mode_v: wgpu::AddressMode::Repeat,
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
+        // Trilinéaire : textureSampleLevel fond entre deux mips.
+        mipmap_filter: wgpu::FilterMode::Linear,
         ..Default::default()
     });
 
