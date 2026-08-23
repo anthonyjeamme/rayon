@@ -959,6 +959,16 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("fentes", &fentes, None, false);
+    // La BANDE DE CHEVAUCHEMENT chunks/coquille (x ou z ∈ [48, 60]) :
+    // en fil de fer, une seule densité de maillage doit couvrir chaque
+    // zone — le patchwork gros/petits triangles (capture d'Anthony,
+    // 2026-08-23) venait du double sol.
+    let chevauche = Camera {
+        eye: glam::Vec3::new(30.0, 30.0, 6.0),
+        target: glam::Vec3::new(58.0, -12.0, 22.0),
+        ..Camera::default_orbit()
+    };
+    shoot("chevauche", &chevauche, Some(engine::raytracer::DebugView::Wireframe), false);
 }
 
 /// Sonde CPU : les pentes les plus raides du terrain dans une fenêtre

@@ -425,10 +425,9 @@ impl RayTracer {
         // de tuiles de plus en plus grandes et grossières — la clipmap
         // STATIQUE d'un monde dont le joueur habite le centre. Grilles
         // alignées entre coquilles (384 = 8×48 = 2×192, 1536 = 8×192 =
-        // 2×768) : aucune superposition entre elles ; seul un liseré de
-        // 6 m chevauche les chunks de la démo (48→54 m), où les deux
-        // maillages suivent la même fonction d'altitude à quelques
-        // centimètres près. En espace MONDE (bit local 0), un BLAS par
+        // 2×768) : aucune superposition entre elles, et les cellules
+        // sous l'empreinte des chunks de la démo sont RETIRÉES (voir le
+        // retain ci-dessous). En espace MONDE (bit local 0), un BLAS par
         // tuile, posées une fois pour toutes — et JAMAIS dans les tests
         // (résidence ≥ 0) : le brute force n'y survivrait pas.
         let far_terrain: Vec<FloraGpu> = {
@@ -446,6 +445,29 @@ impl RayTracer {
                         }
                         let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
                         let mut tris = crate::world::terrain_patch(origin, size, cells, ground);
+                        // PAS DE DOUBLE SOL : les chunks de la démo
+                        // débordent à +60 m (cx 4 couvre 48→60) dans la
+                        // première coquille (dès ±48). Deux surfaces
+                        // coïncidentes se disputaient chaque pixel —
+                        // patchwork gros/petits triangles vu par Anthony,
+                        // criant depuis que la coquille est bande-limitée
+                        // (mipmaps du relief : ±50 cm d'écart). On retire
+                        // toute cellule qui touche l'empreinte des chunks ;
+                        // la couture à x/z = 60 est une jonction normale,
+                        // couverte par les jupes des chunks.
+                        let lo = crate::world::CHUNK_SIZE * -(crate::world::DEMO_RING as f32)
+                            + 0.01;
+                        let hi = crate::world::CHUNK_SIZE
+                            * (crate::world::DEMO_RING as f32 + 1.0)
+                            - 0.01;
+                        tris.retain(|t| {
+                            ![t.v0, t.v1, t.v2].iter().any(|v| {
+                                v[0] > lo && v[0] < hi && v[2] > lo && v[2] < hi
+                            })
+                        });
+                        if tris.is_empty() {
+                            continue;
+                        }
                         crate::mesh::cluster_reorder(&mut tris);
                         tiles.push(FloraGpu::upload(device, queue, "BLAS horizon", tris));
                     }
@@ -458,10 +480,9 @@ impl RayTracer {
             );
             tiles
         };
-        // NOTE : la première coquille commence à 96 m (trou 1×48 aligné
-        // sur sa grille = ±48) alors que la démo s'arrête à 54 m — le
-        // trou 1 laisse [48, 96] à couvrir par elle-même : tuiles de
-        // -8..8 avec trou -1..1, donc couverture dès ±48. Exact.
+        // NOTE : le trou 1×48 de la première coquille s'arrête à ±48
+        // alors que la démo couvre [−48, +60] (cx 4 = 48→60) — c'est le
+        // retain ci-dessus qui évide la bande [48, 60], pas le trou.
 
         // Les MURS : leurs poses, figées à la création.
         let building_instances = building_transforms();

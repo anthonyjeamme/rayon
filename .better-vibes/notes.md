@@ -57,10 +57,6 @@ Les traînées des lumières au saut (ta note avec le screenshot) — c'est la r
 
 
 
-
-
-
-
 9. Résidence partielle des scènes invitées — aujourd'hui le Bistro c'est tout ou rien ; le streamer par morceaux comme les chunks.
 
 Gameplay 10. Collision avec les props et les murs — le perso traverse pylônes, murs et tables ; il faut au minimum des capsules contre les BLAS. 11. L'eau jouable — on a l'eau qui rend bien, mais pas d'interaction (nage, éclaboussures, entrer dedans).
