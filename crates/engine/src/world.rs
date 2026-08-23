@@ -149,10 +149,15 @@ fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
 /// le vieux remède des terrains à LOD, honnête et robuste.
 pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -> Vec<Triangle> {
     let step = size / cells as f32;
+    // Le relief BANDE-LIMITÉ à la cellule (voir terrain_height_cell) —
+    // sauf au niveau le plus fin, qui reste la fonction pleine au bit
+    // près : la collision et les références des tests vivent dessus.
+    let band = if step < 0.3 { 0.0 } else { step };
+    let h_at = move |x: f32, z: f32| -> f32 { terrain_height_cell(x, z, band) };
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
-        let dx = terrain_height(x + e, z) - terrain_height(x - e, z);
-        let dz = terrain_height(x, z + e) - terrain_height(x, z - e);
+        let dx = h_at(x + e, z) - h_at(x - e, z);
+        let dz = h_at(x, z + e) - h_at(x, z - e);
         Vec3::new(-dx, 2.0 * e, -dz).normalize()
     };
     let mut grid = Vec::with_capacity((cells + 1) * (cells + 1));
@@ -160,7 +165,7 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
         for i in 0..=cells {
             let x = origin.x + i as f32 * step;
             let z = origin.z + j as f32 * step;
-            let p = Vec3::new(x, -1.0 + terrain_height(x, z), z);
+            let p = Vec3::new(x, -1.0 + h_at(x, z), z);
             grid.push((p, n_at(x, z)));
         }
     }
@@ -247,14 +252,20 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
     // les « trous » aux jonctions vus par Anthony (2026-08-23).
     let depth = (step * 5.0).max(3.0);
     let roche = [0.30, 0.28, 0.26];
-    let mut skirt = |a: Vec3, b: Vec3| {
+    let mut skirt = |(a, na): (Vec3, Vec3), (b, nb): (Vec3, Vec3)| {
         let a2 = a - Vec3::new(0.0, depth, 0.0);
         let b2 = b - Vec3::new(0.0, depth, 0.0);
-        let mut t1 = Triangle::flat(a, b, b2, roche, 0.03).with_roughness(0.92);
-        let mut t2 = Triangle::flat(a, b2, a2, roche, 0.03).with_roughness(0.92);
-        // La jupe suit la prairie (verticale, le shader la peindra en
-        // roche par pixel — sa normale est couchée). UV dégénérés : de
-        // près la texture s'étire, de loin elle n'est jamais lue.
+        // Les jupes portent les NORMALES LISSES du terrain à leur arête
+        // (copiées jusqu'en bas) : quand une jupe dépasse au-dessus du
+        // voisin plus grossier, elle s'éclaire comme la pente qu'elle
+        // prolonge — même soleil, même roche-par-pixel, même couleur.
+        // Avec sa vraie normale couchée, elle se peignait en roche
+        // sombre à l'ombre : les FENTES NOIRES le long des crêtes et
+        // des coutures (captures d'Anthony, 2026-08-23, deux fois).
+        let mut t1 = Triangle::smooth(a, b, b2, na, nb, nb, roche, 0.03).with_roughness(0.92);
+        let mut t2 = Triangle::smooth(a, b2, a2, na, nb, na, roche, 0.03).with_roughness(0.92);
+        // La jupe suit la prairie. UV dégénérés : de près la texture
+        // s'étire, de loin elle n'est jamais lue.
         if ground.base > 0.0 {
             let uv = |p: Vec3| -> [f32; 2] { [p.x / 2.5, p.z / 2.5] };
             t1 = t1.with_uvs(uv(a), uv(b), uv(b2));
@@ -262,24 +273,18 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
             for t in [&mut t1, &mut t2] {
                 t.albedo = [1.0, 1.0, 1.0];
                 t.textured = ground.base;
+                t.normal_tex = ground.normal;
+                t.rough_tex = ground.roughness;
             }
         }
         out.push(t1);
         out.push(t2);
     };
     for k in 0..cells {
-        let (a, _) = grid[k];
-        let (b, _) = grid[k + 1];
-        skirt(a, b);
-        let (a, _) = grid[cells * (cells + 1) + k];
-        let (b, _) = grid[cells * (cells + 1) + k + 1];
-        skirt(b, a);
-        let (a, _) = grid[k * (cells + 1)];
-        let (b, _) = grid[(k + 1) * (cells + 1)];
-        skirt(b, a);
-        let (a, _) = grid[k * (cells + 1) + cells];
-        let (b, _) = grid[(k + 1) * (cells + 1) + cells];
-        skirt(a, b);
+        skirt(grid[k], grid[k + 1]);
+        skirt(grid[cells * (cells + 1) + k + 1], grid[cells * (cells + 1) + k]);
+        skirt(grid[(k + 1) * (cells + 1)], grid[k * (cells + 1)]);
+        skirt(grid[k * (cells + 1) + cells], grid[(k + 1) * (cells + 1) + cells]);
     }
     out
 }
@@ -311,6 +316,35 @@ pub(crate) fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
 ///   GRANDES CHAÎNES qui ne se lèvent qu'à partir de 300 m — assez
 ///   loin pour rester un décor, pas un mur.
 pub fn terrain_height(x: f32, z: f32) -> f32 {
+    terrain_height_cell(x, z, 0.0)
+}
+
+/// La même altitude, BANDE-LIMITÉE à une taille de cellule : la
+/// fonction pleine MOYENNÉE sur l'empreinte de la cellule (filtre
+/// boîte 4×4) — le vrai mipmap du relief, sans dérive de valeurs.
+/// Sans cela, les coquilles grossières de l'horizon échantillonnent
+/// ponctuellement des bosses de 2-4 m et des plis en lame de rasoir :
+/// facettes aléatoires, murs raides à contre-jour — les FENTES NOIRES
+/// des captures d'Anthony (2026-08-23). `cell = 0` (ou < 30 cm) : la
+/// fonction pleine, au bit près — la collision et les tests des
+/// références vivent dessus. Coût : 16 évaluations par sommet, au
+/// BUILD des maillages seulement.
+pub fn terrain_height_cell(x: f32, z: f32, cell: f32) -> f32 {
+    if cell < 0.3 {
+        return terrain_height_full(x, z);
+    }
+    // Fenêtre de DEUX cellules (Nyquist : la plus petite longueur
+    // d'onde représentable est 2·cell), 4×4 prises.
+    let mut sum = 0.0;
+    for oj in [-0.75f32, -0.25, 0.25, 0.75] {
+        for oi in [-0.75f32, -0.25, 0.25, 0.75] {
+            sum += terrain_height_full(x + oi * cell, z + oj * cell);
+        }
+    }
+    sum / 16.0
+}
+
+fn terrain_height_full(x: f32, z: f32) -> f32 {
     let r = x.abs().max(z.abs());
     // Les bosses douces, partout hors spawn.
     let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;

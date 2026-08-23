@@ -949,6 +949,56 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("flaques", &flaques, None, false);
+    // Les FENTES aux jonctions (capture d'Anthony, 2026-08-23) : pente
+    // raide de la descente vue de haut, à cheval sur les anneaux de LOD
+    // (30/60 m de l'œil) et la couture chunks↔coquille (~48-60 m de
+    // l'origine) — les jupes s'y montrent en traits noirs.
+    let fentes = Camera {
+        eye: glam::Vec3::new(-90.0, 25.0, 690.0),
+        target: glam::Vec3::new(-125.0, 8.0, 720.0),
+        ..Camera::default_orbit()
+    };
+    shoot("fentes", &fentes, None, false);
+}
+
+/// Sonde CPU : les pentes les plus raides du terrain dans une fenêtre
+/// donnée, et l'effet du mipmap de relief (terrain_height_cell) sur
+/// quelques points — pour pointer une caméra ou juger un lissage.
+/// `cargo test -p engine --test instruments -- --ignored probe_plis --nocapture`
+#[test]
+#[ignore]
+fn probe_plis() {
+    use engine::world::terrain_height;
+    let normal = |x: f32, z: f32| -> glam::Vec3 {
+        let e = 1.0;
+        let dx = terrain_height(x + e, z) - terrain_height(x - e, z);
+        let dz = terrain_height(x, z + e) - terrain_height(x, z - e);
+        glam::Vec3::new(-dx, 2.0 * e, -dz).normalize()
+    };
+    let mut folds: Vec<(f32, f32, f32, f32)> = Vec::new();
+    let mut x = -400.0f32;
+    while x < 400.0 {
+        let mut z = 420.0f32;
+        while z < 900.0 {
+            let ny = normal(x, z).y;
+            folds.push((ny, x, z, terrain_height(x, z)));
+            z += 8.0;
+        }
+        x += 8.0;
+    }
+    folds.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    for (ny, x, z, h) in folds.iter().take(16) {
+        println!("pente ny={ny:.3} à ({x:.0}, {:.1}, {z:.0})", h - 1.0);
+    }
+    for (x, z) in [(0.0f32, 900.0f32), (120.0, 1000.0), (-120.0, 716.0), (350.0, 880.0)] {
+        println!(
+            "h({x},{z}) plein={:.2} cell2={:.2} cell8={:.2} cell48={:.2}",
+            engine::world::terrain_height_cell(x, z, 0.0),
+            engine::world::terrain_height_cell(x, z, 2.0),
+            engine::world::terrain_height_cell(x, z, 8.0),
+            engine::world::terrain_height_cell(x, z, 48.0),
+        );
+    }
 }
 
 /// LA SCÈNE INVITÉE : le Bistro posé dans sa clairière — une vue

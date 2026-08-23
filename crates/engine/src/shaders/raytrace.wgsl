@@ -802,6 +802,21 @@ struct Hit {
     // Du FEUILLAGE (alpha_mask = 2) : lame mince translucide — le
     // soleil dans le dos traverse en diffus (contre-jour vert).
     foliage: bool,
+    // La FACE tourne le dos au rayon — jugé sur la normale GÉOMÉTRIQUE
+    // (le produit vectoriel des arêtes), pas l'interpolée : en rasante
+    // par-dessus une crête grossière, la face est vue de face mais sa
+    // normale lissée penche à l'opposé — la retourner peignait des
+    // FENTES NOIRES le long des crêtes (captures d'Anthony, 2026-08-23).
+    backface: bool,
+    // Le RELÈVEMENT de l'origine des rayons secondaires : sur un
+    // maillage grossier, la corde passe SOUS la surface lisse — un
+    // rayon d'ombre parti de la corde bute sur le pli d'à côté et
+    // peint des bandes d'ombre en lame de couteau le long des crêtes
+    // (le « shadow terminator » ; Hanika, Ray Tracing Gems II). On
+    // projette le point d'impact sur les plans tangents des trois
+    // sommets et on interpole : l'origine remonte au niveau de la
+    // surface INTERPOLÉE, l'ombre suit le relief lisse.
+    lift: vec3f,
 };
 
 struct TriHit {
@@ -918,6 +933,8 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     best.prev_valid = false;
     best.masked_out = false;
     best.foliage = false;
+    best.backface = false;
+    best.lift = vec3f(0.0);
 
     if u.traversal == 2u {
         // La voie matérielle : les cœurs RT répondent directement.
@@ -965,10 +982,19 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             var puddle = 0.0;
             let ny_geo = n.y;
             let n_geo = n;
+            // La normale GÉOMÉTRIQUE de la face (en LOCAL pour une
+            // instance animée — tournée monde plus bas, avec l'autre).
+            var face_n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
             if is_ground && u.dirt_base > 0.5 {
                 let wp = (ro + rd * hit.t).xz;
                 gmask = ground_mask(wp);
-                puddle = puddle_mask(wp, ny_geo);
+                // L'eau ne tient que sur une FACE plate : au passage
+                // d'une crête, la normale interpolée frôle 1.0 (le
+                // sommet est localement plat) alors que la face est
+                // raide — sur les mailles grossières du lointain, des
+                // miroirs noirs en FENTES le long des crêtes (captures
+                // d'Anthony, 2026-08-23).
+                puddle = puddle_mask(wp, min(ny_geo, abs(face_n.y)));
             }
             // Le relief : la couche du set DOMINANT — le fondu des
             // albédos couvre la frontière, le saut ne se voit pas.
@@ -993,7 +1019,24 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
                 let o2w = hit.object_to_world;
                 let rot = mat3x3f(o2w[0].xyz, o2w[1].xyz, o2w[2].xyz);
                 n = normalize(rot * n);
+                face_n = normalize(rot * face_n);
                 prev_pos = (o2w * vec4f(prev_pos, 1.0)).xyz;
+            }
+            best.backface = dot(face_n, rd) > 0.0;
+            if !skinned {
+                // Le relèvement anti-terminateur (voir struct Hit) —
+                // sommets en espace monde ici ; une instance animée est
+                // fine, sa corde colle à la surface : rien à relever.
+                let pw = ro + rd * hit.t;
+                let l0 = pw - dot(pw - tri.v0, tri.n0) * tri.n0;
+                let l1 = pw - dot(pw - tri.v1, tri.n1) * tri.n1;
+                let l2 = pw - dot(pw - tri.v2, tri.n2) * tri.n2;
+                let up = l0 * w0 + l1 * bu + l2 * bv - pw;
+                // Vers l'EXTÉRIEUR seulement : jamais enfoncer l'origine.
+                let out_n = select(face_n, -face_n, best.backface);
+                if dot(up, out_n) > 0.0 {
+                    best.lift = up;
+                }
             }
 
             var albedo = tri.albedo;
@@ -1162,10 +1205,25 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         var puddle = 0.0;
         let ny_geo = best.normal.y;
         let n_geo = best.normal;
+        let face_n = normalize(cross(tri.v1 - tri.v0, tri.v2 - tri.v0));
+        best.backface = dot(face_n, rd) > 0.0;
+        {
+            // Le relèvement anti-terminateur (voir struct Hit).
+            let pw = ro + rd * best.t;
+            let l0 = pw - dot(pw - tri.v0, tri.n0) * tri.n0;
+            let l1 = pw - dot(pw - tri.v1, tri.n1) * tri.n1;
+            let l2 = pw - dot(pw - tri.v2, tri.n2) * tri.n2;
+            let up = l0 * w0 + l1 * best.bu + l2 * best.bv - pw;
+            let out_n = select(face_n, -face_n, best.backface);
+            if dot(up, out_n) > 0.0 {
+                best.lift = up;
+            }
+        }
         if is_ground && u.dirt_base > 0.5 {
             let wp = (ro + rd * best.t).xz;
             gmask = ground_mask(wp);
-            puddle = puddle_mask(wp, ny_geo);
+            // FACE plate exigée — même garde que la voie matérielle.
+            puddle = puddle_mask(wp, min(ny_geo, abs(face_n.y)));
         }
         if tri.textured > 0.5 {
             var texel = vec4f(1.0);
@@ -1794,10 +1852,24 @@ fn trace_path(
             f0 = vec3f(1.0);
         }
 
-        let p = ro + rd * hit.t;
+        // L'origine des rayons SECONDAIRES est RELEVÉE au niveau de la
+        // surface lisse (hit.lift, voir struct Hit) : l'ombre suit le
+        // relief interpolé, plus la corde du maillage grossier.
+        let p = ro + rd * hit.t + hit.lift;
         var n = hit.normal;
-        if dot(n, rd) > 0.0 {
-            n = -n; // toujours face au rayon (surfaces vues de derrière)
+        // Face au rayon — mais le recto-verso se juge sur la normale
+        // GÉOMÉTRIQUE (hit.backface), pas sur l'interpolée : en rasante
+        // par-dessus une crête grossière, la face est vue de FACE alors
+        // que sa normale lissée penche à l'opposé. La retourner rendait
+        // le pixel aveugle au soleil ET au ciel — les FENTES NOIRES des
+        // crêtes. Ici on la COUCHE au bord de l'hémisphère visible : la
+        // continuité avec les pixels voisins est préservée.
+        if hit.backface {
+            n = -n; // vraie face arrière (feuille, paroi vue de dos)
+        }
+        let n_dot_rd = dot(n, rd);
+        if n_dot_rd > 0.0 {
+            n = normalize(n - rd * (n_dot_rd + 1e-4));
         }
 
         // Le Fresnel de Schlick : la part spéculaire n'est pas une
