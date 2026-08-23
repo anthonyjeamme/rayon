@@ -968,6 +968,22 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("relief-sol", &relief_sol, None, false);
+    // La GRANDE PRAIRIE (anneaux 3-8) : l'œil au ras de la descente,
+    // le tapis dense devant — ET son chrono (banc de charge d'Anthony).
+    let prairie = Camera {
+        eye: glam::Vec3::new(0.0, -1.0, 38.0),
+        target: glam::Vec3::new(16.0, -10.0, 85.0),
+        ..Camera::default_orbit()
+    };
+    shoot("prairie", &prairie, None, true);
+    // Les PLAINES ouvertes (au-delà de la forêt) : le tapis d'herbe à
+    // perte de vue, œil au ras.
+    let prairie2 = Camera {
+        eye: glam::Vec3::new(0.0, -24.0, 214.0),
+        target: glam::Vec3::new(14.0, -26.5, 262.0),
+        ..Camera::default_orbit()
+    };
+    shoot("prairie2", &prairie2, None, true);
     // La BANDE DE CHEVAUCHEMENT chunks/coquille (x ou z ∈ [48, 60]) :
     // en fil de fer, une seule densité de maillage doit couvrir chaque
     // zone — le patchwork gros/petits triangles (capture d'Anthony,

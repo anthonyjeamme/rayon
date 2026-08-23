@@ -100,10 +100,9 @@ pub(crate) fn light_grid(lights: &[QuadLight]) -> Vec<u32> {
     out
 }
 
-/// Plafond d'instances du TLAS : chunks + bouquets d'herbe + horizon
-/// (~1700), et la FORÊT (quelques milliers d'arbres) — de la marge
-/// pour les prochains semis.
-pub(crate) const MAX_TLAS_INSTANCES: u32 = 8192;
+/// Plafond d'instances du TLAS : chunks + horizon + forêt (~4000), et
+/// la PRAIRIE massive (~5000 bouquets) — de la marge encore.
+pub(crate) const MAX_TLAS_INSTANCES: u32 = 16384;
 /// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
 pub(crate) fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
     let t = m.transpose().to_cols_array();

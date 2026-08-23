@@ -621,11 +621,60 @@ impl World {
             terrain_patch(origin, CHUNK_SIZE, 12, self.ground, None),
             terrain_patch(origin, CHUNK_SIZE, 6, self.ground, None),
         ];
+
+        // LA GRANDE PRAIRIE (anneau 3 → tout le monde marchable) : un
+        // semis DENSE en grille tremblée 5×5 — là où le sol est de
+        // l'herbe (plaque du masque), plat (gradient doux), hors
+        // flaques. Le TLAS n'en paie que les chunks RÉSIDENTS (le
+        // carré mobile, ≤ 144) : la prairie peut couvrir les plaines
+        // entières sans plafond. Hors du terrain de jeu ET hors de la
+        // résidence réduite des tests (anneaux ≤ 2) : le brute force
+        // des oracles ne la voit jamais.
+        let mut prairie: Vec<(u32, glam::Mat4)> = Vec::new();
+        if self.flora_variants > 0 && ring >= 3 {
+            for gz in 0..5u32 {
+                for gx in 0..5u32 {
+                    let salt = 2000 + gz * 5 + gx;
+                    let px = origin.x
+                        + (gx as f32 + 0.15 + hashf(cx, cz, salt) * 0.7) * (CHUNK_SIZE / 5.0);
+                    let pz = origin.z
+                        + (gz as f32 + 0.15 + hashf(cx, cz, salt + 25) * 0.7)
+                            * (CHUNK_SIZE / 5.0);
+                    // De l'herbe seulement : plaque d'herbe du masque
+                    // (jumeau du shader), hors flaque, pente douce.
+                    let gmask = 0.7 * gnoise_cpu(px * 0.026, pz * 0.026)
+                        + 0.3 * gnoise_cpu(px * 0.11, pz * 0.11);
+                    if smoothstep(0.45, 0.75, gmask) > 0.4 {
+                        continue; // plaque de terre
+                    }
+                    if gnoise_cpu(px * 0.35 + 37.0, pz * 0.35 + 91.0) > 0.66 {
+                        continue; // zone de flaque
+                    }
+                    let e = 0.6;
+                    let dx = terrain_height(px + e, pz) - terrain_height(px - e, pz);
+                    let dz = terrain_height(px, pz + e) - terrain_height(px, pz - e);
+                    if (dx * dx + dz * dz) / (4.0 * e * e) > 0.16 {
+                        continue; // pente raide : la roche reste nue
+                    }
+                    let hy = terrain_height(px, pz);
+                    let var = (hash(cx, cz, salt + 50) as usize) % self.flora_variants;
+                    let yaw = hashf(cx, cz, salt + 75) * std::f32::consts::TAU;
+                    let scale = 1.8 + hashf(cx, cz, salt + 100) * 1.4;
+                    prairie.push((
+                        var as u32,
+                        glam::Mat4::from_translation(Vec3::new(px, -1.0 + hy, pz))
+                            * glam::Mat4::from_rotation_y(yaw)
+                            * glam::Mat4::from_scale(Vec3::splat(scale)),
+                    ));
+                }
+            }
+        }
+
         if ring > DEMO_RING {
             return Chunk {
                 solid,
                 lights,
-                flora: Vec::new(),
+                flora: prairie,
                 trees: Vec::new(),
                 terrain_lods,
             };
@@ -803,6 +852,9 @@ impl World {
                 }
             }
         }
+        // La grande prairie des anneaux 3-4 rejoint la flore du chunk
+        // (au-delà de DEMO_RING, elle est déjà partie plus haut).
+        flora.extend(prairie);
 
         // Les ARBRES : clairsemés, anneaux 2-4 seulement — hors du
         // terrain de jeu, et surtout hors de la résidence réduite des
