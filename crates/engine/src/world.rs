@@ -32,6 +32,15 @@ pub const RESIDENT_RADIUS: i32 = 2;
 /// qu'on ne voie le bord du monde.
 pub const DEMO_RING: i32 = 4;
 
+/// La taille des tuiles de la PREMIÈRE coquille d'horizon (cellules de
+/// 2 m) — et le pas d'alignement du carré de résidence mobile.
+pub const SHELL_TILE: f32 = 48.0;
+
+/// Au-delà de ce rayon en chunks (±384 m, le domaine de la coquille
+/// fine), les chunks n'ont plus de terrain : les chaînes lointaines
+/// sont un décor porté par les coquilles grossières.
+pub const TERRAIN_RING: i32 = 32;
+
 /// Où la SCÈNE INVITÉE (RAYON_SCENE, le Bistro) se pose : au nord des
 /// plaines, dans une clairière aplanie par terrain_height — assez loin
 /// (r ≥ 230 m) pour que ni la démo ni les tests ne la voient jamais.
@@ -246,11 +255,12 @@ pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -
     }
     // Les jupes : chaque arête de bord descend — d'autant plus profond
     // que les cellules sont grandes (l'écart possible entre voisins de
-    // résolutions différentes grandit avec la taille de cellule).
-    // Profondes : entre un patch fin et un voisin grossier sur une
-    // PENTE, l'écart d'altitude dépasse largement l'ancien step × 1,5 —
-    // les « trous » aux jonctions vus par Anthony (2026-08-23).
-    let depth = (step * 5.0).max(3.0);
+    // résolutions différentes grandit avec la taille de cellule). Mais
+    // COURTES : les grilles emboîtées et les bandes de relief alignées
+    // ont réduit les écarts réels à des décimètres près du joueur — et
+    // les anciens rideaux de step×5 (jusqu'à 40 m) étaient les « MURS
+    // sous la map » de la capture d'Anthony (2026-08-23).
+    let depth = (step * 1.5).clamp(1.0, 12.0);
     let roche = [0.30, 0.28, 0.26];
     let mut skirt = |(a, na): (Vec3, Vec3), (b, nb): (Vec3, Vec3)| {
         let a2 = a - Vec3::new(0.0, depth, 0.0);
@@ -419,12 +429,25 @@ impl World {
     /// la scène (le brute force teste chaque triangle par rayon sous le
     /// TDR de Windows : 25 chunks avec l'herbe le dépassent).
     pub fn resident_around_radius(eye: Vec3, radius: i32) -> Vec<(i32, i32)> {
-        // Rayon NÉGATIF : le monde de démo ENTIER, quel que soit l'œil —
-        // la résidence ne change jamais, le streaming n'existe plus.
+        // Rayon NÉGATIF : le monde OUVERT du viewer — un carré MOBILE
+        // de 12×12 chunks (144 m) calé sur les TUILES DE 48 M de la
+        // première coquille d'horizon, centré sur la tuile de l'œil.
+        // L'alignement est la couture : le carré couvre exactement 3×3
+        // tuiles de coquille, qui s'éclipsent sous lui — et ses bords
+        // (les chunks L2, cellules de 2 m sur la même grille et la
+        // même bande de relief que la coquille) coïncident au bit près
+        // avec les cellules de coquille voisines. Le carré se recale
+        // quand l'œil change de tuile ; il reste dans le domaine de la
+        // coquille fine (±384 m) — au-delà, les chaînes sont un décor.
         if radius < 0 {
+            let tiles = (SHELL_TILE / CHUNK_SIZE) as i32; // 4 chunks par tuile
+            let sx = (eye.x / SHELL_TILE).floor() as i32;
+            let sz = (eye.z / SHELL_TILE).floor() as i32;
+            let sx = sx.clamp(-7, 6); // le carré 3 tuiles reste dans ±384
+            let sz = sz.clamp(-7, 6);
             let mut out = Vec::new();
-            for z in -DEMO_RING..=DEMO_RING {
-                for x in -DEMO_RING..=DEMO_RING {
+            for z in (sz - 1) * tiles..(sz + 2) * tiles {
+                for x in (sx - 1) * tiles..(sx + 2) * tiles {
                     out.push((x, z));
                 }
             }
@@ -483,6 +506,27 @@ impl World {
                     );
                 }
             }
+            // Le bunker vit désormais dans le monde marchable : il a un
+            // sol comme les autres (la boîte close reste close — le
+            // terrain dehors ne change rien au noir dedans).
+            return Chunk {
+                solid,
+                lights,
+                flora: Vec::new(),
+                trees: Vec::new(),
+                terrain_lods: [
+                    terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
+                    terrain_patch(origin, CHUNK_SIZE, 12, self.ground),
+                    terrain_patch(origin, CHUNK_SIZE, 6, self.ground),
+                ],
+            };
+        }
+
+        // LE TERRAIN existe partout où l'on peut marcher (±384 m, le
+        // domaine de la coquille fine) ; le MOBILIER (pylônes, flore,
+        // arbres, lanternes) reste borné au monde de démo.
+        let ring = cx.abs().max(cz.abs());
+        if ring > TERRAIN_RING {
             return Chunk {
                 solid,
                 lights,
@@ -492,28 +536,28 @@ impl World {
             };
         }
 
-        // LE MONDE EST BORNÉ : au-delà de l'anneau des montagnes, rien.
-        let ring = cx.abs().max(cz.abs());
+        // LE TERRAIN, en trois GROUPES de détail EMBOÎTÉS : 48² (25 cm,
+        // fonction pleine), 12² (1 m, bande 1 m), 6² (2 m, bande 2 m) —
+        // le raytracer pose l'un des trois par distance, chaque frame.
+        // Le niveau L2 vit sur LA MÊME grille et LA MÊME bande de
+        // relief que la première coquille d'horizon : à la frontière du
+        // carré mobile, la couture chunk↔coquille est exacte au bit
+        // près. Entre chunks de même niveau la couture est exacte ;
+        // entre niveaux, les jupes courtes couvrent les écarts de bande.
+        let terrain_lods = [
+            terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
+            terrain_patch(origin, CHUNK_SIZE, 12, self.ground),
+            terrain_patch(origin, CHUNK_SIZE, 6, self.ground),
+        ];
         if ring > DEMO_RING {
             return Chunk {
                 solid,
                 lights,
                 flora: Vec::new(),
                 trees: Vec::new(),
-                terrain_lods: [Vec::new(), Vec::new(), Vec::new()],
+                terrain_lods,
             };
         }
-
-        // LE TERRAIN, en trois GROUPES de détail : 48² (25 cm), 16²
-        // (75 cm), 8² (1,5 m) — le raytracer pose l'un des trois par
-        // distance, chaque frame. Cuit trois fois la même fonction
-        // d'altitude : entre chunks de même niveau la couture est
-        // exacte, entre niveaux les jupes couvrent.
-        let terrain_lods = [
-            terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
-            terrain_patch(origin, CHUNK_SIZE, 16, self.ground),
-            terrain_patch(origin, CHUNK_SIZE, 8, self.ground),
-        ];
         let playfield = ring <= 1;
 
         // Une boîte posée au sol : le legos de tout le chunk.
@@ -857,6 +901,18 @@ impl ChunkLoader {
             self.pending.remove(&key);
             self.ready.insert(key, chunk);
         }
+    }
+
+    /// ÉVICTION de la mémoïse : le monde ouvert se marche — sans borne,
+    /// une promenade d'un kilomètre accumule des centaines de chunks
+    /// cuits (~1 Mo chacun). On garde ceux d'un voisinage large autour
+    /// de l'œil (les revenir est gratuit : la recette est déterministe).
+    pub fn evict_far(&mut self, eye: Vec3, keep_radius: f32) {
+        let r = (keep_radius / CHUNK_SIZE).ceil() as i32;
+        let cx = (eye.x / CHUNK_SIZE).floor() as i32;
+        let cz = (eye.z / CHUNK_SIZE).floor() as i32;
+        self.ready
+            .retain(|&(x, z), _| (x - cx).abs() <= r && (z - cz).abs() <= r);
     }
 
     /// Demande une cuisson en arrière-plan — sans effet si le chunk est

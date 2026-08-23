@@ -34,7 +34,6 @@ quand on saute, les lumieres font des trainés, surtout sur le skybox
 
 
 
-----> Eteindre les lumiere trop loin ?
 ----> Herbe très fournie ?
 ----> heighmap sol
 

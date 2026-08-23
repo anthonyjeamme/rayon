@@ -142,9 +142,12 @@ pub struct RayTracer {
     /// pose et les ajoute à la suite des lanternes des chunks.
     scene_lights: Vec<QuadLight>,
     /// L'HORIZON : les tuiles de terrain lointain (clipmap statique,
-    /// espace monde). Posées seulement en résidence pleine (< 0) —
+    /// espace monde). Posées seulement en monde ouvert (< 0) —
     /// jamais dans les tests.
     far_terrain: Vec<FloraGpu>,
+    /// L'empreinte XZ de chaque tuile (x0, z0, taille) : l'éclipse des
+    /// tuiles recouvertes par le carré de résidence mobile en dépend.
+    far_bounds: Vec<(f32, f32, f32)>,
     /// La base d'attributs de chaque tuile d'horizon dans static_region
     /// (vide tant que l'assemblage ne les a pas incluses).
     far_bases: Vec<usize>,
@@ -432,9 +435,16 @@ impl RayTracer {
         // retain ci-dessous). En espace MONDE (bit local 0), un BLAS par
         // tuile, posées une fois pour toutes — et JAMAIS dans les tests
         // (résidence ≥ 0) : le brute force n'y survivrait pas.
+        let mut far_bounds: Vec<(f32, f32, f32)> = Vec::new();
         let far_terrain: Vec<FloraGpu> = {
+            // La PREMIÈRE coquille n'a PLUS de trou fixe : elle couvre
+            // tout ±384 m — c'est le carré de résidence MOBILE (12×12
+            // chunks calés sur ses tuiles) qui éclipse, chaque
+            // recentrage, les 3×3 tuiles qu'il recouvre exactement
+            // (update_residency). Le sol fin suit le joueur, le double
+            // sol n'existe plus nulle part.
             let shells: [(f32, usize, i32, i32); 3] = [
-                (48.0, 24, 1, 8),  // 96→384 m, cellules 2 m
+                (48.0, 24, 0, 8),  // ±384 m, cellules 2 m
                 (192.0, 24, 2, 8), // 384→1536 m, cellules 8 m
                 (768.0, 16, 2, 4), // 1536→3072 m, cellules 48 m
             ];
@@ -442,35 +452,13 @@ impl RayTracer {
             for (size, cells, hole, outer) in shells {
                 for tz in -outer..outer {
                     for tx in -outer..outer {
-                        if tx >= -hole && tx < hole && tz >= -hole && tz < hole {
+                        if hole > 0 && tx >= -hole && tx < hole && tz >= -hole && tz < hole {
                             continue; // couvert par la coquille plus fine
                         }
                         let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
                         let mut tris = crate::world::terrain_patch(origin, size, cells, ground);
-                        // PAS DE DOUBLE SOL : les chunks de la démo
-                        // débordent à +60 m (cx 4 couvre 48→60) dans la
-                        // première coquille (dès ±48). Deux surfaces
-                        // coïncidentes se disputaient chaque pixel —
-                        // patchwork gros/petits triangles vu par Anthony,
-                        // criant depuis que la coquille est bande-limitée
-                        // (mipmaps du relief : ±50 cm d'écart). On retire
-                        // toute cellule qui touche l'empreinte des chunks ;
-                        // la couture à x/z = 60 est une jonction normale,
-                        // couverte par les jupes des chunks.
-                        let lo = crate::world::CHUNK_SIZE * -(crate::world::DEMO_RING as f32)
-                            + 0.01;
-                        let hi = crate::world::CHUNK_SIZE
-                            * (crate::world::DEMO_RING as f32 + 1.0)
-                            - 0.01;
-                        tris.retain(|t| {
-                            ![t.v0, t.v1, t.v2].iter().any(|v| {
-                                v[0] > lo && v[0] < hi && v[2] > lo && v[2] < hi
-                            })
-                        });
-                        if tris.is_empty() {
-                            continue;
-                        }
                         crate::mesh::cluster_reorder(&mut tris);
+                        far_bounds.push((origin.x, origin.z, size));
                         tiles.push(FloraGpu::upload(device, queue, "BLAS horizon", tris));
                     }
                 }
@@ -482,9 +470,6 @@ impl RayTracer {
             );
             tiles
         };
-        // NOTE : le trou 1×48 de la première coquille s'arrête à ±48
-        // alors que la démo couvre [−48, +60] (cx 4 = 48→60) — c'est le
-        // retain ci-dessus qui évide la bande [48, 60], pas le trou.
 
         // Les MURS : leurs poses, figées à la création.
         let building_instances = building_transforms();
@@ -640,6 +625,7 @@ impl RayTracer {
             scene_instance,
             scene_lights,
             far_terrain,
+            far_bounds,
             far_bases: Vec::new(),
             tlas_flora_end: 0,
             chunk_regions: Vec::new(),

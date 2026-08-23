@@ -296,7 +296,21 @@ pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
 /// Quel niveau de terrain pour ce chunk, vu de cet œil ? Des paliers
 /// nets — le BLAS étant préconstruit, le swap est gratuit ; le petit
 /// « pop » à la frontière est couvert par les jupes et la distance.
-pub(crate) fn terrain_lod_for(key: (i32, i32), eye: Vec3) -> usize {
+/// En monde ouvert (`mobile`), l'anneau de chunks au BORD du carré de
+/// résidence est FORCÉ en L2 : ses cellules de 2 m vivent sur la même
+/// grille et la même bande de relief que la coquille voisine — la
+/// couture du carré est exacte au bit près, sans jupe qui travaille.
+pub(crate) fn terrain_lod_for(key: (i32, i32), eye: Vec3, mobile: bool) -> usize {
+    if mobile {
+        let tiles = (crate::world::SHELL_TILE / crate::world::CHUNK_SIZE) as i32;
+        let sx = ((eye.x / crate::world::SHELL_TILE).floor() as i32).clamp(-7, 6);
+        let sz = ((eye.z / crate::world::SHELL_TILE).floor() as i32).clamp(-7, 6);
+        let (min_x, max_x) = ((sx - 1) * tiles, (sx + 2) * tiles - 1);
+        let (min_z, max_z) = ((sz - 1) * tiles, (sz + 2) * tiles - 1);
+        if key.0 == min_x || key.0 == max_x || key.1 == min_z || key.1 == max_z {
+            return 2;
+        }
+    }
     let cx = (key.0 as f32 + 0.5) * crate::world::CHUNK_SIZE;
     let cz = (key.1 as f32 + 0.5) * crate::world::CHUNK_SIZE;
     let d = ((eye.x - cx).powi(2) + (eye.z - cz).powi(2)).sqrt();
@@ -401,6 +415,11 @@ impl RayTracer {
     ) -> bool {
         let desired = crate::world::World::resident_around_radius(eye, self.resident_radius);
         self.loader.drain();
+        // Monde ouvert : la mémoïse des chunks cuits ne grandit pas
+        // sans borne pendant les promenades.
+        if self.resident_radius < 0 {
+            self.loader.evict_far(eye, 260.0);
+        }
         let blocking = !self.async_chunks || self.chunks_gpu.is_empty();
         for &key in &desired {
             if blocking {
@@ -630,10 +649,27 @@ impl RayTracer {
                 idx += 1;
             }
         }
-        // L'horizon : posé une fois, il ne bouge jamais (far_bases est
-        // vide en résidence réduite — le zip ne produit alors rien).
-        for (t, base) in far_slots.iter().zip(far_bases.iter()) {
-            if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
+        // L'horizon : reposé à chaque recentrage — les tuiles que le
+        // carré de résidence mobile recouvre ENTIÈREMENT s'éclipsent
+        // (le sol fin des chunks les remplace, aligné au bit près sur
+        // leurs voisines). far_bases est vide en résidence réduite —
+        // le zip ne produit alors rien.
+        let (mut rx0, mut rz0) = (f32::MAX, f32::MAX);
+        let (mut rx1, mut rz1) = (f32::MIN, f32::MIN);
+        for &(cx, cz) in &ready {
+            rx0 = rx0.min(cx as f32 * crate::world::CHUNK_SIZE);
+            rz0 = rz0.min(cz as f32 * crate::world::CHUNK_SIZE);
+            rx1 = rx1.max((cx + 1) as f32 * crate::world::CHUNK_SIZE);
+            rz1 = rz1.max((cz + 1) as f32 * crate::world::CHUNK_SIZE);
+        }
+        for ((t, base), &(tx0, tz0, tsize)) in
+            far_slots.iter().zip(far_bases.iter()).zip(self.far_bounds.iter())
+        {
+            let covered = tx0 >= rx0 - 0.1
+                && tz0 >= rz0 - 0.1
+                && tx0 + tsize <= rx1 + 0.1
+                && tz0 + tsize <= rz1 + 0.1;
+            if covered || t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
                 continue;
             }
             tlas[idx] = Some(wgpu::TlasInstance::new(
@@ -747,7 +783,7 @@ impl RayTracer {
             let Some(cg) = chunks_gpu.get(key) else {
                 continue;
             };
-            let lod = terrain_lod_for(*key, eye);
+            let lod = terrain_lod_for(*key, eye, self.resident_radius < 0);
             let t = &cg.terrain[lod];
             if t.tri_count == 0 || idx >= MAX_TLAS_INSTANCES as usize - 8 {
                 continue;

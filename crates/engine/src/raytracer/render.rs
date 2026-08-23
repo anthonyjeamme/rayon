@@ -382,7 +382,7 @@ impl RayTracer {
                 let mut oracle_statics: Vec<Triangle> = Vec::new();
                 for (key, props, lods) in &self.chunk_regions {
                     oracle_statics.extend_from_slice(&self.static_region[props.clone()]);
-                    let lod = terrain_lod_for(*key, camera.eye);
+                    let lod = terrain_lod_for(*key, camera.eye, self.resident_radius < 0);
                     oracle_statics
                         .extend_from_slice(&self.static_region[lods[lod].clone()]);
                 }
