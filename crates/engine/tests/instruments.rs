@@ -959,6 +959,15 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("fentes", &fentes, None, false);
+    // Le RELIEF CUIT du sol (displacement L0) : caméra au ras, lumière
+    // rasante — les bosses de ±8 cm doivent se voir en silhouette et en
+    // ombres, plus seulement en normal map.
+    let relief_sol = Camera {
+        eye: glam::Vec3::new(16.0, 0.2, 13.5),
+        target: glam::Vec3::new(30.0, -1.6, 22.0),
+        ..Camera::default_orbit()
+    };
+    shoot("relief-sol", &relief_sol, None, false);
     // La BANDE DE CHEVAUCHEMENT chunks/coquille (x ou z ∈ [48, 60]) :
     // en fil de fer, une seule densité de maillage doit couvrir chaque
     // zone — le patchwork gros/petits triangles (capture d'Anthony,

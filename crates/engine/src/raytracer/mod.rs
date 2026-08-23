@@ -292,6 +292,7 @@ impl RayTracer {
             brick,
             brick_height,
             ground,
+            ground_disp,
             dirt,
             building_lods,
             flora,
@@ -327,6 +328,7 @@ impl RayTracer {
         // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
         world.set_ground_maps(ground);
+        world.set_ground_disp(ground_disp);
         let loader = crate::world::ChunkLoader::new(world);
         let models_count = models.iter().map(|c| c.triangle_count()).sum::<usize>();
         let flora_count: usize = flora.iter().map(|v| v.len()).sum();
@@ -456,7 +458,7 @@ impl RayTracer {
                             continue; // couvert par la coquille plus fine
                         }
                         let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
-                        let mut tris = crate::world::terrain_patch(origin, size, cells, ground);
+                        let mut tris = crate::world::terrain_patch(origin, size, cells, ground, None);
                         crate::mesh::cluster_reorder(&mut tris);
                         far_bounds.push((origin.x, origin.z, size));
                         tiles.push(FloraGpu::upload(device, queue, "BLAS horizon", tris));

@@ -16,6 +16,8 @@ pub(crate) struct Assets {
     pub(crate) brick_height: crate::displace::HeightMap,
     /// Les cartes du SOL (prairie) — le même trio couleur/relief/rugosité.
     pub(crate) ground: BrickMaps,
+    /// Sa carte de DÉPLACEMENT (CPU) : cuite dans le terrain fin.
+    pub(crate) ground_disp: crate::displace::HeightMap,
     /// Le second matériau du sol, la TERRE — mélangée par pixel.
     pub(crate) dirt: BrickMaps,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
@@ -356,6 +358,26 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             base: tex("Wild_Grass_sfknaeoa_4K_BaseColor.jpg"),
             normal: tex("Wild_Grass_sfknaeoa_4K_Normal.jpg"),
             roughness: tex("Wild_Grass_sfknaeoa_4K_Roughness.jpg"),
+        }
+    };
+    // La carte de DÉPLACEMENT du sol, côté CPU : le niveau fin du
+    // terrain (25 cm) cuit ce relief dans ses sommets — le vrai relief
+    // sous les pieds, celui que la normal map ne peut que mimer.
+    // Réduite à 512² : elle se lit des milliers de fois par chunk.
+    let ground_disp = match image::open(format!(
+        "{root}textures/wild_grass_sfknaeoa_4k/Wild_Grass_sfknaeoa_4K_Displacement.jpg"
+    )) {
+        Ok(img) => crate::displace::HeightMap::from_image(
+            &image::DynamicImage::ImageLuma16(image::imageops::resize(
+                &img.to_luma16(),
+                512,
+                512,
+                image::imageops::FilterType::Triangle,
+            )),
+        ),
+        Err(_) => {
+            log::warn!("sol : Displacement absente — terrain fin sans micro-relief");
+            crate::displace::HeightMap::flat()
         }
     };
 
@@ -726,6 +748,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         brick,
         brick_height,
         ground,
+        ground_disp,
         dirt,
         building_lods,
         flora,

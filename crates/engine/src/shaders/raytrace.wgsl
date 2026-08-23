@@ -476,11 +476,13 @@ fn gnoise(p: vec2f) -> f32 {
     return a + (b - a) * sm.x + (c - a) * sm.y + (a - b - c + d) * sm.x * sm.y;
 }
 
-// 0 = herbe, 1 = terre. Des plaques d'une dizaine de mètres, bordées
-// de détail fin, passées au seuil ADOUCI — le dégradé demandé.
+// 0 = herbe, 1 = terre. De GRANDES plaques (~40 m) aux bords fondus
+// sur plusieurs mètres — l'ancien réglage (plaques de 10 m, seuil sur
+// 10 % du bruit) tachetait le terrain (retour d'Anthony, 2026-08-23) ;
+// ces deux matières se marient bien, les transitions larges leur vont.
 fn ground_mask(wp: vec2f) -> f32 {
-    let n = 0.65 * gnoise(wp * 0.09) + 0.35 * gnoise(wp * 0.33);
-    return smoothstep(0.53, 0.63, n);
+    let n = 0.7 * gnoise(wp * 0.026) + 0.3 * gnoise(wp * 0.11);
+    return smoothstep(0.45, 0.75, n);
 }
 
 fn light_dir() -> vec3f {

@@ -116,6 +116,9 @@ pub struct World {
     /// zéros par défaut : terrain aux couleurs unies (les tests du
     /// monde n'ont pas de tableau de textures).
     ground: BrickMaps,
+    /// La carte de DÉPLACEMENT du sol : cuite dans le terrain FIN
+    /// (micro-relief géométrique). Plate par défaut (tests).
+    ground_disp: crate::displace::HeightMap,
     cache: HashMap<(i32, i32), Arc<Chunk>>,
 }
 
@@ -150,19 +153,81 @@ fn vnoise(x: f32, z: f32, salt: u32) -> f32 {
     a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
 }
 
+/// Jumeau CPU EXACT du `gnoise` du shader (même hachage, même
+/// interpolation quintique) : le bake du terrain doit voir les MÊMES
+/// flaques que le pixel — l'eau reste plate, le displacement s'efface
+/// dessous.
+fn gnoise_cpu(px: f32, pz: f32) -> f32 {
+    let h = |x: i32, z: i32| -> f32 {
+        let mut state = (x as u32)
+            .wrapping_mul(0x9E37_79B9)
+            ^ (z as u32).wrapping_mul(0x85EB_CA6B)
+            ^ 0xB529_7A4D;
+        state = state.wrapping_mul(747_796_405).wrapping_add(2_891_336_453);
+        let word = ((state >> ((state >> 28) + 4)) ^ state).wrapping_mul(277_803_737);
+        ((word >> 22) ^ word) as f32 * (1.0 / 4_294_967_296.0)
+    };
+    let (xf, zf) = (px.floor(), pz.floor());
+    let (xi, zi) = (xf as i32, zf as i32);
+    let (fx, fz) = (px - xf, pz - zf);
+    let sx = fx * fx * fx * (fx * (fx * 6.0 - 15.0) + 10.0);
+    let sz = fz * fz * fz * (fz * (fz * 6.0 - 15.0) + 10.0);
+    let a = h(xi, zi);
+    let b = h(xi + 1, zi);
+    let c = h(xi, zi + 1);
+    let d = h(xi + 1, zi + 1);
+    a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// Un PATCH de terrain : la grille cells×cells du chunk sur la fonction
 /// d'altitude globale — les sommets de bord tombent sur les mêmes
 /// coordonnées monde que ceux du voisin DE MÊME résolution, la couture
 /// y est exacte. Entre résolutions différentes, les JUPES (un rideau
 /// vertical d'un mètre sous chaque bord) masquent les fissures en T —
 /// le vieux remède des terrains à LOD, honnête et robuste.
-pub fn terrain_patch(origin: Vec3, size: f32, cells: usize, ground: BrickMaps) -> Vec<Triangle> {
+pub fn terrain_patch(
+    origin: Vec3,
+    size: f32,
+    cells: usize,
+    ground: BrickMaps,
+    disp: Option<&crate::displace::HeightMap>,
+) -> Vec<Triangle> {
     let step = size / cells as f32;
     // Le relief BANDE-LIMITÉ à la cellule (voir terrain_height_cell) —
     // sauf au niveau le plus fin, qui reste la fonction pleine au bit
     // près : la collision et les références des tests vivent dessus.
     let band = if step < 0.3 { 0.0 } else { step };
-    let h_at = move |x: f32, z: f32| -> f32 { terrain_height_cell(x, z, band) };
+    let h_at = move |x: f32, z: f32| -> f32 {
+        let mut h = terrain_height_cell(x, z, band);
+        // Le DÉPLACEMENT du sol, cuit dans le niveau FIN seulement : le
+        // micro-relief de la carte du pack (±7,5 cm), en UV monde
+        // continus (mêmes répétitions que la texture, 2,5 m). Fondu
+        // depuis le plateau du spawn — le mobilier y pose sa base à
+        // plat, et les références des tests avec lui. DETTE : la
+        // collision (terrain_height) l'ignore — les pieds flottent ou
+        // s'enfoncent d'au plus ~8 cm sur le relief cuit.
+        if band == 0.0 {
+            if let Some(d) = disp {
+                let r = x.abs().max(z.abs());
+                let fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
+                // L'eau des FLAQUES reste PLATE : le relief s'efface
+                // dans leurs zones (jumeau exact du puddle_mask du
+                // shader — sinon les miroirs se facettent).
+                let puddle = smoothstep(
+                    0.68,
+                    0.74,
+                    gnoise_cpu(x * 0.35 + 37.0, z * 0.35 + 91.0),
+                );
+                h += (d.sample(x / 2.5, z / 2.5) - 0.5) * 0.15 * fade * (1.0 - puddle);
+            }
+        }
+        h
+    };
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
         let dx = h_at(x + e, z) - h_at(x - e, z);
@@ -402,8 +467,15 @@ impl World {
             brick,
             flora_variants: 0,
             ground: BrickMaps::default(),
+            ground_disp: crate::displace::HeightMap::flat(),
             cache: HashMap::new(),
         }
+    }
+
+    /// Déclare la carte de DÉPLACEMENT du sol (micro-relief cuit dans
+    /// le terrain fin). À appeler AVANT la première génération.
+    pub fn set_ground_disp(&mut self, disp: crate::displace::HeightMap) {
+        self.ground_disp = disp;
     }
 
     /// Déclare le nombre de variantes d'herbe disponibles (leurs
@@ -515,9 +587,9 @@ impl World {
                 flora: Vec::new(),
                 trees: Vec::new(),
                 terrain_lods: [
-                    terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
-                    terrain_patch(origin, CHUNK_SIZE, 12, self.ground),
-                    terrain_patch(origin, CHUNK_SIZE, 6, self.ground),
+                    terrain_patch(origin, CHUNK_SIZE, 48, self.ground, Some(&self.ground_disp)),
+                    terrain_patch(origin, CHUNK_SIZE, 12, self.ground, None),
+                    terrain_patch(origin, CHUNK_SIZE, 6, self.ground, None),
                 ],
             };
         }
@@ -545,9 +617,9 @@ impl World {
         // près. Entre chunks de même niveau la couture est exacte ;
         // entre niveaux, les jupes courtes couvrent les écarts de bande.
         let terrain_lods = [
-            terrain_patch(origin, CHUNK_SIZE, 48, self.ground),
-            terrain_patch(origin, CHUNK_SIZE, 12, self.ground),
-            terrain_patch(origin, CHUNK_SIZE, 6, self.ground),
+            terrain_patch(origin, CHUNK_SIZE, 48, self.ground, Some(&self.ground_disp)),
+            terrain_patch(origin, CHUNK_SIZE, 12, self.ground, None),
+            terrain_patch(origin, CHUNK_SIZE, 6, self.ground, None),
         ];
         if ring > DEMO_RING {
             return Chunk {
