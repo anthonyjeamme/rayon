@@ -968,14 +968,23 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
             }
             var emission = tri.emission;
             if tri.emissive_tex > 0.5 {
-                glow = EMISSIVE_BOOST
-                    * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+                let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+                if emission.r + emission.g + emission.b > 0.0 {
+                    // Matériau émissif de SCÈNE : facteur × texture —
+                    // l'abat-jour garde son dégradé, la matière brille
+                    // mais RESTE de la matière, le chemin continue.
+                    // Émission nue = lampe : le chemin s'y arrêterait,
+                    // et le MIS lirait l'aire et l'index détournés
+                    // qu'une vraie lampe transporte.
+                    glow = emission * etex;
+                    emission = vec3f(0.0);
+                } else {
+                    // Les rayures du personnage : facteur absent du
+                    // modèle, le boost historique fait la couleur.
+                    glow = EMISSIVE_BOOST * etex;
+                }
             } else if tri.emissive_tex < -0.5 {
-                // Marqueur -1 : GLOW constant (ampoules, guirlandes du
-                // Bistro) — la matière brille mais RESTE de la matière,
-                // le chemin continue. Émission nue = lampe : le chemin
-                // s'y arrêterait, et le MIS lirait l'aire et l'index
-                // détournés qu'une vraie lampe transporte.
+                // Marqueur -1 : GLOW constant (pas de texture émissive).
                 glow = tri.emission;
                 emission = vec3f(0.0);
             }
@@ -1110,11 +1119,17 @@ fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
         best.masked_out = tri.alpha_mask > 0.5 && alpha < ALPHA_CUTOFF;
         var emission = tri.emission;
         if tri.emissive_tex > 0.5 {
-            best.glow = EMISSIVE_BOOST
-                * textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+            let etex = textureSampleLevel(base_tex, base_sampler, uv, tex_layer(tri.emissive_tex), 0.0).rgb;
+            if emission.r + emission.g + emission.b > 0.0 {
+                // Scène : facteur × texture — même contrat que la voie
+                // matérielle ci-dessus (matière qui brille, pas une lampe).
+                best.glow = emission * etex;
+                emission = vec3f(0.0);
+            } else {
+                best.glow = EMISSIVE_BOOST * etex;
+            }
         } else if tri.emissive_tex < -0.5 {
-            // Marqueur -1 : GLOW constant — même contrat que la voie
-            // matérielle ci-dessus (matière qui brille, pas une lampe).
+            // Marqueur -1 : GLOW constant, matière qui brille.
             best.glow = tri.emission;
             emission = vec3f(0.0);
         }

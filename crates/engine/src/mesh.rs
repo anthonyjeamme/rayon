@@ -463,16 +463,23 @@ pub fn load_gltf_scene(
                     t.reflectivity = 0.04;
                 }
                 // Matière qui BRILLE (ampoules, guirlandes, enseignes) :
-                // le marqueur -1 fait du champ emission un GLOW constant
-                // — la surface reste de la matière, le chemin continue.
-                // Une émission NUE en ferait une lampe : le chemin s'y
+                // emission porte le FACTEUR, et le chemin CONTINUE (glow)
+                // — une émission nue en ferait une lampe : le chemin s'y
                 // arrêterait et le MIS lirait des champs détournés
-                // (aire, index) qui n'existent pas ici. La texture
-                // émissive éventuelle est ignorée (le facteur suffit).
+                // (aire, index) qui n'existent pas ici. Avec une texture
+                // émissive : facteur × texture (l'abat-jour garde son
+                // dégradé) ; sans (ou illisible) : marqueur -1, facteur
+                // constant.
                 let e = mat.emissive_factor();
                 if e != [0.0, 0.0, 0.0] {
                     t.emission = e;
-                    t.emissive_tex = -1.0;
+                    t.emissive_tex = match mat.emissive_texture() {
+                        Some(info) => {
+                            let l = layer_of(info.texture().source(), add_layer);
+                            if l > 0.5 { l } else { -1.0 }
+                        }
+                        None => -1.0,
+                    };
                 }
                 tris.push(t);
             }

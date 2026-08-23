@@ -999,7 +999,7 @@ fn dump_bistro() {
         "bistro-cafe",
         [sp[0] - 5.0, sp[1] + 1.6, sp[2] + 14.5],
         [sp[0] - 11.5, sp[1] + 2.2, sp[2] + 6.5],
-        false,
+        true,
     );
 }
 

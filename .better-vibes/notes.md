@@ -43,29 +43,26 @@ Pour la suite, mon ordre : 1) la translucidité du feuillage (court, et ça soig
 
 
 
-
+0. Retirer les carré "rock" sur les surface penchées
 1. Translucidité du feuillage — court, et ça soigne le contraste ombre/vert de la forêt.
 2. Lampes et émissifs du Bistro (KHR_lights) + décodage des normal maps ddna — pour que le village vive de nuit.
-
-
-----
-
-
-
-Les lampes du Bistro n'existent pas chez nous — l'intérieur de cette scène est conçu pour être éclairé par ses appliques et ses lustres (KHR_lights + matériaux émissifs), qu'on ne charge pas encore. Dans le rendu de référence d'Amazon, la salle est chaleureuse parce qu'elle est éclairée artificiellement, même de jour.
-Le rebond indirect est faible en intérieur — la lumière qui devrait entrer par la porte, frapper le sol et se diffuser dans la pièce, c'est exactement ce que l'étage spatial de ReSTIR améliorera. Là, seule la tache directe près de la porte vit.
-
-
+3. étage spatial de ReSTIR
 
 
 
 Mipmaps du tableau de textures — le vrai remède au fourmillement au loin ; le fondu de distance actuel est un pansement.
-ReSTIR étage spatial — les papiers repérés décrivent exactement nos symptômes ; c'est ce qui fera passer les intérieurs et la nuit.
 Les traînées des lumières au saut (ta note avec le screenshot) — c'est la réprojection du denoiser DLSS ; à régler via les guides (motion vectors du ciel notamment).
+----
+
+
+
+
+
 
 Test de la chambre noire (ta note) — pièce fermée, soleil dehors, zéro fuite : un excellent oracle de qualité.
-Neige par sommet — retirée à cause des carrés, à remettre proprement.
-Géométrie 8. Nanite v2 — hiérarchie d'amas QEM à frontières verrouillées, pour qu'un même mur mélange les niveaux selon la distance de chaque partie. Le v1 « un niveau par instance » est prouvé ; c'est LE gros morceau. 9. Résidence partielle des scènes invitées — aujourd'hui le Bistro c'est tout ou rien ; le streamer par morceaux comme les chunks.
+Géométrie 8. Nanite v2 — hiérarchie d'amas QEM à frontières verrouillées, pour qu'un même mur mélange les niveaux selon la distance de chaque partie. Le v1 « un niveau par instance » est prouvé ; c'est LE gros morceau.
+
+9. Résidence partielle des scènes invitées — aujourd'hui le Bistro c'est tout ou rien ; le streamer par morceaux comme les chunks.
 
 Gameplay 10. Collision avec les props et les murs — le perso traverse pylônes, murs et tables ; il faut au minimum des capsules contre les BLAS. 11. L'eau jouable — on a l'eau qui rend bien, mais pas d'interaction (nage, éclaboussures, entrer dedans).
 
