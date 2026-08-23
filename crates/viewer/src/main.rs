@@ -481,8 +481,11 @@ impl State {
 
             // Le SOL n'est plus un plan : le personnage ÉPOUSE le
             // terrain — il monte, descend, et ne passe plus au travers.
+            // La hauteur RENDUE (couture des frontières comprise) : le
+            // personnage marche sur ce que l'œil voit, pas sur la
+            // fonction pleine.
             let ground =
-                -1.0 + engine::world::terrain_height(self.char_pos.x, self.char_pos.z);
+                -1.0 + engine::world::terrain_height_render(self.char_pos.x, self.char_pos.z);
             if !self.airborne {
                 self.char_pos.y = ground;
             }
@@ -530,7 +533,7 @@ impl State {
             let mut eye = head - look * self.cam_dist;
             eye.y = eye
                 .y
-                .max(-0.85 + engine::world::terrain_height(eye.x, eye.z));
+                .max(-0.85 + engine::world::terrain_height_render(eye.x, eye.z));
             self.camera.eye = eye;
             self.camera.target = head;
         }

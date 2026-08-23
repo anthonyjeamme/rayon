@@ -188,11 +188,21 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 }
 
 /// Un PATCH de terrain : la grille cells×cells du chunk sur la fonction
-/// d'altitude globale — les sommets de bord tombent sur les mêmes
-/// coordonnées monde que ceux du voisin DE MÊME résolution, la couture
-/// y est exacte. Entre résolutions différentes, les JUPES (un rideau
-/// vertical d'un mètre sous chaque bord) masquent les fissures en T —
-/// le vieux remède des terrains à LOD, honnête et robuste.
+/// d'altitude globale.
+///
+/// LA COUTURE — toutes les frontières parlent une LANGUE COMMUNE : la
+/// polyligne d'ancres tous les 2 m sur la grille MONDE, aux hauteurs
+/// bande-2 (la grille de la coquille d'horizon). Chaque sommet de BORD,
+/// quel que soit le niveau, est interpolé linéairement le long de cette
+/// polyligne : deux voisins de niveaux DIFFÉRENTS calculent les mêmes
+/// ancres, les mêmes lerp, au bit près — l'écart mesuré tombe de
+/// 9-20 cm (les FENTES RECTILIGNES des captures d'Anthony, 2026-08-24)
+/// à zéro (sonde probe_coutures_lod). L'intérieur FOND de la langue
+/// commune vers le relief fin du niveau sur 2 m — un dégradé, pas une
+/// marche. Les JUPES restent dessous en bretelles de la ceinture :
+/// elles ne couvrent plus que l'ulp des jonctions en T.
+/// (Les coquilles grossières, pas > 2 m, gardent leurs grilles brutes :
+/// leurs coutures entre tailles différentes restent au décor.)
 pub fn terrain_patch(
     origin: Vec3,
     size: f32,
@@ -205,7 +215,7 @@ pub fn terrain_patch(
     // sauf au niveau le plus fin, qui reste la fonction pleine au bit
     // près : la collision et les références des tests vivent dessus.
     let band = if step < 0.3 { 0.0 } else { step };
-    let h_at = move |x: f32, z: f32| -> f32 {
+    let h_fine = move |x: f32, z: f32| -> f32 {
         let mut h = terrain_height_cell(x, z, band);
         // Le DÉPLACEMENT du sol, cuit dans le niveau FIN seulement : le
         // micro-relief de la carte du pack (±7,5 cm), en UV monde
@@ -231,10 +241,45 @@ pub fn terrain_patch(
         }
         h
     };
+    // La langue commune ne concerne que le sol FIN (chunks L0/L1/L2 et
+    // la première coquille, dont elle est justement la grille — pour
+    // elle c'est un mot pour mot). Les coquilles plus grossières
+    // gardent leurs grilles.
+    let stitch = step <= 2.01;
+    let h2 = |x: f32, z: f32| terrain_height_cell(x, z, 2.0);
+    let (x0, z0) = (origin.x, origin.z);
+    let (x1, z1) = (origin.x + size, origin.z + size);
+    // Le sommet de BORD : interpolé le long de la polyligne d'ancres
+    // 2 m. `c/2` et `k*2` sont exacts en f32 (dyadiques), les ancres
+    // tombent sur la grille MONDE : les deux côtés d'une couture font
+    // EXACTEMENT la même arithmétique.
+    let border_h = |x: f32, z: f32, along_z: bool| -> f32 {
+        let c = if along_z { z } else { x };
+        let k = (c / 2.0).floor();
+        let t = c / 2.0 - k;
+        let (ca, cb) = (k * 2.0, k * 2.0 + 2.0);
+        let (ha, hb) = if along_z {
+            (h2(x, ca), h2(x, cb))
+        } else {
+            (h2(ca, z), h2(cb, z))
+        };
+        ha + (hb - ha) * t
+    };
+    // L'intérieur : du bord vers le cœur, la langue commune FOND vers
+    // le relief fin du niveau (displacement compris) sur 2 m.
+    let h_smooth = |x: f32, z: f32| -> f32 {
+        if !stitch {
+            return h_fine(x, z);
+        }
+        let d = (x - x0).min(x1 - x).min(z - z0).min(z1 - z).max(0.0);
+        let w = smoothstep(0.0, 2.0, d);
+        let c = h2(x, z);
+        c + (h_fine(x, z) - c) * w
+    };
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
-        let dx = h_at(x + e, z) - h_at(x - e, z);
-        let dz = h_at(x, z + e) - h_at(x, z - e);
+        let dx = h_smooth(x + e, z) - h_smooth(x - e, z);
+        let dz = h_smooth(x, z + e) - h_smooth(x, z - e);
         Vec3::new(-dx, 2.0 * e, -dz).normalize()
     };
     let mut grid = Vec::with_capacity((cells + 1) * (cells + 1));
@@ -242,7 +287,15 @@ pub fn terrain_patch(
         for i in 0..=cells {
             let x = origin.x + i as f32 * step;
             let z = origin.z + j as f32 * step;
-            let p = Vec3::new(x, -1.0 + h_at(x, z), z);
+            let on_x_edge = i == 0 || i == cells;
+            let on_z_edge = j == 0 || j == cells;
+            let h = if stitch && (on_x_edge || on_z_edge) {
+                // Un coin donne t = 0 par les deux arêtes : même valeur.
+                border_h(x, z, on_x_edge)
+            } else {
+                h_smooth(x, z)
+            };
+            let p = Vec3::new(x, -1.0 + h, z);
             grid.push((p, n_at(x, z)));
         }
     }
@@ -395,6 +448,21 @@ pub(crate) fn fbm(x: f32, z: f32, salt: u32, octaves: u32) -> f32 {
 ///   loin pour rester un décor, pas un mur.
 pub fn terrain_height(x: f32, z: f32) -> f32 {
     terrain_height_cell(x, z, 0.0)
+}
+
+/// La hauteur RENDUE du sol fin : la même COUTURE que terrain_patch —
+/// près d'une frontière de chunk (grille 12 m), le relief fond vers la
+/// bande 2 m sur 2 m. C'est ce que l'œil voit au niveau L0 ; la
+/// collision du viewer marche dessus (sinon les pieds s'enfoncent de
+/// l'écart de bande, jusqu'à ~2 dm, à chaque couture). Reste ignoré :
+/// le displacement cuit (±8 cm, dette connue).
+pub fn terrain_height_render(x: f32, z: f32) -> f32 {
+    let lx = x - (x / CHUNK_SIZE).floor() * CHUNK_SIZE;
+    let lz = z - (z / CHUNK_SIZE).floor() * CHUNK_SIZE;
+    let d = lx.min(CHUNK_SIZE - lx).min(lz).min(CHUNK_SIZE - lz).max(0.0);
+    let w = smoothstep(0.0, 2.0, d);
+    let c = terrain_height_cell(x, z, 2.0);
+    c + (terrain_height(x, z) - c) * w
 }
 
 /// La même altitude, BANDE-LIMITÉE à une taille de cellule : la
@@ -868,7 +936,16 @@ impl World {
                     if hy > 1.2 {
                         continue;
                     }
-                    let var = (hash(cx, cz, salt + 400) as usize) % self.flora_variants;
+                    // Même liste admise que la prairie : les nappes
+                    // denses s'auto-ombrent en noir partout, le jardin
+                    // n'y échappe pas (capture d'Anthony au pied des
+                    // pylônes, 2026-08-24).
+                    let var = if self.prairie_variants.is_empty() {
+                        ((hash(cx, cz, salt + 400) as usize) % self.flora_variants) as u32
+                    } else {
+                        self.prairie_variants
+                            [(hash(cx, cz, salt + 400) as usize) % self.prairie_variants.len()]
+                    };
                     let yaw = hashf(cx, cz, salt + 600) * std::f32::consts::TAU;
                     let scale = 2.0 + hashf(cx, cz, salt + 800) * 1.2;
                     flora.push((

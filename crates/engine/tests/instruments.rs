@@ -994,6 +994,18 @@ fn dump_foret() {
         ..Camera::default_orbit()
     };
     shoot("chevauche", &chevauche, Some(engine::raytracer::DebugView::Wireframe), false);
+    // VUE AÉRIENNE sur les anneaux de LOD : caméra à ~20 m au-dessus
+    // des plaines, regard rasant — l'œil traverse les frontières
+    // L0→L1 (30 m) et L1→L2 (60 m). C'est la géométrie exacte de la
+    // capture d'Anthony (2026-08-24) : les FENTES RECTILIGNES des
+    // coutures s'y voyaient en traits sombres. Après la couture par
+    // langue commune : aucune ligne.
+    let ringlod = Camera {
+        eye: glam::Vec3::new(0.0, -4.0, 170.0),
+        target: glam::Vec3::new(40.0, -29.0, 250.0),
+        ..Camera::default_orbit()
+    };
+    shoot("ring-lod", &ringlod, None, false);
 }
 
 /// Sonde CPU : les pentes les plus raides du terrain dans une fenêtre
@@ -1986,6 +1998,87 @@ fn probe_herbe_variantes() {
         println!(
             "variante {i} : {} tris, u [{u0:.2}..{u1:.2}], aire {area:.2}",
             v.len()
+        );
+    }
+}
+
+/// SONDE CPU des COUTURES DE LOD : pour chaque paire de niveaux qui
+/// peut se toucher, deux chunks voisins sont cuits et l'écart VERTICAL
+/// entre leurs surfaces est mesuré le long de la frontière commune
+/// (hauteur par triangle en projection XZ, jupes écartées par leur
+/// normale couchée). C'est l'instrument des « fentes rectilignes » des
+/// captures d'Anthony (2026-08-24) — et le verdict du remède : après
+/// la couture par langue commune, tout doit tomber à ~0.
+#[test]
+#[ignore]
+fn probe_coutures_lod() {
+    use engine::world::{terrain_patch, CHUNK_SIZE};
+    let ground = Default::default();
+    let cells_of = |lod: usize| [48usize, 12, 6][lod];
+    // Des paires loin du spawn : le relief y travaille vraiment.
+    let keys: [((i32, i32), (i32, i32)); 3] =
+        [((10, 7), (11, 7)), ((-6, 14), (-5, 14)), ((3, 18), (4, 18))];
+    // La hauteur de la surface en (x, z) : le triangle du dessus dont
+    // la projection XZ contient le point (les jupes, verticales, ont
+    // une normale de face couchée — écartées).
+    let height_at = |tris: &[engine::raytracer::Triangle], x: f32, z: f32| -> Option<f32> {
+        let mut best: Option<f32> = None;
+        for t in tris {
+            let (ax, az) = (t.v0[0], t.v0[2]);
+            let (bx, bz) = (t.v1[0], t.v1[2]);
+            let (cx, cz) = (t.v2[0], t.v2[2]);
+            let den = (bz - cz) * (ax - cx) + (cx - bx) * (az - cz);
+            if den.abs() < 1e-9 {
+                continue; // jupe : projection dégénérée
+            }
+            let wa = ((bz - cz) * (x - cx) + (cx - bx) * (z - cz)) / den;
+            let wb = ((cz - az) * (x - cx) + (ax - cx) * (z - cz)) / den;
+            let wc = 1.0 - wa - wb;
+            let eps = -1e-5;
+            if wa < eps || wb < eps || wc < eps {
+                continue;
+            }
+            let y = wa * t.v0[1] + wb * t.v1[1] + wc * t.v2[1];
+            best = Some(best.map_or(y, |b: f32| b.max(y)));
+        }
+        best
+    };
+    for (la, lb) in [(0usize, 0usize), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2)] {
+        let mut worst = 0.0f32;
+        let mut sum = 0.0f64;
+        let mut n = 0u32;
+        for (ka, kb) in keys {
+            let oa = glam::Vec3::new(
+                ka.0 as f32 * CHUNK_SIZE,
+                -1.0,
+                ka.1 as f32 * CHUNK_SIZE,
+            );
+            let ob = glam::Vec3::new(
+                kb.0 as f32 * CHUNK_SIZE,
+                -1.0,
+                kb.1 as f32 * CHUNK_SIZE,
+            );
+            let ta = terrain_patch(oa, CHUNK_SIZE, cells_of(la), ground, None);
+            let tb = terrain_patch(ob, CHUNK_SIZE, cells_of(lb), ground, None);
+            let xb = ob.x; // la frontière commune x = const
+            for s in 0..=1200 {
+                let z = oa.z + s as f32 * (CHUNK_SIZE / 1200.0);
+                let (ha, hb) = (
+                    height_at(&ta, xb - 1e-3, z),
+                    height_at(&tb, xb + 1e-3, z),
+                );
+                if let (Some(ha), Some(hb)) = (ha, hb) {
+                    let gap = (ha - hb).abs();
+                    worst = worst.max(gap);
+                    sum += gap as f64;
+                    n += 1;
+                }
+            }
+        }
+        println!(
+            "couture L{la}|L{lb} : max {:.4} m, moyen {:.4} m ({n} points)",
+            worst,
+            sum / n.max(1) as f64
         );
     }
 }
