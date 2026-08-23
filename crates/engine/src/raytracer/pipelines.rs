@@ -303,6 +303,7 @@ pub(crate) struct Pipelines {
     pub(crate) compute_pipeline: wgpu::ComputePipeline,
     pub(crate) dedup_pipeline: wgpu::ComputePipeline,
     pub(crate) spatial_pipeline: wgpu::ComputePipeline,
+    pub(crate) spatial_copy_pipeline: wgpu::ComputePipeline,
     pub(crate) cache_resolve_pipeline: wgpu::ComputePipeline,
     pub(crate) blit_pipeline: wgpu::RenderPipeline,
     pub(crate) tonemap_blit_pipeline: wgpu::RenderPipeline,
@@ -637,6 +638,16 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
         compilation_options: Default::default(),
         cache: None,
     });
+    // La recopie scratch → page du jour, après le gather.
+    let spatial_copy_pipeline =
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("pipeline recopie spatiale ReSTIR"),
+            layout: Some(&compute_pipeline_layout),
+            module: &compute_shader,
+            entry_point: Some("spatial_copy_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
     // La résolution du cache de radiance (repli des accumulateurs,
     // vieillissement, éviction).
     let cache_resolve_pipeline =
@@ -741,6 +752,7 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
         compute_pipeline,
         dedup_pipeline,
         spatial_pipeline,
+        spatial_copy_pipeline,
         cache_resolve_pipeline,
         blit_pipeline,
         tonemap_blit_pipeline,

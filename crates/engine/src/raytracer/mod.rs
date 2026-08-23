@@ -43,8 +43,10 @@ pub struct RayTracer {
     /// La passe de duplication ReSTIR (avant le rendu, quand le
     /// temporel est actif).
     dedup_pipeline: wgpu::ComputePipeline,
-    /// L'étage spatial ReSTIR (après le rendu, paires réciproques).
+    /// L'étage spatial ReSTIR (après le rendu, gather guidé par pixel).
     spatial_pipeline: wgpu::ComputePipeline,
+    /// La recopie scratch → page du jour qui le suit.
+    spatial_copy_pipeline: wgpu::ComputePipeline,
     /// La résolution du cache de radiance (avant le rendu).
     cache_resolve_pipeline: wgpu::ComputePipeline,
     /// Le cache de radiance (table de hachage monde, persistante).
@@ -604,6 +606,7 @@ impl RayTracer {
             compute_pipeline: pipes.compute_pipeline,
             dedup_pipeline: pipes.dedup_pipeline,
             spatial_pipeline: pipes.spatial_pipeline,
+            spatial_copy_pipeline: pipes.spatial_copy_pipeline,
             cache_resolve_pipeline: pipes.cache_resolve_pipeline,
             cache_buffer,
             blit_pipeline: pipes.blit_pipeline,

@@ -672,11 +672,23 @@ impl RayTracer {
         // corrigent la page du JOUR sur place — le résultat nourrit le
         // tap temporel de la frame suivante, pas l'image de celle-ci.
         if (uniforms.restir & 4) != 0 {
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("passe spatiale ReSTIR"),
+                    timestamp_writes: ts(3),
+                });
+                pass.set_pipeline(&self.spatial_pipeline);
+                pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
+                pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
+            }
+            // La recopie scratch → page du jour, dans SA passe : la
+            // frontière de passe garantit que le gather est posé.
+            // (Hors du chrono « spatial » — ~une copie de 7 Mo.)
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("passe spatiale ReSTIR"),
-                timestamp_writes: ts(3),
+                label: Some("recopie spatiale ReSTIR"),
+                timestamp_writes: None,
             });
-            pass.set_pipeline(&self.spatial_pipeline);
+            pass.set_pipeline(&self.spatial_copy_pipeline);
             pass.set_bind_group(0, &self.size_dep.compute_bind_group, &[]);
             pass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
         }
