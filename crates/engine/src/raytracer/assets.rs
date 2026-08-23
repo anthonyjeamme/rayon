@@ -517,9 +517,11 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     } else {
         let mut l0 = building;
         crate::mesh::cluster_reorder(&mut l0);
-        let mut l1 = crate::mesh::decimate_grid(&l0, 0.12);
+        // QEM à frontières verrouillées (Nanite v2, premier étage) :
+        // la silhouette survit là où la grille de sommets la rabotait.
+        let mut l1 = crate::mesh::simplify_qem(&l0, l0.len() / 4);
         crate::mesh::cluster_reorder(&mut l1);
-        let mut l2 = crate::mesh::decimate_grid(&l0, 0.30);
+        let mut l2 = crate::mesh::simplify_qem(&l0, l0.len() / 16);
         crate::mesh::cluster_reorder(&mut l2);
         log::info!(
             "ruine industrielle en niveaux : {} / {} / {} triangles",

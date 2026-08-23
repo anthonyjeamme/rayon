@@ -298,6 +298,293 @@ pub fn decimate_grid(
     out
 }
 
+/// SIMPLIFICATION QEM à frontières verrouillées — le cœur de Nanite v2.
+///
+/// Effondrements d'arêtes ordonnés par l'erreur quadrique (Garland &
+/// Heckbert) : chaque sommet porte la somme des quadriques des plans de
+/// ses faces ; effondrer (a, b) coûte l'erreur du point survivant
+/// contre Qa + Qb. Les sommets de FRONTIÈRE (arêtes à une seule face —
+/// le bord ouvert d'un groupe d'amas) sont VERROUILLÉS : ils ne
+/// bougent jamais, seul l'intérieur se simplifie — deux groupes
+/// voisins simplifiés séparément gardent une couture EXACTE. C'est la
+/// propriété qui permet la hiérarchie : groupes de 4 amas → moitié de
+/// triangles → re-découpe en amas, niveau après niveau.
+///
+/// La soupe entre, la soupe sort : les sommets sont soudés par
+/// position (1e-4), les attributs de coin (UV, normales) suivent leur
+/// représentant. Anti-retournement : un effondrement qui renverse une
+/// face voisine (normale > 90°) est refusé.
+pub fn simplify_qem(
+    tris: &[crate::raytracer::Triangle],
+    target_tris: usize,
+) -> Vec<crate::raytracer::Triangle> {
+    use std::collections::HashMap;
+    if tris.len() <= target_tris {
+        return tris.to_vec();
+    }
+    // --- Soudure des sommets par position quantifiée. --------------------
+    let quant = |v: [f32; 3]| -> [i64; 3] {
+        std::array::from_fn(|k| (v[k] as f64 / 1e-4).round() as i64)
+    };
+    let mut vid: HashMap<[i64; 3], u32> = HashMap::new();
+    let mut pos: Vec<[f64; 3]> = Vec::new();
+    let mut faces: Vec<[u32; 3]> = Vec::new(); // indices soudés, par face
+    for t in tris {
+        let ids = [t.v0, t.v1, t.v2].map(|v| {
+            *vid.entry(quant(v)).or_insert_with(|| {
+                pos.push([v[0] as f64, v[1] as f64, v[2] as f64]);
+                (pos.len() - 1) as u32
+            })
+        });
+        faces.push(ids);
+    }
+    // --- Quadriques par sommet + arêtes de frontière. --------------------
+    let nv = pos.len();
+    let mut q: Vec<[f64; 10]> = vec![[0.0; 10]; nv]; // sym 4×4 : xx xy xz xw yy yz yw zz zw ww
+    let mut edge_faces: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut alive: Vec<bool> = faces.iter().map(|f| f[0] != f[1] && f[1] != f[2] && f[0] != f[2]).collect();
+    for (fi, f) in faces.iter().enumerate() {
+        if !alive[fi] {
+            continue;
+        }
+        let (a, b, c) = (pos[f[0] as usize], pos[f[1] as usize], pos[f[2] as usize]);
+        let e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let mut n = [
+            e1[1] * e2[2] - e1[2] * e2[1],
+            e1[2] * e2[0] - e1[0] * e2[2],
+            e1[0] * e2[1] - e1[1] * e2[0],
+        ];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        if len < 1e-12 {
+            continue;
+        }
+        for v in &mut n {
+            *v /= len;
+        }
+        let d = -(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]);
+        // La quadrique du plan, PONDÉRÉE par l'aire (les grandes faces
+        // pèsent leur poids).
+        let w = len * 0.5;
+        let p = [n[0], n[1], n[2], d];
+        let k = [
+            p[0] * p[0], p[0] * p[1], p[0] * p[2], p[0] * p[3],
+            p[1] * p[1], p[1] * p[2], p[1] * p[3],
+            p[2] * p[2], p[2] * p[3],
+            p[3] * p[3],
+        ];
+        for &vi in f {
+            for (qi, ki) in q[vi as usize].iter_mut().zip(k.iter()) {
+                *qi += ki * w;
+            }
+        }
+        for (x, y) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
+            let key = (x.min(y), x.max(y));
+            *edge_faces.entry(key).or_insert(0) += 1;
+        }
+    }
+    let mut locked = vec![false; nv];
+    for (&(a, b), &count) in &edge_faces {
+        if count == 1 {
+            locked[a as usize] = true;
+            locked[b as usize] = true;
+        }
+    }
+    // --- L'erreur d'un point contre une quadrique. -----------------------
+    let qerr = |q: &[f64; 10], v: [f64; 3]| -> f64 {
+        let (x, y, z) = (v[0], v[1], v[2]);
+        q[0] * x * x + 2.0 * q[1] * x * y + 2.0 * q[2] * x * z + 2.0 * q[3] * x
+            + q[4] * y * y + 2.0 * q[5] * y * z + 2.0 * q[6] * y
+            + q[7] * z * z + 2.0 * q[8] * z
+            + q[9]
+    };
+    // --- File d'effondrements (tas min par coût, entrées périmées
+    // filtrées par version de sommet). --------------------------------
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+    #[derive(PartialEq)]
+    struct Cand(f64, u32, u32, u64); // coût, de → vers, versions
+    impl Eq for Cand {}
+    impl PartialOrd for Cand {
+        fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(o))
+        }
+    }
+    impl Ord for Cand {
+        fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+            self.0.total_cmp(&o.0)
+        }
+    }
+    let mut vfaces: Vec<Vec<u32>> = vec![Vec::new(); nv];
+    for (fi, f) in faces.iter().enumerate() {
+        if alive[fi] {
+            for &vi in f {
+                vfaces[vi as usize].push(fi as u32);
+            }
+        }
+    }
+    let mut version = vec![0u32; nv];
+    let vkey = |version: &[u32], a: u32, b: u32| -> u64 {
+        ((version[a as usize] as u64) << 32) | version[b as usize] as u64
+    };
+    let mut heap: BinaryHeap<Reverse<Cand>> = BinaryHeap::new();
+    let push_edge = |heap: &mut BinaryHeap<Reverse<Cand>>,
+                     q: &[[f64; 10]],
+                     locked: &[bool],
+                     version: &[u32],
+                     pos: &[[f64; 3]],
+                     a: u32,
+                     b: u32| {
+        let (la, lb) = (locked[a as usize], locked[b as usize]);
+        if la && lb {
+            return; // deux verrous : l'arête est intangible
+        }
+        // Le survivant : un sommet verrouillé absorbe l'autre ; sinon
+        // le moins cher des deux bouts (pas de résolution 4×4 — la
+        // version robuste et suffisante).
+        let qs: [f64; 10] = std::array::from_fn(|k| q[a as usize][k] + q[b as usize][k]);
+        let (from, to) = if la {
+            (b, a)
+        } else if lb {
+            (a, b)
+        } else if qerr(&qs, pos[a as usize]) <= qerr(&qs, pos[b as usize]) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let cost = qerr(&qs, pos[to as usize]);
+        heap.push(Reverse(Cand(cost, from, to, vkey(version, from, to))));
+    };
+    for &(a, b) in edge_faces.keys() {
+        push_edge(&mut heap, &q, &locked, &version, &pos, a, b);
+    }
+    // --- Les effondrements, jusqu'à la cible. ----------------------------
+    let mut live_faces = alive.iter().filter(|&&a| a).count();
+    let mut redirect: Vec<u32> = (0..nv as u32).collect();
+    let resolve = |redirect: &mut [u32], mut v: u32| -> u32 {
+        while redirect[v as usize] != v {
+            let n = redirect[redirect[v as usize] as usize];
+            redirect[v as usize] = n;
+            v = n;
+        }
+        v
+    };
+    while live_faces > target_tris {
+        let Some(Reverse(Cand(_, from, to, key))) = heap.pop() else {
+            break; // plus rien d'effondrable (tout est verrouillé)
+        };
+        let from = resolve(&mut redirect, from);
+        let to = resolve(&mut redirect, to);
+        if from == to || key != vkey(&version, from, to) {
+            continue; // périmé
+        }
+        if locked[from as usize] {
+            continue;
+        }
+        // Anti-retournement : les faces de `from` qui survivent ne
+        // doivent pas se renverser quand from → to.
+        let mut flips = false;
+        for &fi in &vfaces[from as usize] {
+            if !alive[fi as usize] {
+                continue;
+            }
+            let f = faces[fi as usize].map(|v| resolve(&mut redirect, v));
+            if f.contains(&to) {
+                continue; // cette face meurt, pas de contrainte
+            }
+            let p = |v: u32| -> [f64; 3] {
+                if v == from {
+                    pos[to as usize]
+                } else {
+                    pos[v as usize]
+                }
+            };
+            let (a0, b0, c0) =
+                (pos[f[0] as usize], pos[f[1] as usize], pos[f[2] as usize]);
+            let (a1, b1, c1) = (p(f[0]), p(f[1]), p(f[2]));
+            let n0 = cross3(sub3(b0, a0), sub3(c0, a0));
+            let n1 = cross3(sub3(b1, a1), sub3(c1, a1));
+            if dot3(n0, n1) <= 0.0 {
+                flips = true;
+                break;
+            }
+        }
+        if flips {
+            continue;
+        }
+        // L'effondrement : from → to.
+        redirect[from as usize] = to;
+        version[from as usize] += 1;
+        version[to as usize] += 1;
+        let qs: [f64; 10] =
+            std::array::from_fn(|k| q[from as usize][k] + q[to as usize][k]);
+        q[to as usize] = qs;
+        let from_faces = std::mem::take(&mut vfaces[from as usize]);
+        for &fi in &from_faces {
+            if !alive[fi as usize] {
+                continue;
+            }
+            let f = faces[fi as usize].map(|v| resolve(&mut redirect, v));
+            if f[0] == f[1] || f[1] == f[2] || f[0] == f[2] {
+                alive[fi as usize] = false;
+                live_faces -= 1;
+            } else {
+                vfaces[to as usize].push(fi);
+            }
+        }
+        // Re-proposer les arêtes autour du survivant.
+        let mut seen: Vec<u32> = Vec::new();
+        let to_faces = vfaces[to as usize].clone();
+        for &fi in &to_faces {
+            if !alive[fi as usize] {
+                continue;
+            }
+            for v in faces[fi as usize] {
+                let v = resolve(&mut redirect, v);
+                if v != to && !seen.contains(&v) {
+                    seen.push(v);
+                    push_edge(&mut heap, &q, &locked, &version, &pos, to, v);
+                }
+            }
+        }
+    }
+    // --- La soupe de sortie : les coins suivent leurs redirections. ------
+    let mut out = Vec::with_capacity(live_faces);
+    for (fi, f) in faces.iter().enumerate() {
+        if !alive[fi] {
+            continue;
+        }
+        let ids = f.map(|v| resolve(&mut redirect, v));
+        if ids[0] == ids[1] || ids[1] == ids[2] || ids[0] == ids[2] {
+            continue;
+        }
+        let mut t = tris[fi];
+        let np = |v: u32| -> [f32; 3] {
+            let p = pos[v as usize];
+            [p[0] as f32, p[1] as f32, p[2] as f32]
+        };
+        t.v0 = np(ids[0]);
+        t.v1 = np(ids[1]);
+        t.v2 = np(ids[2]);
+        out.push(t);
+    }
+    out
+}
+
+fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 /// Les lampes ponctuelles du glTF (KHR_lights_punctual) réduites en
 /// petits PANNEAUX : notre échantillonnage direct ne connaît que les
 /// QuadLights. Le côté du panneau, et la conversion de l'intensité
@@ -645,4 +932,71 @@ pub fn load_gltf_variants(
         }
     }
     Ok(variants)
+}
+
+#[cfg(test)]
+mod qem_tests {
+    use super::simplify_qem;
+    use crate::raytracer::Triangle;
+    use glam::Vec3;
+
+    /// Une grille plane n×n (2n² triangles) sur [0, n]².
+    fn plane(n: usize) -> Vec<Triangle> {
+        let mut out = Vec::new();
+        for j in 0..n {
+            for i in 0..n {
+                let p = |x: usize, z: usize| Vec3::new(x as f32, 0.0, z as f32);
+                let (a, b, c, d) = (p(i, j), p(i + 1, j), p(i + 1, j + 1), p(i, j + 1));
+                out.push(Triangle::flat(a, b, c, [0.5; 3], 0.04));
+                out.push(Triangle::flat(a, c, d, [0.5; 3], 0.04));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn la_simplification_atteint_sa_cible_sans_bouger_la_frontiere() {
+        let n = 16;
+        let tris = plane(n);
+        let out = simplify_qem(&tris, tris.len() / 4);
+        assert!(
+            out.len() <= tris.len() / 4 + 8,
+            "cible manquée : {} → {}",
+            tris.len(),
+            out.len()
+        );
+        // Tous les sommets de sortie restent sur le plan (les quadriques
+        // d'un plan n'inventent pas de relief)…
+        for t in &out {
+            for v in [t.v0, t.v1, t.v2] {
+                assert!(v[1].abs() < 1e-4, "sommet hors plan : {v:?}");
+            }
+        }
+        // …et le BORD est intact : tout sommet de sortie posé sur le
+        // périmètre est un sommet ENTIER d'origine (verrouillé, jamais
+        // déplacé).
+        let nf = n as f32;
+        for t in &out {
+            for v in [t.v0, t.v1, t.v2] {
+                let on_border = v[0].abs() < 1e-4
+                    || v[2].abs() < 1e-4
+                    || (v[0] - nf).abs() < 1e-4
+                    || (v[2] - nf).abs() < 1e-4;
+                if on_border {
+                    assert!(
+                        (v[0] - v[0].round()).abs() < 1e-4
+                            && (v[2] - v[2].round()).abs() < 1e-4,
+                        "sommet de bord déplacé : {v:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn une_soupe_sous_la_cible_ressort_telle_quelle() {
+        let tris = plane(2);
+        let out = simplify_qem(&tris, 100);
+        assert_eq!(out.len(), tris.len());
+    }
 }
