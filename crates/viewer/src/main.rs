@@ -35,13 +35,23 @@ fn main() -> Result<()> {
     // CE QU'ON OUVRE. Trois mondes, un par lancement — le défaut est le
     // TERRAIN NU (la page blanche : ni pylônes, ni herbe, ni arbres, ni
     // murs), et chacun des deux autres se demande par son option :
-    //   (rien)    le terrain seul
-    //   --demo    l'ancien monde de démo, celui des tests et des goldens
-    //   --bistro  le terrain nu + la scène invitée (assets/bistro)
+    //   (rien)     le terrain seul
+    //   --demo     l'ancien monde de démo, celui des tests et des goldens
+    //   --bistro   le terrain nu + la scène invitée (assets/bistro)
+    //   --displace le BANC : sol plat, vide, et un cube de briques cuit
+    //              par notre displacement (docs/displacement.md)
     // Les deux variables restent maîtresses si elles sont déjà posées
     // (RAYON_WORLD, RAYON_SCENE) : les tests ne les posent jamais et
     // gardent donc la démo, quoi que fasse le viewer.
-    if std::env::var("RAYON_WORLD").is_err() && !args.iter().any(|a| a == "--demo") {
+    let bench = args.iter().any(|a| a == "--displace");
+    if bench {
+        if std::env::var("RAYON_WORLD").is_err() {
+            std::env::set_var("RAYON_WORLD", "displace");
+        }
+        if std::env::var("RAYON_SCENE").is_err() {
+            std::env::set_var("RAYON_SCENE", "displace");
+        }
+    } else if std::env::var("RAYON_WORLD").is_err() && !args.iter().any(|a| a == "--demo") {
         std::env::set_var("RAYON_WORLD", "terrain");
     }
     if args.iter().any(|a| a == "--bistro") && std::env::var("RAYON_SCENE").is_err() {

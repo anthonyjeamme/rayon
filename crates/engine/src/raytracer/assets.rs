@@ -24,6 +24,12 @@ pub(crate) struct Assets {
     /// la coupe se choisit par œil à chaque frame. Vide si l'asset
     /// manque.
     pub(crate) building_dag: crate::mesh::ClusterDag,
+    /// La soupe BRUTE du bâtiment, en espace local — la géométrie de
+    /// COLLISION, prise avant que le DAG ne la découpe. Elle vient d'ici
+    /// et pas du DAG parce qu'une collision ne doit dépendre d'aucun
+    /// niveau de détail : le rendu en choisit un par distance et par
+    /// frame, on traverserait un mur selon l'endroit d'où on le regarde.
+    pub(crate) building_mesh: Vec<Triangle>,
     pub(crate) flora: Vec<Vec<Triangle>>,
     /// Les indices de flore admis en PRAIRIE (les brins, pas les
     /// nappes denses qui s'auto-ombrent en noir).
@@ -89,6 +95,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
         if let [idle, walk, run, fall] = clips[..] {
             m.set_playlist(vec![(idle, 5.0), (walk, 4.0), (run, 3.0)], 0.4);
+            // Repos, marche et course partagent leur PHASE : sans ça,
+            // fondre une foulée de 1,1 s dans une de 0,7 s mélange deux
+            // cycles décorrélés et les pieds patinent. La chute n'a pas de
+            // foulée, elle reste dehors. (Sans effet sur la playlist
+            // ci-dessus, qui reste pure fonction du temps ; le contrôleur
+            // repose le même groupe avec son arbre de locomotion.)
+            m.set_sync_group(&[idle, walk, run]);
             character_clips = Some([idle, walk, run, fall]);
         }
         models.push(m);
@@ -102,7 +115,13 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // tableau descend à 1024² — 170 couches de 2048² ne tiennent pas
     // en VRAM à côté de la géométrie.
     let scene_path = std::env::var("RAYON_SCENE").ok().filter(|v| !v.is_empty());
-    let texture_dim: u32 = if scene_path.is_some() { 1024 } else { 2048 };
+    // Le BANC de displacement ne charge qu'un matériau : il garde les
+    // 2048², c'est justement la finesse qu'on vient regarder.
+    let texture_dim: u32 = if scene_path.as_deref().is_some_and(|p| p != "displace") {
+        1024
+    } else {
+        2048
+    };
     let mut layers: Vec<Vec<u8>> = Vec::new();
     for m in models.iter_mut() {
         let mut image_layer: Vec<f32> = Vec::with_capacity(m.images.len());
@@ -648,6 +667,12 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // des plaines — résidence pleine seulement, jamais dans les tests.
     let (scene, scene_lights) = match &scene_path {
         None => (Vec::new(), Vec::new()),
+        // LE BANC DE DISPLACEMENT : pas un fichier, un CUBE fabriqué —
+        // six quads passés au module `displace`, qui cuit le relief de
+        // la carte de hauteur dans les sommets. C'est notre algorithme
+        // actuel, mis à nu : une table d'expérience où l'objet mesuré
+        // est seul à l'écran (voir docs/displacement.md).
+        Some(p) if p == "displace" => (displacement_bench(root, &mut layers, texture_dim), Vec::new()),
         Some(p) => {
             let path = if p == "bistro" || p == "1" {
                 format!("{root}bistro/bistro.gltf")
@@ -951,6 +976,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         ground_disp,
         dirt,
         building_dag,
+        building_mesh: building,
         flora,
         prairie_variants,
         tree_lods,
@@ -963,4 +989,144 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         sky_view,
         sky_textured,
     }
+}
+
+/// LE BANC DE DISPLACEMENT : un cube de briques, cuit par notre
+/// algorithme actuel (`displace::displace` — une grille régulière dont
+/// chaque sommet descend de la hauteur lue dans la carte).
+///
+/// Six faces, chacune un quad orienté vers l'extérieur, creusées vers
+/// l'INTÉRIEUR du cube : le relief mord dans la matière au lieu de la
+/// gonfler, donc la silhouette du cube reste celle du cube et aucune
+/// face ne déborde sur sa voisine. C'est la limite honnête de la
+/// tessellation cuite, et c'est justement ce qu'on veut voir.
+///
+/// Deux curseurs par variable d'environnement, pour régler à l'œil
+/// sans recompiler :
+///   RAYON_DISPLACE_VPM   sommets par mètre (défaut 128 — 8 mm)
+///   RAYON_DISPLACE_AMP   profondeur du creux en mètres (défaut 0,04)
+fn displacement_bench(
+    root: &str,
+    layers: &mut Vec<Vec<u8>>,
+    texture_dim: u32,
+) -> Vec<Triangle> {
+    let dir = format!("{root}textures/brick_wall_wgukbfj_8k");
+    let mut tex = |file: &str, gray: bool| -> f32 {
+        match image::open(format!("{dir}/Brick_Wall_wgukbfj_8K_{file}.jpg")) {
+            Ok(img) => {
+                let mut rgba = image::imageops::resize(
+                    &img.to_rgba8(),
+                    texture_dim,
+                    texture_dim,
+                    image::imageops::FilterType::Triangle,
+                );
+                if gray {
+                    // Le shader lit la rugosité dans le canal G, comme
+                    // pour les autres packs.
+                    for px in rgba.pixels_mut() {
+                        let g = px.0[1];
+                        px.0 = [g, g, g, 255];
+                    }
+                }
+                layers.push(rgba.into_raw());
+                layers.len() as f32
+            }
+            Err(err) => {
+                log::warn!("banc displacement : {file} illisible ({err})");
+                0.0
+            }
+        }
+    };
+    let base = tex("BaseColor", false);
+    let normal = tex("Normal", false);
+    let rough = tex("Roughness", true);
+    // La carte de HAUTEUR côté CPU : c'est elle qui déplace les
+    // sommets. Réduite à 2048² — au-delà, la grille ne suit plus (on
+    // n'a pas 8 192 sommets par côté) et la lecture coûte cher.
+    let height = match image::open(format!(
+        "{dir}/Brick_Wall_wgukbfj_8K_Displacement.jpg"
+    )) {
+        Ok(img) => crate::displace::HeightMap::from_image(
+            &image::DynamicImage::ImageLuma16(image::imageops::resize(
+                &img.to_luma16(),
+                2048,
+                2048,
+                image::imageops::FilterType::Triangle,
+            )),
+        ),
+        Err(err) => {
+            log::warn!("banc displacement : carte de hauteur illisible ({err})");
+            crate::displace::HeightMap::flat()
+        }
+    };
+    let env = |name: &str, default: f32| -> f32 {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default)
+    };
+    let vpm = env("RAYON_DISPLACE_VPM", 128.0);
+    let amplitude = env("RAYON_DISPLACE_AMP", 0.04);
+    // Un cube de 2 m, posé sur le sol : le côté d'un mur qu'on regarde
+    // de près, et la taille d'un motif de briques qui se lit.
+    const SIDE: f32 = 2.0;
+    let c = |x: f32, y: f32, z: f32| glam::Vec3::new(x, y, z) * SIDE;
+    let ex = glam::Vec3::X * SIDE;
+    let ey = glam::Vec3::Y * SIDE;
+    let ez = glam::Vec3::Z * SIDE;
+    // (coin, arête u, arête v) — u × v pointe VERS L'EXTÉRIEUR : c'est
+    // ce que `displace` prend pour creuser du bon côté.
+    let faces = [
+        (c(0.0, 0.0, 1.0), ex, ey),   // sud  (+z)
+        (c(1.0, 0.0, 0.0), -ex, ey),  // nord (−z), coin décalé
+        (c(1.0, 0.0, 1.0), ez * -1.0, ey), // est (+x)
+        (c(0.0, 0.0, 0.0), ez, ey),   // ouest (−x)
+        (c(0.0, 1.0, 0.0), ex, ez),   // dessus (+y)
+    ];
+    let mut out = Vec::new();
+    for (corner, u, v) in faces {
+        let cmd = crate::displace::Displacement {
+            corner: corner - glam::Vec3::new(SIDE * 0.5, 0.0, SIDE * 0.5),
+            edge_u: u,
+            edge_v: v,
+            tile: SIDE,
+            amplitude,
+            vertices_per_meter: vpm,
+            // La carte passe l'essentiel de sa dynamique sur les
+            // briques et garde les joints dans une bande étroite :
+            // resserrer creuse les joints sans un triangle de plus
+            // (voir la doc de `Displacement::range`).
+            range: (0.25, 1.0),
+            height: &height,
+        };
+        let s = crate::displace::displace(&cmd);
+        for t in s.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let mut tri = Triangle::flat(
+                s.positions[i0],
+                s.positions[i1],
+                s.positions[i2],
+                [1.0; 3],
+                0.04,
+            )
+            .with_roughness(0.9);
+            tri.n0 = s.normals[i0].to_array();
+            tri.n1 = s.normals[i1].to_array();
+            tri.n2 = s.normals[i2].to_array();
+            tri.uv0 = s.uvs[i0];
+            tri.uv1 = s.uvs[i1];
+            tri.uv2 = s.uvs[i2];
+            tri.textured = base;
+            tri.normal_tex = normal;
+            tri.rough_tex = rough;
+            out.push(tri);
+        }
+    }
+    log::info!(
+        "banc displacement : cube de {SIDE} m, {} triangles \
+         ({vpm} sommets/m, creux {amplitude} m) — RAYON_DISPLACE_VPM / _AMP pour régler",
+        out.len()
+    );
+    crate::mesh::cluster_reorder(&mut out);
+    out
 }

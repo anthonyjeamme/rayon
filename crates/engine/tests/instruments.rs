@@ -2334,3 +2334,79 @@ fn dump_tree_pack() {
     }
     println!("total {total} triangles (le pack en avait {})", tris.len());
 }
+
+/// LE BANC DE DISPLACEMENT : le cube de briques cuit par notre
+/// algorithme actuel, vu de trois façons qui répondent chacune à une
+/// question. De face : le relief se lit-il ? En RASANTE : la
+/// silhouette est-elle dentelée (la preuve que le relief est
+/// GÉOMÉTRIQUE et pas peint par la normal map) ? Sur l'arête : les
+/// deux faces se raccordent-elles ?
+/// Les chronos de la dernière vue disent ce que coûte le cube.
+///
+/// `cargo test -p engine --test instruments --release -- dump_displace
+///  --ignored --nocapture --test-threads=1`
+/// RAYON_DISPLACE_VPM / RAYON_DISPLACE_AMP règlent finesse et creux.
+#[test]
+#[ignore]
+fn dump_displace() {
+    std::env::set_var("RAYON_WORLD", "displace");
+    std::env::set_var("RAYON_SCENE", "displace");
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("engine=info"))
+        .try_init()
+        .ok();
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Le cube : 2 m de côté, posé à (0, −1, −4) — voir scene_instance.
+    let c = glam::Vec3::new(0.0, -1.0, -4.0);
+    let shoot = |name: &str, eye: glam::Vec3, target: glam::Vec3, ms: bool| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH * 2,
+            HEIGHT * 2,
+            &Camera {
+                eye,
+                target,
+                ..Camera::default_orbit()
+            },
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                average_frames: 48,
+                print_pass_ms: ms,
+                ..Default::default()
+            },
+        )
+        .expect("rendu du banc");
+        image::RgbaImage::from_raw(WIDTH * 2, HEIGHT * 2, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+        println!("  {name}.png");
+    };
+    // 1. DE FACE, à 1,2 m du mur sud : le relief doit se creuser.
+    shoot(
+        "displace-face",
+        c + glam::Vec3::new(0.0, 1.0, 1.0 + 1.2),
+        c + glam::Vec3::new(0.0, 1.0, 1.0),
+        false,
+    );
+    // 2. EN RASANTE le long de la face sud : la silhouette du bord
+    // droit doit être DENTELÉE. Une normal map, elle, laisse un bord
+    // parfaitement droit — c'est le juge de paix.
+    shoot(
+        "displace-rasante",
+        c + glam::Vec3::new(-2.2, 1.0, 1.02),
+        c + glam::Vec3::new(2.0, 1.0, 1.02),
+        false,
+    );
+    // 3. L'ARÊTE verticale sud-est, de près : les deux faces creusées
+    // séparément se rejoignent-elles sans fente ni marche ?
+    shoot(
+        "displace-arete",
+        c + glam::Vec3::new(1.9, 1.2, 1.9),
+        c + glam::Vec3::new(1.0, 1.0, 1.0),
+        true,
+    );
+}

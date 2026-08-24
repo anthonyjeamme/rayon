@@ -393,7 +393,12 @@ pub const CHARACTER_SPAWN: [f32; 3] = [0.6, -1.0, 0.6];
 /// décide du point d'apparition et du cap : on ouvre le viewer pour la
 /// regarder, pas pour lui tourner le dos.
 pub fn guest_scene() -> bool {
-    std::env::var("RAYON_SCENE").map_or(false, |v| !v.trim().is_empty())
+    std::env::var("RAYON_SCENE").map_or(false, |v| {
+        // Le banc de displacement n'est pas une scène invitée : son
+        // cube est posé à quelques mètres du spawn, pas dans la
+        // clairière du nord — on ne déménage donc pas le personnage.
+        !v.trim().is_empty() && v.trim() != "displace"
+    })
 }
 
 pub fn character_spawn() -> [f32; 3] {

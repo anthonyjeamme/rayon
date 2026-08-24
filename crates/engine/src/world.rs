@@ -67,9 +67,28 @@ pub const BUNKER_CENTER: [f32; 3] = [90.0, 1.0, 90.0];
 /// repart de la page blanche pour reposer de meilleurs assets) — voir
 /// son option `--demo` pour retrouver l'ancien.
 pub fn props_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("RAYON_WORLD").map_or(true, |v| v.trim() != "terrain")
+    !matches!(world_kind(), WorldKind::Terrain | WorldKind::Displace)
+}
+
+/// Le profil du monde, lu une fois dans `RAYON_WORLD`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WorldKind {
+    /// Le monde de DÉMO, complet — le défaut, et celui des tests.
+    Demo,
+    /// Le TERRAIN nu : son relief, ses arbres, rien d'autre.
+    Terrain,
+    /// Le BANC DE DISPLACEMENT : un sol parfaitement PLAT et vide, pour
+    /// qu'un seul objet soit à l'écran et qu'on puisse le juger. Une
+    /// table d'expérience, pas un monde.
+    Displace,
+}
+
+pub fn world_kind() -> WorldKind {
+    static KIND: std::sync::OnceLock<WorldKind> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| match std::env::var("RAYON_WORLD") {
+        Ok(v) if v.trim() == "terrain" => WorldKind::Terrain,
+        Ok(v) if v.trim() == "displace" => WorldKind::Displace,
+        _ => WorldKind::Demo,
     })
 }
 
@@ -512,6 +531,11 @@ pub fn terrain_height_cell(x: f32, z: f32, cell: f32) -> f32 {
 }
 
 fn terrain_height_full(x: f32, z: f32) -> f32 {
+    // Le banc de displacement veut une TABLE, pas un paysage : sol
+    // parfaitement plat, pour que l'objet mesuré soit seul en cause.
+    if world_kind() == WorldKind::Displace {
+        return 0.0;
+    }
     let r = x.abs().max(z.abs());
     // Les bosses douces, partout hors spawn.
     let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;
@@ -723,7 +747,9 @@ impl World {
                 // ménage. Une CLAIRIÈRE de deux chunks autour du spawn :
                 // on ouvre le viewer dans une éclaircie, pas le nez dans
                 // une couronne.
-                trees: if cx.abs().max(cz.abs()) <= 1 {
+                trees: if world_kind() == WorldKind::Displace
+                    || cx.abs().max(cz.abs()) <= 1
+                {
                     Vec::new()
                 } else {
                     self.sow_trees(cx, cz, origin, 2)
