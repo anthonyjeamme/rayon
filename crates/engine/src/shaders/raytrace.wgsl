@@ -83,6 +83,15 @@ struct RtUniforms {
     // l'empreinte doit viser leur taille, pas celle du pixel de rendu —
     // log2(hauteur de rendu / hauteur d'affichage), −1 en Performance.
     mip_bias: f32,
+    // Les FLAQUES du sol : 1 = elles vivent, 0 = sol sec partout. Le
+    // monde nu les éteint (Anthony n'en veut pas) ; la démo, dont les
+    // références gardent la mémoire, les conserve.
+    puddles: f32,
+    // Trois f32 de bourrage, pas un vec3 : l'alignement d'un vec3 est
+    // 16 côté WGSL et 4 côté Rust — le miroir se désaccorderait.
+    _pad9a: f32,
+    _pad9b: f32,
+    _pad9c: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -821,7 +830,9 @@ const ROCK_ALBEDO: vec3f = vec3f(0.20, 0.18, 0.16);
 // creuse des miroirs d'eau épars de 1-3 m — albédo assombri (sol
 // mouillé), rugosité d'eau calme, relief aplani.
 fn puddle_mask(wp: vec2f, ny: f32) -> f32 {
-    return smoothstep(0.68, 0.74, gnoise(wp * 0.35 + vec2f(37.0, 91.0)))
+    // u.puddles = 0 : sol sec partout (le monde nu).
+    return u.puddles
+        * smoothstep(0.68, 0.74, gnoise(wp * 0.35 + vec2f(37.0, 91.0)))
         * smoothstep(0.985, 0.995, ny);
 }
 

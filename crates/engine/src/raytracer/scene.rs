@@ -369,6 +369,13 @@ impl DebugView {
         Self::ALL[(i + 1) % Self::ALL.len()]
     }
 }
+/// Le nombre de NIVEAUX DE DÉTAIL par espèce d'arbre : le plein, puis
+/// deux éclaircissements du feuillage. Les emplacements GPU sont rangés
+/// à plat — espèce × TREE_LODS + niveau — et les instances portent leur
+/// espèce ; c'est cet accord-là que toute la chaîne (monde, TLAS,
+/// cuisson des oracles) doit respecter.
+pub const TREE_LODS: usize = 3;
+
 /// Où le personnage contrôlé apparaît (le viewer part du même point —
 /// à l'écart des pylônes, jamais à moins de 1,5 m du bord d'un chunk).
 pub const CHARACTER_SPAWN: [f32; 3] = [0.6, -1.0, 0.6];

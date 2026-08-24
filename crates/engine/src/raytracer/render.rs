@@ -64,6 +64,11 @@ pub(crate) struct RtUniforms {
     /// Biais de mip (≤ 0) : log2(rendu/affichage) — en DLSS, viser la
     /// taille du pixel d'AFFICHAGE que l'upscaler reconstruira.
     mip_bias: f32,
+    /// Les flaques du sol : 1 = elles vivent, 0 = sol sec (monde nu).
+    puddles: f32,
+    _pad9a: f32,
+    _pad9b: f32,
+    _pad9c: f32,
 }
 
 impl RayTracer {
@@ -468,11 +473,16 @@ impl RayTracer {
                 // lointaine confondus (celle-ci n'existe qu'en
                 // résidence pleine, où aucun oracle ne tourne).
                 if !self.tree_slots.is_empty() {
-                    for m in &self.tree_instances {
+                    for (sp, m) in &self.tree_instances {
                         let rot = glam::Mat3::from_mat4(*m);
-                        let lod = tree_lod_for(camera.eye, m);
+                        // Le MÊME emplacement que la voie matérielle
+                        // (espèce × niveaux + niveau) : c'est le contrat
+                        // que l'oracle hw/sw vérifie au pixel près.
+                        let slot = (*sp as usize * TREE_LODS
+                            + tree_lod_for(camera.eye, m))
+                        .min(self.tree_slots.len() - 1);
                         let bake_tree = |out: &mut Vec<Triangle>| {
-                            for t in &self.tree_slots[lod].tris {
+                            for t in &self.tree_slots[slot].tris {
                                 let mut w = *t;
                                 w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
                                 w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
@@ -637,6 +647,10 @@ impl RayTracer {
             mip_bias: (self.height as f32 / self.display_height.max(1) as f32)
                 .log2()
                 .min(0.0),
+            puddles: if crate::world::props_enabled() { 1.0 } else { 0.0 },
+            _pad9a: 0.0,
+            _pad9b: 0.0,
+            _pad9c: 0.0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

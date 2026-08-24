@@ -5,7 +5,7 @@
 //! Tout est optionnel : un asset absent se signale et laisse un trou,
 //! jamais un plantage (les modèles sont trop lourds pour git).
 
-use super::scene::{BrickMaps, Triangle};
+use super::scene::{BrickMaps, Triangle, TREE_LODS};
 
 /// Ce que le chargement livre à `RayTracer::new` : les maillages encore
 /// côté CPU, et les ressources GPU déjà montées (textures, ciel, LUT).
@@ -526,6 +526,83 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
             Err(err) => {
                 log::warn!("arbre non chargé : {err:#}");
                 Vec::new()
+            }
+        }
+    };
+
+    // LE PACK D'ARBRES v1 (Sketchfab, assets/nature/tree_pack_v1_gltf) :
+    // dix arbres de 7 à 17 m, feuillage en VRAIES feuilles 3D (pas de
+    // cartons alpha). Le pack livre ses arbres MÉLANGÉS dans des
+    // tranches par matériau ; mesh::split_tree_pack les rend un par un,
+    // pied posé à l'origine (voir sa doc et dump_tree_pack). S'il est
+    // là, il REMPLACE l'arbre unique — dix espèces valent mieux qu'une.
+    let tree_lods = {
+        let path = format!("{root}nature/tree_pack_v1_gltf/scene.gltf");
+        if !std::path::Path::new(&path).exists() {
+            tree_lods
+        } else {
+            let mut add = |img: image::RgbaImage| -> f32 {
+                let resized = if img.dimensions() == (texture_dim, texture_dim) {
+                    img
+                } else {
+                    image::imageops::resize(
+                        &img,
+                        texture_dim,
+                        texture_dim,
+                        image::imageops::FilterType::Triangle,
+                    )
+                };
+                layers.push(resized.into_raw());
+                layers.len() as f32
+            };
+            match crate::mesh::load_gltf_scene(&path, &mut add) {
+                Ok((tris, _)) => {
+                    let trees = crate::mesh::split_tree_pack(&tris, 300);
+                    let mut out = Vec::with_capacity(trees.len() * TREE_LODS);
+                    let mut totals = [0usize; TREE_LODS];
+                    for (mut tree, wood) in trees {
+                        // Les feuilles se déclarent FEUILLAGE (2.0) : le
+                        // shader leur donne alors la translucidité à
+                        // contre-jour et les garde opaques aux rayons
+                        // d'ombre. Sans ça, ces feuilles-ci — de vrais
+                        // petits volumes, pas des cartons troués — font
+                        // des dessous de couronne NOIRS (vu à l'écran).
+                        // Leurs textures n'ont pas de canal alpha : la
+                        // découpe ne perce rien, elle ne coûte rien.
+                        for t in &mut tree[wood..] {
+                            t.alpha_mask = 2.0;
+                        }
+                        // Les niveaux : le BOIS reste intact (il porte
+                        // la silhouette), les FEUILLES s'éclaircissent
+                        // par îlots entiers — une feuille disparaît ou
+                        // reste, jamais rognée.
+                        let (wood_tris, leaves) = tree.split_at(wood);
+                        let mut lods = vec![tree.clone()];
+                        for (num, den) in [(1u32, 2u32), (1, 4)] {
+                            let mut l = wood_tris.to_vec();
+                            l.extend(crate::mesh::thin_foliage(leaves, num, den));
+                            lods.push(l);
+                        }
+                        for (i, mut l) in lods.into_iter().enumerate() {
+                            crate::mesh::cluster_reorder(&mut l);
+                            totals[i] += l.len();
+                            out.push(l);
+                        }
+                    }
+                    log::info!(
+                        "pack d'arbres : {} espèces × {TREE_LODS} niveaux, \
+                         {} / {} / {} triangles au total",
+                        out.len() / TREE_LODS,
+                        totals[0],
+                        totals[1],
+                        totals[2]
+                    );
+                    out
+                }
+                Err(err) => {
+                    log::warn!("pack d'arbres non chargé : {err:#}");
+                    tree_lods
+                }
             }
         }
     };

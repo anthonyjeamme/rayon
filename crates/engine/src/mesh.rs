@@ -312,6 +312,152 @@ pub fn decimate_grid(
     out
 }
 
+/// Sépare un PACK d'arbres en arbres INDIVIDUELS, recentrés au pied.
+///
+/// Un pack Sketchfab n'a pas la politesse d'un objet par arbre : ses
+/// maillages sont des tranches par matériau (« materialmerger »), tous
+/// les arbres mélangés dedans. Mais la GÉOMÉTRIE, elle, ne ment pas :
+/// on soude les sommets, on prend les composantes connexes, et on
+/// trouve deux populations franches — quelques gros SQUELETTES (tronc
+/// et branches, des milliers de triangles) et une nuée de FEUILLES
+/// détachées (16 triangles pièce, 34 581 dans le pack v1). Chaque
+/// feuille rejoint le squelette dont le pied est le plus proche à
+/// l'horizontale ; chaque arbre est ensuite ramené à l'origine, pied
+/// posé sur y = 0, prêt à être instancié.
+///
+/// Le seuil `skeleton_min` sépare les deux populations : il n'a rien
+/// de délicat tant qu'elles sont aussi tranchées (16 contre 1 260 au
+/// minimum ici).
+/// Chaque arbre sort avec son SQUELETTE EN TÊTE et le nombre de
+/// triangles qu'il occupe : le bois d'un côté, les feuilles de l'autre,
+/// ce que demande [`thin_foliage`] pour éclaircir les niveaux
+/// lointains sans jamais mordre dans une branche.
+pub fn split_tree_pack(
+    tris: &[crate::raytracer::Triangle],
+    skeleton_min: usize,
+) -> Vec<(Vec<crate::raytracer::Triangle>, usize)> {
+    use std::collections::HashMap;
+    if tris.is_empty() {
+        return Vec::new();
+    }
+    // --- Soudure et composantes connexes (union-find). ------------------
+    let quant = |v: [f32; 3]| -> [i64; 3] {
+        std::array::from_fn(|k| (v[k] as f64 / 1e-4).round() as i64)
+    };
+    let mut vid: HashMap<[i64; 3], usize> = HashMap::new();
+    let mut faces: Vec<[usize; 3]> = Vec::with_capacity(tris.len());
+    for t in tris {
+        let ids = [t.v0, t.v1, t.v2].map(|v| {
+            let n = vid.len();
+            *vid.entry(quant(v)).or_insert(n)
+        });
+        faces.push(ids);
+    }
+    let mut parent: Vec<usize> = (0..vid.len()).collect();
+    fn find(p: &mut [usize], mut v: usize) -> usize {
+        while p[v] != v {
+            p[v] = p[p[v]];
+            v = p[v];
+        }
+        v
+    }
+    for f in &faces {
+        for pair in [(f[0], f[1]), (f[1], f[2])] {
+            let (a, b) = (find(&mut parent, pair.0), find(&mut parent, pair.1));
+            if a != b {
+                parent[a] = b;
+            }
+        }
+    }
+    // --- Les composantes : leur taille et leur boîte. -------------------
+    struct Comp {
+        tris: Vec<usize>,
+        lo: [f32; 3],
+        hi: [f32; 3],
+    }
+    let mut comps: HashMap<usize, Comp> = HashMap::new();
+    for (ti, f) in faces.iter().enumerate() {
+        let r = find(&mut parent, f[0]);
+        let c = comps.entry(r).or_insert(Comp {
+            tris: Vec::new(),
+            lo: [f32::INFINITY; 3],
+            hi: [f32::NEG_INFINITY; 3],
+        });
+        c.tris.push(ti);
+        for v in [tris[ti].v0, tris[ti].v1, tris[ti].v2] {
+            for k in 0..3 {
+                c.lo[k] = c.lo[k].min(v[k]);
+                c.hi[k] = c.hi[k].max(v[k]);
+            }
+        }
+    }
+    // --- Les squelettes fondent les arbres ; le reste les rejoint. ------
+    let mut skeletons: Vec<usize> = comps
+        .iter()
+        .filter(|(_, c)| c.tris.len() >= skeleton_min)
+        .map(|(r, _)| *r)
+        .collect();
+    if skeletons.is_empty() {
+        return vec![(tris.to_vec(), 0)];
+    }
+    // Ordre stable : le hachage ne décide pas de la numérotation des
+    // espèces (elle finit dans un semis déterministe).
+    skeletons.sort_by(|a, b| {
+        let (ca, cb) = (&comps[a], &comps[b]);
+        (ca.lo[0], ca.lo[2]).partial_cmp(&(cb.lo[0], cb.lo[2])).unwrap()
+    });
+    // Le PIED de chaque squelette : centre horizontal, base verticale.
+    let feet: Vec<[f32; 3]> = skeletons
+        .iter()
+        .map(|r| {
+            let c = &comps[r];
+            [(c.lo[0] + c.hi[0]) * 0.5, c.lo[1], (c.lo[2] + c.hi[2]) * 0.5]
+        })
+        .collect();
+    // Le bois d'abord, les feuilles ensuite : deux passes, pour que
+    // chaque arbre sorte rangé (voir le contrat de la fonction).
+    let mut out: Vec<Vec<crate::raytracer::Triangle>> =
+        skeletons.iter().map(|_| Vec::new()).collect();
+    let mut wood: Vec<usize> = skeletons.iter().map(|_| 0).collect();
+    let mut comps: Vec<(usize, Comp)> = comps.into_iter().collect();
+    comps.sort_by_key(|(r, c)| (c.tris.len() < skeleton_min, *r));
+    for (r, c) in &comps {
+        // Le squelette lui-même, ou la feuille : même règle — le pied le
+        // plus proche à l'horizontale. (Un squelette est trivialement
+        // le plus proche de lui-même : son centre EST le pied.)
+        let center = [(c.lo[0] + c.hi[0]) * 0.5, 0.0, (c.lo[2] + c.hi[2]) * 0.5];
+        let is_wood = c.tris.len() >= skeleton_min;
+        let owner = if is_wood {
+            skeletons.iter().position(|s| s == r).expect("squelette listé")
+        } else {
+            feet.iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let d = |f: &[f32; 3]| {
+                        (f[0] - center[0]).powi(2) + (f[2] - center[2]).powi(2)
+                    };
+                    d(a).total_cmp(&d(b))
+                })
+                .map(|(i, _)| i)
+                .expect("au moins un squelette")
+        };
+        let foot = feet[owner];
+        for &ti in &c.tris {
+            let mut t = tris[ti];
+            for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
+                for k in 0..3 {
+                    v[k] -= foot[k];
+                }
+            }
+            out[owner].push(t);
+        }
+        if is_wood {
+            wood[owner] += c.tris.len();
+        }
+    }
+    out.into_iter().zip(wood).collect()
+}
+
 /// SIMPLIFICATION QEM à frontières verrouillées — le cœur de Nanite v2.
 ///
 /// Effondrements d'arêtes ordonnés par l'erreur quadrique (Garland &

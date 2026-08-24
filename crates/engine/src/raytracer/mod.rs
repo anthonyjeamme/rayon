@@ -132,10 +132,10 @@ pub struct RayTracer {
     /// Les arbres à POSER : ceux des chunks résidents + la forêt
     /// lointaine en résidence pleine. Refaits au changement de
     /// résidence ; le niveau, lui, se re-choisit chaque frame.
-    tree_instances: Vec<glam::Mat4>,
+    tree_instances: Vec<(u32, glam::Mat4)>,
     /// La FORÊT LOINTAINE (semis figé à la création) : la charge qui
     /// éprouve les niveaux — jamais posée dans les tests.
-    far_trees: Vec<glam::Mat4>,
+    far_trees: Vec<(u32, glam::Mat4)>,
     /// La SCÈNE INVITÉE (RAYON_SCENE, le Bistro) : un objet local
     /// unique, posé dans la clairière — résidence pleine seulement.
     scene_slot: Option<FloraGpu>,
@@ -333,6 +333,10 @@ impl RayTracer {
         // instance locale à trois niveaux, posée par le raytracer.
         world.set_flora_variants(flora.len());
         world.set_prairie_variants(prairie_variants);
+        // Les ESPÈCES d'arbres : le monde en sème les indices, leurs
+        // maillages et leurs niveaux restent ici (emplacements à plat,
+        // espèce × TREE_LODS + niveau).
+        world.set_tree_species(tree_lods.len() / TREE_LODS);
         world.set_ground_maps(ground);
         world.set_ground_disp(ground_disp);
         let loader = crate::world::ChunkLoader::new(world);
@@ -421,7 +425,7 @@ impl RayTracer {
             .into_iter()
             .map(|tris| FloraGpu::upload(device, queue, "BLAS arbre", tris))
             .collect();
-        let far_trees = far_tree_transforms();
+        let far_trees = far_tree_transforms(tree_slots.len() / TREE_LODS);
 
         // LA SCÈNE INVITÉE (le Bistro) : un seul gros objet LOCAL, posé
         // dans la clairière des plaines par une instance — le moule de

@@ -96,7 +96,8 @@ pub struct Chunk {
     /// instance, lequel le TLAS pose (groupes de maillage v1, comme les
     /// murs). C'est pour ça qu'ils ne vivent pas dans `flora` : la
     /// flore est posée une fois, l'arbre se re-choisit chaque frame.
-    pub trees: Vec<glam::Mat4>,
+    /// Chaque arbre porte son ESPÈCE (l'indice dans le pack) et sa pose.
+    pub trees: Vec<(u32, glam::Mat4)>,
 }
 
 impl Chunk {
@@ -132,6 +133,9 @@ pub struct World {
     /// Les variantes ADMISES en prairie (voir set_prairie_variants) —
     /// vide : toutes.
     prairie_variants: Vec<u32>,
+    /// Le nombre d'ESPÈCES d'arbres du pack (leurs maillages et leurs
+    /// niveaux vivent chez le raytracer) — 0 : pas d'arbres.
+    tree_species: usize,
     /// Les cartes du SOL (couleur/relief/rugosité de la prairie) —
     /// zéros par défaut : terrain aux couleurs unies (les tests du
     /// monde n'ont pas de tableau de textures).
@@ -555,6 +559,7 @@ impl World {
             brick,
             flora_variants: 0,
             prairie_variants: Vec::new(),
+            tree_species: 0,
             ground: BrickMaps::default(),
             ground_disp: crate::displace::HeightMap::flat(),
             cache: HashMap::new(),
@@ -581,6 +586,56 @@ impl World {
     /// toutes les variantes (l'ancien tirage).
     pub fn set_prairie_variants(&mut self, allowed: Vec<u32>) {
         self.prairie_variants = allowed;
+    }
+
+    /// Déclare le nombre d'ESPÈCES d'arbres disponibles. À appeler
+    /// AVANT la première génération.
+    pub fn set_tree_species(&mut self, count: usize) {
+        self.tree_species = count;
+    }
+
+    /// Le SEMIS D'ARBRES d'un chunk : un tirage par cellule d'une
+    /// grille 2×2 tremblée, refusé sur les pentes raides (un pied posé
+    /// sur une crête flotterait d'un côté) et sur les hauteurs. Espèce,
+    /// cap et taille hachés — le même chunk rend toujours le même bois.
+    /// `density` est le nombre moyen d'arbres visés par chunk.
+    fn sow_trees(&self, cx: i32, cz: i32, origin: Vec3, density: u32) -> Vec<(u32, glam::Mat4)> {
+        let mut trees = Vec::new();
+        if self.tree_species == 0 {
+            return trees;
+        }
+        for k in 0..density.max(1) {
+            let salt = 910 + k * 7;
+            if density == 0 || hash(cx, cz, salt + 5) % 100 >= 70 {
+                continue; // une cellule sur trois reste nue : pas de rangs d'oignons
+            }
+            let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
+            let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
+            let hy = terrain_height(px, pz);
+            let e = 0.8;
+            let gx = (terrain_height(px + e, pz) - terrain_height(px - e, pz)) / (2.0 * e);
+            let gz = (terrain_height(px, pz + e) - terrain_height(px, pz - e)) / (2.0 * e);
+            if (gx * gx + gz * gz).sqrt() > 0.6 {
+                continue;
+            }
+            let species = (hash(cx, cz, salt + 80) as usize % self.tree_species) as u32;
+            let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
+            // Le pack livre des arbres de 7 à 17 m à l'échelle 1, avec
+            // des couronnes qui vont jusqu'à 22 m d'envergure : à 0,85 et
+            // trois par chunk de 12 m, on ouvrait le viewer DANS un
+            // feuillage (capture d'Anthony, 2026-08-24). 0,5 à 0,75 fait
+            // des arbres de 4 à 13 m, à l'échelle du personnage.
+            let scale = 0.5 + hashf(cx, cz, salt + 60) * 0.25;
+            // Enfoncé de 20 cm : le pied est posé à la hauteur du PIVOT,
+            // sur une pente le côté aval flotterait.
+            trees.push((
+                species,
+                glam::Mat4::from_translation(Vec3::new(px, -1.2 + hy, pz))
+                    * glam::Mat4::from_rotation_y(yaw)
+                    * glam::Mat4::from_scale(Vec3::splat(scale)),
+            ));
+        }
+        trees
     }
 
     /// Déclare les cartes du SOL (couches du tableau de textures). À
@@ -663,7 +718,16 @@ impl World {
                 solid,
                 lights,
                 flora: Vec::new(),
-                trees: Vec::new(),
+                // Les ARBRES, eux, restent : ce sont les nouveaux (le
+                // pack v1), et c'est pour les voir qu'on a fait le
+                // ménage. Une CLAIRIÈRE de deux chunks autour du spawn :
+                // on ouvre le viewer dans une éclaircie, pas le nez dans
+                // une couronne.
+                trees: if cx.abs().max(cz.abs()) <= 1 {
+                    Vec::new()
+                } else {
+                    self.sow_trees(cx, cz, origin, 2)
+                },
                 terrain_lods: if ring > TERRAIN_RING {
                     [Vec::new(), Vec::new(), Vec::new()]
                 } else {
@@ -1014,34 +1078,11 @@ impl World {
         // altitude mais la raideur — un pied d'arbre posé sur une crête
         // flotterait d'un côté. Des matrices seules : le raytracer élit
         // le niveau de détail par instance, chaque frame.
-        let mut trees: Vec<glam::Mat4> = Vec::new();
-        if (2..=4).contains(&ring) {
-            for k in 0..1 + hash(cx, cz, 900) % 3 {
-                let salt = 910 + k;
-                let px = origin.x + 1.5 + hashf(cx, cz, salt) * 9.0;
-                let pz = origin.z + 1.5 + hashf(cx, cz, salt + 20) * 9.0;
-                let hy = terrain_height(px, pz);
-                let e = 0.8;
-                let gx =
-                    (terrain_height(px + e, pz) - terrain_height(px - e, pz)) / (2.0 * e);
-                let gz =
-                    (terrain_height(px, pz + e) - terrain_height(px, pz - e)) / (2.0 * e);
-                if (gx * gx + gz * gz).sqrt() > 0.6 {
-                    continue;
-                }
-                let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
-                // Le modèle fait ~27 m : 0,45–0,65 → des arbres de
-                // 12 à 17 m, sous les crêtes.
-                let scale = 0.45 + hashf(cx, cz, salt + 60) * 0.2;
-                // Enfoncé de 40 cm : le pied est posé à la hauteur du
-                // PIVOT — sur une pente, le côté aval flotterait.
-                trees.push(
-                    glam::Mat4::from_translation(Vec3::new(px, -1.4 + hy, pz))
-                        * glam::Mat4::from_rotation_y(yaw)
-                        * glam::Mat4::from_scale(Vec3::splat(scale)),
-                );
-            }
-        }
+        let trees: Vec<(u32, glam::Mat4)> = if (2..=4).contains(&ring) {
+            self.sow_trees(cx, cz, origin, 3)
+        } else {
+            Vec::new()
+        };
 
         // (La ruine de briques tessellée a vécu : les murs Megascans —
         // le bâtiment glTF — suffisent, et la subdivision coûtait des

@@ -262,8 +262,11 @@ pub(crate) fn tree_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
 /// les tests). Un MASQUE de bruit à grande échelle dessine des MASSIFS
 /// et des clairières — une forêt, pas un verger. Mêmes barrières que
 /// les arbres des chunks : ni cimes enneigées, ni à-pics.
-pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
+pub(crate) fn far_tree_transforms(species: usize) -> Vec<(u32, glam::Mat4)> {
     let mut out = Vec::new();
+    if species == 0 {
+        return out;
+    }
     // Monde nu : pas de forêt lointaine non plus.
     if !crate::world::props_enabled() {
         return out;
@@ -299,14 +302,16 @@ pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
                 continue;
             }
             let yaw = crate::world::hashf(tx, tz, 953) * std::f32::consts::TAU;
-            let scale = 0.5 + crate::world::hashf(tx, tz, 954) * 0.35;
-            // Enfoncés de 40 cm, comme ceux des chunks : le pied aval
+            let scale = 0.85 + crate::world::hashf(tx, tz, 954) * 0.35;
+            let sp = (crate::world::hash(tx, tz, 955) as usize % species) as u32;
+            // Enfoncés de 20 cm, comme ceux des chunks : le pied aval
             // ne flotte plus sur les pentes.
-            out.push(
-                glam::Mat4::from_translation(Vec3::new(px, -1.4 + hy, pz))
+            out.push((
+                sp,
+                glam::Mat4::from_translation(Vec3::new(px, -1.2 + hy, pz))
                     * glam::Mat4::from_rotation_y(yaw)
                     * glam::Mat4::from_scale(Vec3::splat(scale)),
-            );
+            ));
         }
     }
     log::info!("forêt lointaine : {} arbres", out.len());
@@ -810,13 +815,16 @@ impl RayTracer {
         // par distance — la charge lointaine ne paie que le décimé.
         let building_total: usize = building_slots.iter().map(|f| f.tri_count).sum();
         if !tree_slots.is_empty() {
-            for m in &self.tree_instances {
-                let lod = tree_lod_for(eye, m);
+            for (sp, m) in &self.tree_instances {
+                // Les emplacements sont rangés à plat : espèce × niveaux
+                // + niveau (voir scene::TREE_LODS).
+                let slot = (*sp as usize * TREE_LODS + tree_lod_for(eye, m))
+                    .min(tree_slots.len() - 1);
                 let mut base = species_base + flora_total + building_total;
-                for f in tree_slots.iter().take(lod) {
+                for f in tree_slots.iter().take(slot) {
                     base += f.tri_count;
                 }
-                let t = &tree_slots[lod];
+                let t = &tree_slots[slot];
                 if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
                     tlas[idx] = Some(wgpu::TlasInstance::new(
                         &t.blas,

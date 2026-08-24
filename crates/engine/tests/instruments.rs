@@ -2265,3 +2265,72 @@ fn dump_bistro_dag() {
         }
     }
 }
+
+/// La SONDE DU PACK D'ARBRES (CPU pur) : ce pack Sketchfab est un
+/// « materialmerger » — 14 maillages qui sont des TRANCHES par
+/// matériau, pas des arbres. mesh::split_tree_pack les retrouve par
+/// composantes connexes (squelettes + feuilles rattachées au pied le
+/// plus proche) ; la sonde vérifie le compte et mesure ce que chaque
+/// arbre coûtera, avant qu'une ligne du monde n'en dépende.
+#[test]
+#[ignore]
+fn dump_tree_pack() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+    let path = format!("{root}nature/tree_pack_v1_gltf/scene.gltf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("pack absent : {path}");
+        return;
+    }
+    let mut n_layers = 0u32;
+    let mut add = |_img: image::RgbaImage| -> f32 {
+        n_layers += 1;
+        0.0
+    };
+    let t0 = std::time::Instant::now();
+    let (tris, _lights) =
+        engine::mesh::load_gltf_scene(&path, &mut add).expect("pack illisible");
+    println!(
+        "pack : {} triangles, {} images, {:.1} s",
+        tris.len(),
+        n_layers,
+        t0.elapsed().as_secs_f32()
+    );
+    let t1 = std::time::Instant::now();
+    let trees = engine::mesh::split_tree_pack(&tris, 300);
+    println!(
+        "{} arbres séparés en {:.1} s",
+        trees.len(),
+        t1.elapsed().as_secs_f32()
+    );
+    let mut total = 0usize;
+    for (i, (tree, wood)) in trees.iter().enumerate() {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for t in tree {
+            for v in [t.v0, t.v1, t.v2] {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v[k]);
+                    hi[k] = hi[k].max(v[k]);
+                }
+            }
+        }
+        total += tree.len();
+        // Les niveaux qu'on servira : feuilles éclaircies par îlots
+        // entiers, le bois intact (il porte la silhouette).
+        let l1 = engine::mesh::thin_foliage(&tree[*wood..], 1, 2).len() + wood;
+        let l2 = engine::mesh::thin_foliage(&tree[*wood..], 1, 4).len() + wood;
+        println!(
+            "  arbre {i:2} : {:6} tris ({:5} de bois), {:5.1} m de haut,              couronne {:4.1} × {:4.1} m, pied à y={:5.2} — niveaux {:6} / {:6} / {:6}",
+            tree.len(),
+            wood,
+            hi[1] - lo[1],
+            hi[0] - lo[0],
+            hi[2] - lo[2],
+            lo[1],
+            tree.len(),
+            l1,
+            l2,
+        );
+    }
+    println!("total {total} triangles (le pack en avait {})", tris.len());
+}
