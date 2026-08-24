@@ -1071,69 +1071,52 @@ fn displacement_bench(
     // banc, on veut voir l'algorithme travailler, pas décorer.
     let amplitude = env("RAYON_DISPLACE_AMP", 0.2);
     // Un cube de 2 m, posé sur le sol : le côté d'un mur qu'on regarde
-    // de près, et la taille d'un motif de briques qui se lit.
+    // de près, et la taille d'un motif de briques qui se lit. Il est
+    // cuit d'un bloc par `displace_box` — normales partagées et hauteur
+    // triplanaire — donc CLOS par construction : plus de fente aux
+    // arêtes, et plus de bande plate pour la boucher.
     const SIDE: f32 = 2.0;
-    let c = |x: f32, y: f32, z: f32| glam::Vec3::new(x, y, z) * SIDE;
-    let ex = glam::Vec3::X * SIDE;
-    let ey = glam::Vec3::Y * SIDE;
-    let ez = glam::Vec3::Z * SIDE;
-    // (coin, arête u, arête v) — u × v pointe VERS L'EXTÉRIEUR : c'est
-    // ce que `displace` prend pour creuser du bon côté.
-    let faces = [
-        (c(0.0, 0.0, 1.0), ex, ey),   // sud  (+z)
-        (c(1.0, 0.0, 0.0), -ex, ey),  // nord (−z), coin décalé
-        (c(1.0, 0.0, 1.0), ez * -1.0, ey), // est (+x)
-        (c(0.0, 0.0, 0.0), ez, ey),   // ouest (−x)
-        (c(0.0, 1.0, 0.0), ex, ez),   // dessus (+y)
-    ];
-    let mut out = Vec::new();
-    for (corner, u, v) in faces {
-        let cmd = crate::displace::Displacement {
-            corner: corner - glam::Vec3::new(SIDE * 0.5, 0.0, SIDE * 0.5),
-            edge_u: u,
-            edge_v: v,
-            tile: SIDE,
-            amplitude,
-            vertices_per_meter: vpm,
-            // La carte passe l'essentiel de sa dynamique sur les
-            // briques et garde les joints dans une bande étroite :
-            // resserrer creuse les joints sans un triangle de plus
-            // (voir la doc de `Displacement::range`).
-            range: (0.25, 1.0),
-            // Les faces d'un cube ne partagent pas leur normale : sans
-            // bande de couture, l'arête bâille sur toute l'amplitude
-            // (capture d'Anthony). La bande suit donc l'amplitude —
-            // remonter 20 cm en 3 cm ferait un mur vertical au bord,
-            // aussi laid que la fente qu'il remplace.
-            edge_fade: amplitude.max(0.03),
-            height: &height,
-        };
-        let s = crate::displace::displace(&cmd);
-        for t in s.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
-            let mut tri = Triangle::flat(
-                s.positions[i0],
-                s.positions[i1],
-                s.positions[i2],
-                [1.0; 3],
-                0.04,
-            )
-            .with_roughness(0.9);
-            tri.n0 = s.normals[i0].to_array();
-            tri.n1 = s.normals[i1].to_array();
-            tri.n2 = s.normals[i2].to_array();
-            tri.uv0 = s.uvs[i0];
-            tri.uv1 = s.uvs[i1];
-            tri.uv2 = s.uvs[i2];
-            tri.textured = base;
-            tri.normal_tex = normal;
-            tri.rough_tex = rough;
-            out.push(tri);
-        }
+    let cmd = crate::displace::BoxDisplacement {
+        center: glam::Vec3::new(0.0, SIDE * 0.5, 0.0),
+        half: glam::Vec3::splat(SIDE * 0.5),
+        tile: SIDE,
+        amplitude,
+        vertices_per_meter: vpm,
+        // La carte passe l'essentiel de sa dynamique sur les briques et
+        // garde les joints dans une bande étroite : resserrer creuse
+        // les joints sans un triangle de plus (voir `range`).
+        range: (0.25, 1.0),
+        // Le chanfrein : la direction de déplacement se plie sur cette
+        // largeur autour des arêtes. Assez large pour que le pli se
+        // voie doux, assez étroit pour ne pas manger la face.
+        bevel: (amplitude * 1.5).max(0.03),
+        height: &height,
+    };
+    let s = crate::displace::displace_box(&cmd);
+    let mut out = Vec::with_capacity(s.triangle_count());
+    for t in s.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        let mut tri = Triangle::flat(
+            s.positions[i0],
+            s.positions[i1],
+            s.positions[i2],
+            [1.0; 3],
+            0.04,
+        )
+        .with_roughness(0.9);
+        tri.n0 = s.normals[i0].to_array();
+        tri.n1 = s.normals[i1].to_array();
+        tri.n2 = s.normals[i2].to_array();
+        tri.uv0 = s.uvs[i0];
+        tri.uv1 = s.uvs[i1];
+        tri.uv2 = s.uvs[i2];
+        tri.textured = base;
+        tri.normal_tex = normal;
+        tri.rough_tex = rough;
+        out.push(tri);
     }
     log::info!(
-        "banc displacement : cube de {SIDE} m, {} triangles \
-         ({vpm} sommets/m, creux {amplitude} m) — RAYON_DISPLACE_VPM / _AMP pour régler",
+        "banc displacement : cube de {SIDE} m clos, {} triangles          ({vpm} sommets/m, creux {amplitude} m) — RAYON_DISPLACE_VPM / _AMP pour régler",
         out.len()
     );
     crate::mesh::cluster_reorder(&mut out);

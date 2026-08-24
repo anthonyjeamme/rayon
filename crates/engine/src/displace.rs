@@ -147,6 +147,154 @@ pub struct Displacement<'a> {
     pub height: &'a HeightMap,
 }
 
+/// LE DISPLACEMENT D'UNE BOÎTE, cousu par construction.
+///
+/// Déplacer chaque face séparément le long de SA normale écarte les
+/// bords des faces voisines : l'arête bâille de toute l'amplitude.
+/// Coudre les bords (voir [`Displacement::edge_fade`]) referme le trou
+/// mais pose un cadre plat qui, en vue rasante, DEVIENT la silhouette
+/// — on perd exactement ce qu'on venait chercher.
+///
+/// La méthode standard (tessellation, Nanite Displacement, micro-meshes)
+/// tient en deux règles, appliquées ici :
+///
+/// 1. **On déplace le long de la normale PARTAGÉE**, pas de celle de la
+///    face : au voisinage d'une arête, la direction se fond vers la
+///    moyenne des deux faces (un chanfrein). Les deux côtés bougent
+///    alors ENSEMBLE, et la couture tient sans bande plate.
+/// 2. **La hauteur ne dépend pas des UV d'une face** mais de la
+///    POSITION : lecture TRIPLANAIRE, pondérée par la normale. Le même
+///    point de l'arête lit donc la même hauteur des deux côtés.
+///
+/// Les positions de base sont arrondies au centième de millimètre
+/// avant tout calcul : deux faces qui atteignent un point d'arête par
+/// des chemins flottants différents obtiennent quand même le MÊME
+/// point, donc le même déplacement. L'étanchéité ne repose pas sur un
+/// epsilon de comparaison, mais sur une entrée identique.
+pub struct BoxDisplacement<'a> {
+    pub center: Vec3,
+    /// Demi-dimensions de la boîte.
+    pub half: Vec3,
+    /// Taille en mètres d'une répétition de la carte.
+    pub tile: f32,
+    /// Profondeur du creux, en mètres.
+    pub amplitude: f32,
+    pub vertices_per_meter: f32,
+    pub range: (f32, f32),
+    /// Largeur du CHANFREIN, en mètres : la bande, autour des arêtes,
+    /// où la direction de déplacement passe de la normale d'une face à
+    /// la moyenne des deux. Ce n'est pas une couture (le relief y vit
+    /// pleinement), c'est un raccord de DIRECTION.
+    pub bevel: f32,
+    pub height: &'a HeightMap,
+}
+
+impl BoxDisplacement<'_> {
+    /// La normale PARTAGÉE en un point de la boîte : celle de la face
+    /// en plein milieu, la moyenne des deux sur une arête, et le
+    /// passage continu de l'une à l'autre dans le chanfrein.
+    pub fn shared_normal(&self, p: Vec3) -> Vec3 {
+        let b = self.bevel.max(1e-6);
+        let mut n = Vec3::ZERO;
+        for i in 0..3 {
+            let d = p[i].abs() - (self.half[i] - b);
+            if d > 0.0 {
+                let t = (d / b).clamp(0.0, 1.0);
+                // smoothstep : la direction ne casse pas à l'entrée du
+                // chanfrein, donc la surface non plus.
+                n[i] = p[i].signum() * t * t * (3.0 - 2.0 * t);
+            }
+        }
+        n.normalize_or(Vec3::Y)
+    }
+
+    /// La hauteur en un point, lue en TRIPLANAIRE : trois projections
+    /// planes mélangées au carré de la normale. Fonction de la seule
+    /// position — c'est ce qui rend les arêtes cohérentes.
+    pub fn height_at(&self, p: Vec3, n: Vec3) -> f32 {
+        let w = Vec3::new(n.x * n.x, n.y * n.y, n.z * n.z);
+        let sum = (w.x + w.y + w.z).max(1e-6);
+        let t = self.tile.max(1e-6);
+        let sample = |u: f32, v: f32| self.height.sample(u / t, v / t);
+        let h = (w.x * sample(p.z, p.y) + w.y * sample(p.x, p.z) + w.z * sample(p.x, p.y))
+            / sum;
+        remap(h, self.range)
+    }
+}
+
+/// Fabrique la boîte déplacée (voir [`BoxDisplacement`]).
+pub fn displace_box(cmd: &BoxDisplacement) -> DisplacedSurface {
+    // Le centième de millimètre : sous la précision de tout ce qu'on
+    // rend, et bien au-dessus du bruit flottant des deux chemins.
+    let snap = |v: Vec3| -> Vec3 {
+        Vec3::new(
+            (v.x * 1e5).round() / 1e5,
+            (v.y * 1e5).round() / 1e5,
+            (v.z * 1e5).round() / 1e5,
+        )
+    };
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut uvs: Vec<[f32; 2]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    // Les six faces : l'axe de la normale, son signe, et les deux axes
+    // tangents pris dans l'ordre qui fait sortir u × v (sinon le relief
+    // se creuse à l'envers — le dessus du banc a montré ce qu'un
+    // produit vectoriel retourné donne : les joints en relief et les
+    // briques en creux).
+    const FACES: [(usize, f32, usize, usize); 6] = [
+        (0, 1.0, 2, 1),  // +X : u = −Z, v = +Y
+        (0, -1.0, 2, 1), // −X
+        (1, 1.0, 2, 0),  // +Y : u = +Z, v = +X
+        (1, -1.0, 2, 0), // −Y
+        (2, 1.0, 0, 1),  // +Z : u = +X, v = +Y
+        (2, -1.0, 0, 1), // −Z
+    ];
+    for (axis, sign, ua, va) in FACES {
+        let span_u = cmd.half[ua] * 2.0;
+        let span_v = cmd.half[va] * 2.0;
+        let cols = ((span_u * cmd.vertices_per_meter).round() as u32).max(1);
+        let rows = ((span_v * cmd.vertices_per_meter).round() as u32).max(1);
+        let (nu, nv) = (cols + 1, rows + 1);
+        let base = positions.len() as u32;
+        for j in 0..nv {
+            for i in 0..nu {
+                let fu = i as f32 / cols as f32;
+                let fv = j as f32 / rows as f32;
+                let mut p = Vec3::ZERO;
+                p[axis] = sign * cmd.half[axis];
+                // Le sens de u suit le signe de la face : sans ça, une
+                // face sur deux serait retournée (triangles à l'envers).
+                p[ua] = (fu * 2.0 - 1.0) * cmd.half[ua] * sign;
+                p[va] = (fv * 2.0 - 1.0) * cmd.half[va];
+                let p = snap(p);
+                let n = cmd.shared_normal(p);
+                let h = cmd.height_at(p, n);
+                positions.push(cmd.center + p + n * ((h - 1.0) * cmd.amplitude));
+                // Les UV restent PLANAIRES par face : le motif se coupe
+                // donc à l'arête, comme au coin d'un vrai mur. C'est la
+                // géométrie qu'on vient de rendre continue, pas le
+                // dessin — le faire traverser demanderait un shading
+                // triplanaire, côté shader.
+                uvs.push([p[ua] / cmd.tile, p[va] / cmd.tile]);
+            }
+        }
+        for j in 0..rows {
+            for i in 0..cols {
+                let a = base + j * nu + i;
+                let (b, c, d) = (a + 1, a + nu + 1, a + nu);
+                indices.extend_from_slice(&[a, b, c, a, c, d]);
+            }
+        }
+    }
+    let normals = accumulate_normals(&positions, &indices, Vec3::Y);
+    DisplacedSurface {
+        positions,
+        normals,
+        uvs,
+        indices,
+    }
+}
+
 /// Une surface déplacée : des sommets et les triangles qui les relient.
 pub struct DisplacedSurface {
     pub positions: Vec<Vec3>,
@@ -963,5 +1111,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// L'ÉTANCHÉITÉ, jugée sur le maillage lui-même : dans une boîte
+    /// fermée, CHAQUE arête est partagée par exactement deux triangles.
+    /// Une seule arête orpheline, c'est un trou — et c'est le seul
+    /// critère qui ne dépende d'aucune tolérance.
+    #[test]
+    fn la_boite_deplacee_est_close() {
+        let h = HeightMap::new(4, 4, vec![
+            0.0, 1.0, 0.2, 0.8,
+            0.9, 0.1, 1.0, 0.0,
+            0.3, 0.7, 0.0, 1.0,
+            1.0, 0.0, 0.6, 0.4,
+        ])
+        .unwrap();
+        let cmd = BoxDisplacement {
+            center: Vec3::new(3.0, -1.0, 2.0),
+            half: Vec3::splat(1.0),
+            tile: 1.0,
+            amplitude: 0.3,
+            vertices_per_meter: 8.0,
+            range: (0.0, 1.0),
+            bevel: 0.15,
+            height: &h,
+        };
+        let s = displace_box(&cmd);
+        // Les arêtes, par POSITION (deux faces voisines ont des sommets
+        // distincts dans le tableau, mais au même endroit).
+        let key = |p: Vec3| -> [i64; 3] {
+            [
+                (p.x as f64 * 1e4).round() as i64,
+                (p.y as f64 * 1e4).round() as i64,
+                (p.z as f64 * 1e4).round() as i64,
+            ]
+        };
+        let mut edges: std::collections::HashMap<([i64; 3], [i64; 3]), u32> =
+            std::collections::HashMap::new();
+        for tri in s.indices.chunks_exact(3) {
+            for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+                let (ka, kb) = (
+                    key(s.positions[tri[a] as usize]),
+                    key(s.positions[tri[b] as usize]),
+                );
+                let e = if ka <= kb { (ka, kb) } else { (kb, ka) };
+                *edges.entry(e).or_insert(0) += 1;
+            }
+        }
+        let ouvertes = edges.values().filter(|&&n| n == 1).count();
+        assert_eq!(ouvertes, 0, "{ouvertes} arêtes ouvertes : la boîte fuit");
+        // Et le relief existe vraiment — sans quoi une boîte lisse
+        // passerait le test précédent les doigts dans le nez. On
+        // CREUSE, donc l'encombrement ne bouge pas : ce qu'il faut
+        // compter, ce sont les sommets rentrés sous la peau d'origine.
+        let creuses = s
+            .positions
+            .iter()
+            .filter(|p| {
+                let q = **p - cmd.center;
+                (0..3)
+                    .map(|i| q[i].abs() / cmd.half[i])
+                    .fold(0.0f32, f32::max)
+                    < 1.0 - 1e-3
+            })
+            .count();
+        assert!(
+            creuses > s.positions.len() / 10,
+            "presque rien n'est creusé : {creuses} sommets sur {}",
+            s.positions.len()
+        );
+    }
+
+    /// La normale PARTAGÉE : celle de la face au milieu, la bissectrice
+    /// sur l'arête. C'est elle qui fait tenir la couture.
+    #[test]
+    fn la_normale_partagee_se_plie_sur_l_arete() {
+        let h = HeightMap::flat();
+        let cmd = BoxDisplacement {
+            center: Vec3::ZERO,
+            half: Vec3::splat(1.0),
+            tile: 1.0,
+            amplitude: 0.1,
+            vertices_per_meter: 4.0,
+            range: (0.0, 1.0),
+            bevel: 0.2,
+            height: &h,
+        };
+        // Plein milieu du dessus : la normale de la face.
+        let n = cmd.shared_normal(Vec3::new(0.0, 1.0, 0.0));
+        assert!((n - Vec3::Y).length() < 1e-5, "milieu de face : {n}");
+        // Sur l'arête dessus/avant : la bissectrice des deux.
+        let n = cmd.shared_normal(Vec3::new(0.0, 1.0, 1.0));
+        let attendu = (Vec3::Y + Vec3::Z).normalize();
+        assert!((n - attendu).length() < 1e-5, "arête : {n} au lieu de {attendu}");
     }
 }
