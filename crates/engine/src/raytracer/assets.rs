@@ -1097,6 +1097,11 @@ fn displacement_bench(
             // resserrer creuse les joints sans un triangle de plus
             // (voir la doc de `Displacement::range`).
             range: (0.25, 1.0),
+            // Les faces d'un cube ne partagent pas leur normale : sans
+            // bande de couture, l'arête supérieure bâillait sur toute
+            // l'amplitude (capture d'Anthony). Trois centimètres
+            // suffisent à refermer, et le relief reprend juste après.
+            edge_fade: 0.03,
             height: &height,
         };
         let s = crate::displace::displace(&cmd);

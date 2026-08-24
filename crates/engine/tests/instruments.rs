@@ -2409,4 +2409,13 @@ fn dump_displace() {
         c + glam::Vec3::new(1.0, 1.0, 1.0),
         true,
     );
+    // 4. L'ARÊTE SUPÉRIEURE en plongée — LE cas d'Anthony : le dessus
+    // se creuse vers le bas, la face sud vers le nord, et sans couture
+    // l'angle bâillait sur toute l'amplitude.
+    shoot(
+        "displace-arete-haute",
+        c + glam::Vec3::new(0.0, 3.4, 3.0),
+        c + glam::Vec3::new(0.0, 2.0, 0.6),
+        false,
+    );
 }

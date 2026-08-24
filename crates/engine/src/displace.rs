@@ -128,6 +128,22 @@ pub struct Displacement<'a> {
     /// qu'une fine bande sombre. Resserrer la plage sur cette bande
     /// creuse franchement les joints sans un triangle de plus.
     pub range: (f32, f32),
+    /// Largeur, en mètres, de la BANDE DE COUTURE au bord du quad : le
+    /// relief y revient progressivement à la surface d'origine, et le
+    /// bord lui-même n'est pas déplacé du tout.
+    ///
+    /// C'est ce qui referme les fentes entre deux quads voisins qui ne
+    /// partagent pas la même normale — les faces d'un cube, par
+    /// exemple : chacune se creuse le long de SA normale, si bien que
+    /// leurs bords s'écartent et laissent voir l'intérieur (une fente
+    /// noire de l'épaisseur de l'amplitude, vue à l'écran sur l'arête
+    /// supérieure du banc). Avec la bande, les deux bords retombent
+    /// EXACTEMENT sur l'arête géométrique commune : la couture est
+    /// étanche par construction, pas par epsilon.
+    ///
+    /// 0 = pas de couture (une surface isolée, ou déjà bordée par un
+    /// voisin de même normale).
+    pub edge_fade: f32,
     pub height: &'a HeightMap,
 }
 
@@ -189,7 +205,23 @@ impl<'a> Surface<'a> {
     /// Hauteur normalisée en (fu, fv) : 1 = la surface d'origine.
     fn height(&self, fu: f32, fv: f32) -> f32 {
         let uv = self.uv(fu, fv);
-        remap(self.cmd.height.sample(uv[0], uv[1]), self.cmd.range)
+        let h = remap(self.cmd.height.sample(uv[0], uv[1]), self.cmd.range);
+        // La BANDE DE COUTURE : le relief se retire au bord du quad,
+        // jusqu'à 1 (surface d'origine) sur le bord même — voir
+        // `Displacement::edge_fade`.
+        let band = self.cmd.edge_fade;
+        if band <= 0.0 {
+            return h;
+        }
+        // La distance au bord LE PLUS PROCHE, en mètres.
+        let du = (fu * self.span_u).min((1.0 - fu) * self.span_u);
+        let dv = (fv * self.span_v).min((1.0 - fv) * self.span_v);
+        let d = du.min(dv);
+        // smoothstep : la pente est nulle des deux côtés, donc la
+        // normale ne casse pas à l'entrée de la bande.
+        let t = (d / band).clamp(0.0, 1.0);
+        let w = t * t * (3.0 - 2.0 * t);
+        1.0 + (h - 1.0) * w
     }
 
     fn position(&self, fu: f32, fv: f32, h: f32) -> Vec3 {
@@ -557,6 +589,7 @@ mod tests {
             amplitude: 0.1,
             vertices_per_meter: 4.0,
             range: (0.0, 1.0),
+            edge_fade: 0.0,
             height,
         }
     }
@@ -715,6 +748,7 @@ mod tests {
             amplitude: 0.06,
             vertices_per_meter: 40.0,
             range: (0.0, 1.0),
+            edge_fade: 0.0,
             height,
         }
     }
@@ -868,5 +902,66 @@ mod tests {
         assert!((h.sample(0.75, 0.5) - 1.0).abs() < 1e-5);
         // Pile entre les deux : la moyenne.
         assert!((h.sample(0.5, 0.5) - 0.5).abs() < 1e-5);
+    }
+
+    /// L'ARÊTE D'UN CUBE NE DOIT PAS BÂILLER. Deux faces qui se
+    /// rejoignent à angle droit se creusent chacune le long de SA
+    /// normale : sans bande de couture, leurs bords s'écartent de
+    /// l'amplitude et laissent une fente ouverte (vue à l'écran sur le
+    /// banc, 2026-08-24). Avec la bande, les deux bords retombent sur
+    /// l'arête géométrique — au bit près, pas à epsilon près.
+    #[test]
+    fn deux_faces_perpendiculaires_partagent_leur_arete() {
+        // Une carte pleine de creux : le pire cas.
+        let h = HeightMap::new(4, 4, vec![
+            0.0, 1.0, 0.2, 0.8,
+            0.9, 0.1, 1.0, 0.0,
+            0.3, 0.7, 0.0, 1.0,
+            1.0, 0.0, 0.6, 0.4,
+        ])
+        .unwrap();
+        let make = |corner: Vec3, u: Vec3, v: Vec3, fade: f32| {
+            displace(&Displacement {
+                corner,
+                edge_u: u,
+                edge_v: v,
+                tile: 1.0,
+                amplitude: 0.2,
+                vertices_per_meter: 8.0,
+                range: (0.0, 1.0),
+                edge_fade: fade,
+                height: &h,
+            })
+        };
+        // Le dessus (normale +Y) et la face avant (normale +Z) du même
+        // cube unité : elles partagent l'arête y = 1, z = 1.
+        let arete = |s: &DisplacedSurface, sur: fn(&Vec3) -> bool| -> Vec<Vec3> {
+            let mut v: Vec<Vec3> = s.positions.iter().copied().filter(|p| sur(p)).collect();
+            v.sort_by(|a, b| a.x.total_cmp(&b.x));
+            v
+        };
+        for (fade, cousu) in [(0.0, false), (0.15, true)] {
+            let dessus = make(Vec3::new(0.0, 1.0, 0.0), Vec3::X, Vec3::Z, fade);
+            let avant = make(Vec3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y, fade);
+            // Les sommets du dessus au bord z = 1, ceux de l'avant au
+            // bord y = 1 : les mêmes points, si la couture tient.
+            let a = arete(&dessus, |p| p.z > 0.999);
+            let b = arete(&avant, |p| p.y > 0.999);
+            assert_eq!(a.len(), b.len(), "pas le même nombre de sommets sur l'arête");
+            assert!(!a.is_empty());
+            let ecart = a
+                .iter()
+                .zip(&b)
+                .map(|(p, q)| (*p - *q).length())
+                .fold(0.0f32, f32::max);
+            if cousu {
+                assert!(ecart == 0.0, "l'arête bâille encore de {ecart} m malgré la couture");
+            } else {
+                assert!(
+                    ecart > 0.05,
+                    "sans couture, l'arête devrait bâiller (écart {ecart} m) —                      le test ne prouverait rien sinon"
+                );
+            }
+        }
     }
 }
