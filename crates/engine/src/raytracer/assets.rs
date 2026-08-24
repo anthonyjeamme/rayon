@@ -541,6 +541,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     } else {
         let dag = crate::mesh::cluster_dag_cached(
             &building,
+            128,
             &format!("{root}../target/dag-cache/ruine.dag"),
         );
         let leaves = dag

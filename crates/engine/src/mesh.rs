@@ -271,11 +271,17 @@ fn centroid(t: &crate::raytracer::Triangle) -> [f32; 3] {
     std::array::from_fn(|k| (t.v0[k] + t.v1[k] + t.v2[k]) / 3.0)
 }
 
-/// Découpe une soupe en AMAS de ≤ 128 triangles (les tranches de
+/// Découpe une soupe en AMAS de ≤ `size` triangles (les tranches de
 /// `cluster_reorder`, rendues explicites) : l'unité de la hiérarchie.
-pub fn split_clusters(mut tris: Vec<crate::raytracer::Triangle>) -> Vec<Vec<crate::raytracer::Triangle>> {
+/// 128 pour la ruine ; un gros objet (le Bistro) prend des amas plus
+/// larges — chaque amas retenu coûte une instance TLAS, et le budget
+/// d'instances (16384) est plus serré que celui des triangles.
+pub fn split_clusters(
+    mut tris: Vec<crate::raytracer::Triangle>,
+    size: usize,
+) -> Vec<Vec<crate::raytracer::Triangle>> {
     cluster_reorder(&mut tris);
-    tris.chunks(128).map(|c| c.to_vec()).collect()
+    tris.chunks(size.max(1)).map(|c| c.to_vec()).collect()
 }
 
 /// DÉCIMATION par grille de sommets : chaque sommet est aimanté au
@@ -329,6 +335,29 @@ pub fn simplify_qem(
     simplify_qem_err(tris, target_tris).0
 }
 
+/// L'empreinte d'une arête par POSITIONS quantifiées (1e-4, comme la
+/// soudure de la simplification), indifférente au sens. C'est la clé
+/// de la carte des COUTURES d'un niveau du DAG : la même arête coupée
+/// en deux groupes donne la même empreinte des deux côtés — les
+/// coupes de `split_clusters` dupliquent les sommets au bit près.
+/// Une collision de hachage sur-verrouille (deux arêtes confondues
+/// passent pour partagées) : le sens sûr.
+pub(crate) fn cut_edge_hash(a: [f32; 3], b: [f32; 3]) -> u64 {
+    let quant = |v: [f32; 3]| -> [i64; 3] {
+        std::array::from_fn(|k| (v[k] as f64 / 1e-4).round() as i64)
+    };
+    let (qa, qb) = (quant(a), quant(b));
+    let (lo, hi) = if qa <= qb { (qa, qb) } else { (qb, qa) };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for v in lo.iter().chain(hi.iter()) {
+        for byte in v.to_le_bytes() {
+            h ^= byte as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
 /// Comme [`simplify_qem`], et rend en plus l'ERREUR GÉOMÉTRIQUE du
 /// résultat, en mètres : le pire écart ORTHOGONAL d'un effondrement
 /// aux plans d'origine — le coût quadrique NORMALISÉ par son poids
@@ -341,6 +370,27 @@ pub fn simplify_qem(
 pub fn simplify_qem_err(
     tris: &[crate::raytracer::Triangle],
     target_tris: usize,
+) -> (Vec<crate::raytracer::Triangle>, f32) {
+    simplify_qem_cut(tris, target_tris, None)
+}
+
+/// Comme [`simplify_qem_err`], avec la carte des COUTURES du niveau :
+/// `cuts` associe l'empreinte de chaque arête du niveau au groupe qui
+/// la possède (`u32::MAX` = partagée entre plusieurs groupes). Un bord
+/// ouvert de la soupe n'est alors verrouillé QUE s'il est une couture
+/// (l'autre moitié vit dans un autre groupe — anti-fissures) ; un bord
+/// que personne d'autre ne touche (lisière d'auvent, carton de
+/// feuille, bord du monde) reste LIBRE, tenu par une quadrique de
+/// CONTRAINTE perpendiculaire (Garland) : glisser le long d'un bord
+/// droit est gratuit, le rogner coûte son vrai écart. Sans ça, tout
+/// verrouiller gelait les scènes composites (le Bistro : 3 429 amas
+/// racines, 1,6 M de triangles incompressibles à 150 m) ; tout
+/// libérer sans contrainte éroderait les silhouettes à coût nul.
+/// `cuts = None` : la politique v2 (tout bord ouvert est verrou).
+pub(crate) fn simplify_qem_cut(
+    tris: &[crate::raytracer::Triangle],
+    target_tris: usize,
+    cuts: Option<&std::collections::HashMap<u64, u32>>,
 ) -> (Vec<crate::raytracer::Triangle>, f32) {
     use std::collections::HashMap;
     if tris.len() <= target_tris {
@@ -366,7 +416,9 @@ pub fn simplify_qem_err(
     let nv = pos.len();
     let mut q: Vec<[f64; 10]> = vec![[0.0; 10]; nv]; // sym 4×4 : xx xy xz xw yy yz yw zz zw ww
     let mut qw: Vec<f64> = vec![0.0; nv]; // le poids d'aire accumulé de chaque quadrique
-    let mut edge_faces: HashMap<(u32, u32), u32> = HashMap::new();
+    // Par arête : (nombre de faces, première face) — la face sert au
+    // plan de contrainte des bords libres.
+    let mut edge_faces: HashMap<(u32, u32), (u32, u32)> = HashMap::new();
     let mut alive: Vec<bool> = faces.iter().map(|f| f[0] != f[1] && f[1] != f[2] && f[0] != f[2]).collect();
     for (fi, f) in faces.iter().enumerate() {
         if !alive[fi] {
@@ -406,14 +458,62 @@ pub fn simplify_qem_err(
         }
         for (x, y) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
             let key = (x.min(y), x.max(y));
-            *edge_faces.entry(key).or_insert(0) += 1;
+            edge_faces.entry(key).or_insert((0, fi as u32)).0 += 1;
         }
     }
     let mut locked = vec![false; nv];
-    for (&(a, b), &count) in &edge_faces {
-        if count == 1 {
+    for (&(a, b), &(count, first_face)) in &edge_faces {
+        if count != 1 {
+            continue;
+        }
+        let (pa, pb) = (pos[a as usize], pos[b as usize]);
+        let is_cut = match cuts {
+            // Sans carte des coutures : la politique v2, tout bord
+            // ouvert est une couture potentielle — verrou.
+            None => true,
+            Some(map) => {
+                let f32p = |p: [f64; 3]| [p[0] as f32, p[1] as f32, p[2] as f32];
+                map.get(&cut_edge_hash(f32p(pa), f32p(pb))) == Some(&u32::MAX)
+            }
+        };
+        if is_cut {
             locked[a as usize] = true;
             locked[b as usize] = true;
+            continue;
+        }
+        // Bord LIBRE : la quadrique du plan qui CONTIENT l'arête et la
+        // normale de sa face — glisser le long d'un bord droit reste
+        // gratuit, le rogner coûte l'écart vrai. Poids |e|² : l'échelle
+        // d'une aire, comparable aux quadriques de faces.
+        let f = faces[first_face as usize];
+        let n = cross3(
+            sub3(pos[f[1] as usize], pos[f[0] as usize]),
+            sub3(pos[f[2] as usize], pos[f[0] as usize]),
+        );
+        let nl = dot3(n, n).sqrt();
+        if nl < 1e-12 {
+            continue;
+        }
+        let e = sub3(pb, pa);
+        let m = cross3(e, [n[0] / nl, n[1] / nl, n[2] / nl]);
+        let ml = dot3(m, m).sqrt();
+        if ml < 1e-12 {
+            continue;
+        }
+        let m = [m[0] / ml, m[1] / ml, m[2] / ml];
+        let p = [m[0], m[1], m[2], -dot3(m, pa)];
+        let k = [
+            p[0] * p[0], p[0] * p[1], p[0] * p[2], p[0] * p[3],
+            p[1] * p[1], p[1] * p[2], p[1] * p[3],
+            p[2] * p[2], p[2] * p[3],
+            p[3] * p[3],
+        ];
+        let w = dot3(e, e);
+        for vi in [a, b] {
+            for (qi, ki) in q[vi as usize].iter_mut().zip(k.iter()) {
+                *qi += ki * w;
+            }
+            qw[vi as usize] += w;
         }
     }
     // --- L'erreur d'un point contre une quadrique. -----------------------
@@ -661,7 +761,10 @@ pub struct ClusterDag {
 /// groupe ; et l'erreur d'un groupe majorant STRICTEMENT celles de ses
 /// enfants, un côté ne saute un niveau que si son voisin déjà grossier
 /// est lui-même sous le seuil.
-pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
+pub fn build_cluster_dag(
+    tris: &[crate::raytracer::Triangle],
+    cluster_size: usize,
+) -> ClusterDag {
     // La sphère d'un paquet de triangles : centre au barycentre des
     // sommets, rayon jusqu'au plus lointain.
     fn tri_sphere(tris: &[crate::raytracer::Triangle]) -> ([f32; 3], f32) {
@@ -685,7 +788,7 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
         }
         (c, r)
     }
-    let mut clusters: Vec<DagCluster> = split_clusters(tris.to_vec())
+    let mut clusters: Vec<DagCluster> = split_clusters(tris.to_vec(), cluster_size)
         .into_iter()
         .map(|c| {
             let (center, radius) = tri_sphere(&c);
@@ -752,6 +855,26 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
                     .collect()
             })
             .collect();
+        // La carte des COUTURES du niveau : à qui appartient chaque
+        // arête ? u32::MAX = à plusieurs groupes — celles-là seulement
+        // sont des verrous ; un bord qu'aucun autre groupe ne touche
+        // reste simplifiable (voir simplify_qem_cut).
+        let mut edge_owner: std::collections::HashMap<u64, u32> =
+            std::collections::HashMap::new();
+        for (gi, g) in merged.iter().enumerate() {
+            for t in g {
+                for (a, b) in [(t.v0, t.v1), (t.v1, t.v2), (t.v2, t.v0)] {
+                    edge_owner
+                        .entry(cut_edge_hash(a, b))
+                        .and_modify(|o| {
+                            if *o != gi as u32 {
+                                *o = u32::MAX;
+                            }
+                        })
+                        .or_insert(gi as u32);
+                }
+            }
+        }
         let workers = std::thread::available_parallelism()
             .map(|n| n.get().saturating_sub(2))
             .unwrap_or(2)
@@ -772,7 +895,14 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
                                 if i >= merged.len() {
                                     break;
                                 }
-                                out.push((i, simplify_qem_err(&merged[i], merged[i].len() / 2)));
+                                out.push((
+                                    i,
+                                    simplify_qem_cut(
+                                        &merged[i],
+                                        merged[i].len() / 2,
+                                        Some(&edge_owner),
+                                    ),
+                                ));
                             }
                             out
                         })
@@ -789,13 +919,22 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
             }
         }
         let mut next = Vec::new();
+        let mut progress = false;
         for (gi, group) in groups.into_iter().enumerate() {
             let (simp, err) = simplified[gi].take().expect("groupe cuit");
             if simp.len() * 10 > merged[gi].len() * 9 {
-                // Les verrous de frontière bloquent tout : ce groupe est
-                // fini, ses amas restent des racines.
+                // Les verrous de frontière bloquent ce groupe — mais pas
+                // pour toujours : ses amas sont REMIS EN JEU au niveau
+                // suivant. La coupe médiane les mariera à d'autres
+                // voisins (souvent déjà grossiers) et des frontières
+                // ouvertes deviendront intérieures, donc déverrouillées.
+                // Les retirer définitivement (v2) gelait un objet
+                // composite au quart de sa hiérarchie : sur le Bistro,
+                // 3 712 racines et 1,7 M de triangles à 150 m.
+                next.extend(group);
                 continue;
             }
+            progress = true;
             let child_max = group
                 .iter()
                 .map(|&i| clusters[i].info.own_error)
@@ -834,7 +973,7 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
                 clusters[i].info.parent_center = gcenter;
                 clusters[i].info.parent_radius = gradius;
             }
-            for part in split_clusters(simp) {
+            for part in split_clusters(simp, cluster_size) {
                 next.push(clusters.len());
                 clusters.push(DagCluster {
                     tris: part,
@@ -849,7 +988,9 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
                 });
             }
         }
-        if next.is_empty() {
+        // Un tour sans AUCUN groupe réussi ne referait que les mêmes
+        // mariages : on s'arrête là, ce qui reste en jeu est racine.
+        if !progress || next.is_empty() {
             break;
         }
         current = next;
@@ -888,8 +1029,15 @@ pub fn dag_cut(dag: &ClusterDag, tau: f32) -> Vec<crate::raytracer::Triangle> {
 /// recuit. C'est aussi la première brique du STREAMING : les amas
 /// vivent sur disque dans un format qu'on sait relire morceau par
 /// morceau.
-pub fn cluster_dag_cached(tris: &[crate::raytracer::Triangle], path: &str) -> ClusterDag {
-    const MAGIC: u64 = 0x5241_5944_4147_0003; // « RAYDAG », version 3
+pub fn cluster_dag_cached(
+    tris: &[crate::raytracer::Triangle],
+    cluster_size: usize,
+    path: &str,
+) -> ClusterDag {
+    // Le petit numéro se bumpe aussi quand la POLITIQUE de cuisson
+    // change (remise en jeu des groupes calés, coutures libres, v5) :
+    // même soupe, même taille d'amas, mais un DAG différent.
+    const MAGIC: u64 = 0x5241_5944_4147_0005; // « RAYDAG », version 5
     let fnv = |bytes: &[u8]| -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &b in bytes {
@@ -898,7 +1046,10 @@ pub fn cluster_dag_cached(tris: &[crate::raytracer::Triangle], path: &str) -> Cl
         }
         h
     };
-    let soup_hash = fnv(bytemuck::cast_slice(tris));
+    // La taille d'amas fait partie du scellé : le même objet cuit en
+    // 128 et en 512 donne deux DAG différents — deux fichiers.
+    let soup_hash =
+        fnv(bytemuck::cast_slice(tris)) ^ (cluster_size as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
     // Relecture : magie + hachage assortis, sinon on recuit.
     if let Ok(bytes) = std::fs::read(path) {
         let dag: Option<ClusterDag> = (|| {
@@ -931,7 +1082,7 @@ pub fn cluster_dag_cached(tris: &[crate::raytracer::Triangle], path: &str) -> Cl
             return dag;
         }
     }
-    let dag = build_cluster_dag(tris);
+    let dag = build_cluster_dag(tris, cluster_size);
     let mut out: Vec<u8> = Vec::new();
     out.extend_from_slice(&MAGIC.to_le_bytes());
     out.extend_from_slice(&soup_hash.to_le_bytes());
@@ -1387,7 +1538,7 @@ mod qem_tests {
         use super::{build_cluster_dag, dag_cut};
         let n = 32; // 2048 triangles → 16 amas-feuilles
         let tris = plane(n);
-        let dag = build_cluster_dag(&tris);
+        let dag = build_cluster_dag(&tris, 128);
         assert!(dag.clusters.len() > 16, "hiérarchie sans étages");
         for c in &dag.clusters {
             assert!(
@@ -1447,8 +1598,8 @@ mod qem_tests {
         let path = format!("{dir}/test-roundtrip.dag");
         let _ = std::fs::remove_file(&path);
         let tris = plane(16);
-        let cuit = cluster_dag_cached(&tris, &path);
-        let relu = cluster_dag_cached(&tris, &path);
+        let cuit = cluster_dag_cached(&tris, 128, &path);
+        let relu = cluster_dag_cached(&tris, 128, &path);
         assert_eq!(cuit.clusters.len(), relu.clusters.len());
         for (a, b) in cuit.clusters.iter().zip(&relu.clusters) {
             assert_eq!(
@@ -1465,7 +1616,7 @@ mod qem_tests {
         // Une autre soupe ne doit PAS relire ce cache : elle recuit —
         // sa coupe fine (τ = 0) rend SA géométrie, pas celle du cache.
         let autres = plane(8);
-        let recuit = cluster_dag_cached(&autres, &path);
+        let recuit = cluster_dag_cached(&autres, 128, &path);
         assert_eq!(
             super::dag_cut(&recuit, 0.0).len(),
             autres.len(),
@@ -1483,7 +1634,7 @@ mod qem_tests {
         use super::{build_cluster_dag, cluster_selected};
         let n = 32;
         let tris = plane(n);
-        let dag = build_cluster_dag(&tris);
+        let dag = build_cluster_dag(&tris, 128);
         let area = |ts: &[Triangle]| -> f64 {
             ts.iter()
                 .map(|t| {

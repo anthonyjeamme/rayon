@@ -2154,3 +2154,114 @@ fn probe_coutures_lod() {
         );
     }
 }
+
+/// La SONDE BISTRO (CPU pur, aucun GPU — le viewer peut tourner) :
+/// cuit le DAG d'amas du Bistro et chiffre ce qui décide l'architecture
+/// Nanite v3. Les deux plafonds durs : le custom index du TLAS encode
+/// (base << 1) | 1 sur 24 bits — la somme des triangles de TOUS les
+/// amas doit tenir sous 2^23 ; et les instances TLAS plafonnent à
+/// 16384, prairie comprise (~9 000) — la coupe par œil ne doit pas en
+/// réclamer des milliers. La taille d'amas est le levier : deux fois
+/// plus gros = deux fois moins d'instances, même cumul de triangles.
+#[test]
+#[ignore]
+fn dump_bistro_dag() {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+    let path = format!("{root}bistro/bistro.gltf");
+    if !std::path::Path::new(&path).exists() {
+        eprintln!("bistro absent : {path}");
+        return;
+    }
+    // La géométrie seule : les images sont comptées puis jetées (les
+    // couches valent 0 → la soupe diffère de celle du viewer, ce cache
+    // ne lui servira PAS — c'est une mesure, pas une cuisson de prod).
+    let mut n_layers = 0u32;
+    let mut add = |_img: image::RgbaImage| -> f32 {
+        n_layers += 1;
+        0.0
+    };
+    let t0 = std::time::Instant::now();
+    let (tris, lights) =
+        engine::mesh::load_gltf_scene(&path, &mut add).expect("scène illisible");
+    println!(
+        "chargement : {} triangles ({} o pièce), {} lampes, {} images, {:.1} s",
+        tris.len(),
+        std::mem::size_of::<engine::raytracer::Triangle>(),
+        lights.len(),
+        n_layers,
+        t0.elapsed().as_secs_f32()
+    );
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for t in &tris {
+        for v in [t.v0, t.v1, t.v2] {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v[k]);
+                hi[k] = hi[k].max(v[k]);
+            }
+        }
+    }
+    println!(
+        "boîte locale : [{:.1} {:.1} {:.1}] → [{:.1} {:.1} {:.1}]",
+        lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
+    );
+
+    let size = 512usize;
+    let cache = format!("{root}../target/dag-cache/bistro-{size}.dag");
+    let t1 = std::time::Instant::now();
+    let dag = engine::mesh::cluster_dag_cached(&tris, size, &cache);
+    let cook = t1.elapsed().as_secs_f32();
+    let total: usize = dag.clusters.iter().map(|c| c.tris.len()).sum();
+    let leaves: usize = dag
+        .clusters
+        .iter()
+        .filter(|c| c.info.own_error == 0.0)
+        .map(|c| c.tris.len())
+        .sum();
+    let roots = dag
+        .clusters
+        .iter()
+        .filter(|c| c.info.parent_error.is_infinite())
+        .count();
+    let err_max = dag
+        .clusters
+        .iter()
+        .map(|c| c.info.own_error)
+        .fold(0.0f32, f32::max);
+    let cache_mo = std::fs::metadata(&cache).map(|m| m.len() >> 20).unwrap_or(0);
+    println!(
+        "DAG {size} : {} amas ({roots} racines), {total} tris cumulés \
+         ({leaves} aux feuilles), err ≤ {err_max:.3} m, {cook:.0} s, cache {cache_mo} Mo",
+        dag.clusters.len()
+    );
+    println!(
+        "plafond custom index (2^23) : {total} / {} — {}",
+        1usize << 23,
+        if total < 1 << 23 { "ça tient" } else { "DÉPASSÉ" }
+    );
+
+    // La coupe par œil depuis des postes représentatifs, aux budgets
+    // d'écran candidats. « dedans » = le pire cas instances.
+    let cx = (lo[0] + hi[0]) * 0.5;
+    let cz = (lo[2] + hi[2]) * 0.5;
+    let ground = lo[1];
+    let half = ((hi[0] - lo[0]).powi(2) + (hi[2] - lo[2]).powi(2)).sqrt() * 0.5;
+    let eyes: [(&str, [f32; 3]); 4] = [
+        ("dedans      ", [cx, ground + 1.7, cz]),
+        ("au bord     ", [hi[0], ground + 1.7, hi[2]]),
+        ("à 50 m      ", [cx + half + 50.0, ground + 8.0, cz]),
+        ("à 150 m     ", [cx + half + 150.0, ground + 15.0, cz]),
+    ];
+    for (name, eye) in eyes {
+        for budget in [0.002f32, 0.004] {
+            let (mut n, mut nt) = (0usize, 0usize);
+            for c in &dag.clusters {
+                if engine::mesh::cluster_selected(&c.info, eye, budget) {
+                    n += 1;
+                    nt += c.tris.len();
+                }
+            }
+            println!("œil {name} budget {budget:.3} : {n:6} amas, {nt:8} triangles");
+        }
+    }
+}
