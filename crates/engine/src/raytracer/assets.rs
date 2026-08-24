@@ -1066,7 +1066,10 @@ fn displacement_bench(
             .unwrap_or(default)
     };
     let vpm = env("RAYON_DISPLACE_VPM", 128.0);
-    let amplitude = env("RAYON_DISPLACE_AMP", 0.04);
+    // 20 cm de creux sur un cube de 2 m : cinq fois le relief d'un vrai
+    // mur de briques. C'est de l'EXAGÉRATION assumée — on est sur un
+    // banc, on veut voir l'algorithme travailler, pas décorer.
+    let amplitude = env("RAYON_DISPLACE_AMP", 0.2);
     // Un cube de 2 m, posé sur le sol : le côté d'un mur qu'on regarde
     // de près, et la taille d'un motif de briques qui se lit.
     const SIDE: f32 = 2.0;
@@ -1098,10 +1101,11 @@ fn displacement_bench(
             // (voir la doc de `Displacement::range`).
             range: (0.25, 1.0),
             // Les faces d'un cube ne partagent pas leur normale : sans
-            // bande de couture, l'arête supérieure bâillait sur toute
-            // l'amplitude (capture d'Anthony). Trois centimètres
-            // suffisent à refermer, et le relief reprend juste après.
-            edge_fade: 0.03,
+            // bande de couture, l'arête bâille sur toute l'amplitude
+            // (capture d'Anthony). La bande suit donc l'amplitude —
+            // remonter 20 cm en 3 cm ferait un mur vertical au bord,
+            // aussi laid que la fente qu'il remplace.
+            edge_fade: amplitude.max(0.03),
             height: &height,
         };
         let s = crate::displace::displace(&cmd);
