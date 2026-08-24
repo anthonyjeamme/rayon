@@ -210,17 +210,29 @@ pub(crate) fn building_transforms() -> Vec<glam::Mat4> {
     .collect()
 }
 
-/// Le niveau d'un bâtiment, par distance à son pied.
-pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
+/// Le budget d'ERREUR D'ÉCRAN du bâtiment, par mètre de distance :
+/// l'erreur géométrique tolérée (le déplacement max des sommets
+/// effondrés, en mètres) croît linéairement avec l'éloignement. À
+/// 1080p / 60° de champ, 1 px sous-tend ~1 mm/m : le facteur tolère
+/// ~2 px d'écart — calé à l'œil, comme les paliers qu'il remplace.
+const BUILDING_ERR_PER_M: f32 = 0.002;
+
+/// Le barreau d'un bâtiment : le plus GROSSIER dont l'erreur tient
+/// dans le budget d'écran à cette distance — plus des paliers écrits à
+/// la main, mais l'erreur MESURÉE de chaque coupe du DAG contre ce que
+/// l'œil peut voir. `errs` est croissante, `errs[0] = 0` : le plein
+/// gagne toujours de près.
+pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4, errs: &[f32]) -> usize {
     let p = m.w_axis;
     let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
-    if d < 20.0 {
-        0
-    } else if d < 45.0 {
-        1
-    } else {
-        2
+    let budget = d * BUILDING_ERR_PER_M;
+    let mut lod = 0;
+    for (k, &e) in errs.iter().enumerate() {
+        if e <= budget {
+            lod = k;
+        }
     }
+    lod
 }
 
 /// Le niveau d'un ARBRE, par distance à son pied. Les paliers sont plus
@@ -767,9 +779,9 @@ impl RayTracer {
         // la même mécanique que le terrain, sur un maillage quelconque.
         if !building_slots.is_empty() {
             for m in &self.building_instances {
-                // Chaque mur élit SON niveau — deux murs dans la même
+                // Chaque mur élit SON barreau — deux murs dans la même
                 // vue peuvent différer : c'est la mixité voulue.
-                let lod = building_lod_for(eye, m);
+                let lod = building_lod_for(eye, m, &self.building_cut_errors);
                 // `species_base` a fini sa course à static + espèces :
                 // la région du bâtiment commence après la flore.
                 let mut base = species_base + flora_total;

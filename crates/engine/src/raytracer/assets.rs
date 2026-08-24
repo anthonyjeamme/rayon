@@ -21,6 +21,9 @@ pub(crate) struct Assets {
     /// Le second matériau du sol, la TERRE — mélangée par pixel.
     pub(crate) dirt: BrickMaps,
     pub(crate) building_lods: Vec<Vec<Triangle>>,
+    /// L'erreur géométrique (m) de chaque barreau de l'échelle de
+    /// coupes du bâtiment — ce que la distance compare à son budget.
+    pub(crate) building_cut_errors: Vec<f32>,
     pub(crate) flora: Vec<Vec<Triangle>>,
     /// Les indices de flore admis en PRAIRIE (les brins, pas les
     /// nappes denses qui s'auto-ombrent en noir).
@@ -527,28 +530,52 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
-    // Le BÂTIMENT en trois NIVEAUX : le plein (amas de 128 par coupe
-    // médiane), puis deux décimations par grille de sommets (12 et
-    // 30 cm) — le pack n'en livre qu'un, on fabrique les autres.
-    // Chacun son BLAS ; la distance choisira, comme pour le terrain.
-    let building_lods: Vec<Vec<Triangle>> = if building.is_empty() {
-        Vec::new()
+    // Le BÂTIMENT passe à la HIÉRARCHIE D'AMAS (Nanite v2, deuxième
+    // étage) : le DAG hors ligne (groupes de ~4 amas → QEM de moitié,
+    // frontières verrouillées → re-découpe, niveau après niveau), puis
+    // une ÉCHELLE de coupes précuites — chaque coupe MÉLANGE les
+    // niveaux DANS l'objet : les pans plats lâchent leurs triangles
+    // pendant que les découpes fines gardent les leurs. Un BLAS par
+    // barreau ; la distance élit le sien via l'erreur d'écran
+    // (building_lod_for). Le barreau 0 (τ = 0) est la géométrie pleine.
+    let (building_lods, building_cut_errors): (Vec<Vec<Triangle>>, Vec<f32>) = if building
+        .is_empty()
+    {
+        (Vec::new(), Vec::new())
     } else {
-        let mut l0 = building;
-        crate::mesh::cluster_reorder(&mut l0);
-        // QEM à frontières verrouillées (Nanite v2, premier étage) :
-        // la silhouette survit là où la grille de sommets la rabotait.
-        let mut l1 = crate::mesh::simplify_qem(&l0, l0.len() / 4);
-        crate::mesh::cluster_reorder(&mut l1);
-        let mut l2 = crate::mesh::simplify_qem(&l0, l0.len() / 16);
-        crate::mesh::cluster_reorder(&mut l2);
+        let dag = crate::mesh::build_cluster_dag(&building);
+        // Les barreaux : τ = 0, puis cinq seuils en échelle géométrique
+        // entre la plus petite et la plus grande erreur de groupe.
+        let mut errs: Vec<f32> = dag
+            .clusters
+            .iter()
+            .map(|c| c.own_error)
+            .filter(|&e| e > 0.0)
+            .collect();
+        errs.sort_by(f32::total_cmp);
+        let mut taus = vec![0.0f32];
+        if let (Some(&lo), Some(&hi)) = (errs.first(), errs.last()) {
+            for k in 0..5 {
+                taus.push(lo * (hi / lo).powf(k as f32 / 4.0));
+            }
+        }
+        // Deux barreaux qui coupent pareil ne font qu'un.
+        let mut cuts: Vec<(Vec<Triangle>, f32)> = Vec::new();
+        for &tau in &taus {
+            let cut = crate::mesh::dag_cut(&dag, tau);
+            if cuts.last().is_none_or(|(prev, _)| prev.len() != cut.len()) {
+                cuts.push((cut, tau));
+            }
+        }
         log::info!(
-            "ruine industrielle en niveaux : {} / {} / {} triangles",
-            l0.len(),
-            l1.len(),
-            l2.len()
+            "ruine industrielle : DAG de {} amas, coupes {}",
+            dag.clusters.len(),
+            cuts.iter()
+                .map(|(c, tau)| format!("{} tris (τ {:.3} m)", c.len(), tau))
+                .collect::<Vec<_>>()
+                .join(" / ")
         );
-        vec![l0, l1, l2]
+        cuts.into_iter().unzip()
     };
 
 
@@ -861,6 +888,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         ground_disp,
         dirt,
         building_lods,
+        building_cut_errors,
         flora,
         prairie_variants,
         tree_lods,

@@ -439,7 +439,7 @@ impl RayTracer {
                 if !self.building_slots.is_empty() {
                     for m in &self.building_instances {
                         let rot = glam::Mat3::from_mat4(*m);
-                        let lod = building_lod_for(camera.eye, m);
+                        let lod = building_lod_for(camera.eye, m, &self.building_cut_errors);
                         let bake_building = |out: &mut Vec<Triangle>| {
                             for t in &self.building_slots[lod].tris {
                                 let mut w = *t;

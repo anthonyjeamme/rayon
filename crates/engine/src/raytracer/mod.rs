@@ -115,10 +115,14 @@ pub struct RayTracer {
     /// Les variantes de FLORE : maillage local + BLAS partagé chacune —
     /// instanciées par le TLAS dans chaque chunk résident.
     flora_slots: Vec<FloraGpu>,
-    /// Le BÂTIMENT en trois niveaux (plein, décimé 12 cm, décimé
-    /// 30 cm) — chaque instance élit son niveau par distance, chaque
-    /// frame. Vide si l'asset manque.
+    /// Le BÂTIMENT : l'échelle de coupes de sa hiérarchie d'amas
+    /// (Nanite v2), un BLAS par barreau — le barreau 0 est la géométrie
+    /// pleine. Chaque instance élit son barreau par l'erreur d'écran,
+    /// chaque frame. Vide si l'asset manque.
     building_slots: Vec<FloraGpu>,
+    /// L'erreur géométrique (m) de chaque barreau — le juge de
+    /// `building_lod_for`.
+    building_cut_errors: Vec<f32>,
     /// Les poses des murs (figées à la création).
     building_instances: Vec<glam::Mat4>,
     /// L'ARBRE en trois niveaux (plein, décimé 35 cm, décimé 90 cm) —
@@ -295,6 +299,7 @@ impl RayTracer {
             ground_disp,
             dirt,
             building_lods,
+            building_cut_errors,
             flora,
             prairie_variants,
             tree_lods,
@@ -427,8 +432,8 @@ impl RayTracer {
         let scene_instance =
             glam::Mat4::from_translation(Vec3::from(crate::world::SCENE_POS));
 
-        // Les trois niveaux du bâtiment, le même moule que la flore :
-        // maillage local + BLAS partagé.
+        // Les barreaux de l'échelle du bâtiment, le même moule que la
+        // flore : maillage local + BLAS partagé.
         let building_slots: Vec<FloraGpu> = building_lods
             .into_iter()
             .map(|tris| FloraGpu::upload(device, queue, "BLAS bâtiment", tris))
@@ -625,6 +630,7 @@ impl RayTracer {
             slots,
             flora_slots,
             building_slots,
+            building_cut_errors,
             building_instances,
             tree_slots,
             tree_instances: Vec::new(),

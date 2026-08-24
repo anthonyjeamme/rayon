@@ -1190,6 +1190,78 @@ fn dump_batiment() {
 
 #[test]
 #[ignore]
+fn dump_nanite() {
+    // La HIÉRARCHIE D'AMAS de la ruine, en situation : la rangée de
+    // murs vue de sorte que chaque instance élise un barreau différent
+    // (~23 à ~79 m → barreaux 2 à 5). Le rendu éclairé juge la
+    // silhouette ; la vue AMAS (une couleur par tranche de 128) montre
+    // la mixité des coupes — et, de près, les amas fins du barreau 0.
+    // `cargo test -p engine --test instruments --release -- dump_nanite --ignored --nocapture --test-threads=1`
+    let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    let shoot = |name: &str, cam: &Camera, view: Option<engine::raytracer::DebugView>| {
+        let pixels = engine::offscreen::render_to_rgba_configured(
+            &gpu,
+            OffscreenMode::RayTraced,
+            WIDTH,
+            HEIGHT,
+            cam,
+            TIME,
+            1,
+            engine::offscreen::OffscreenConfig {
+                debug_view: view,
+                average_frames: if view.is_some() { 1 } else { 48 },
+                ..Default::default()
+            },
+        )
+        .expect("rendu nanite");
+        image::RgbaImage::from_raw(WIDTH, HEIGHT, pixels)
+            .unwrap()
+            .save(dir.join(format!("{name}.png")))
+            .unwrap();
+    };
+    let rangee = Camera {
+        eye: glam::Vec3::new(0.0, 4.0, 25.0),
+        target: glam::Vec3::new(5.0, -1.0, -15.0),
+        ..Camera::default_orbit()
+    };
+    shoot("nanite-rangee", &rangee, None);
+    shoot(
+        "nanite-rangee-amas",
+        &rangee,
+        Some(engine::raytracer::DebugView::Clusters),
+    );
+    // Le MÊME mur (l'historique, pied vers (3, -6,5)) à quatre reculs :
+    // chaque cliché élit un barreau plus grossier — le juge, c'est que
+    // la ruine reste une ruine à sa taille d'écran naturelle.
+    for d in [15.0f32, 30.0, 60.0, 100.0] {
+        let cam = Camera {
+            eye: glam::Vec3::new(3.0, 3.0, -6.5 + d),
+            target: glam::Vec3::new(3.0, 1.5, -6.5),
+            ..Camera::default_orbit()
+        };
+        shoot(&format!("nanite-{}m", d as i32), &cam, None);
+        shoot(
+            &format!("nanite-{}m-amas", d as i32),
+            &cam,
+            Some(engine::raytracer::DebugView::Clusters),
+        );
+    }
+    // Le mur historique de près : le barreau 0, ses amas de 128.
+    shoot(
+        "nanite-pres-amas",
+        &Camera {
+            eye: glam::Vec3::new(0.6, 1.2, 2.5),
+            target: glam::Vec3::new(3.0, 1.0, -6.5),
+            ..Camera::default_orbit()
+        },
+        Some(engine::raytracer::DebugView::Clusters),
+    );
+}
+
+#[test]
+#[ignore]
 fn dump_ombre_chrono() {
     // Le CHRONO du régime temps réel sur la vue la plus chère : l'herbe
     // plein cadre, au ras du sol. 1 spp, ReSTIR complet + cache — le

@@ -238,9 +238,6 @@ pub fn load_gltf_by_material(
 /// « groupes » colore par tranche de 128 : sans cet ordre, elle
 /// montrerait l'ordre du fichier.
 pub fn cluster_reorder(tris: &mut [crate::raytracer::Triangle]) {
-    fn centroid(t: &crate::raytracer::Triangle) -> [f32; 3] {
-        std::array::from_fn(|k| (t.v0[k] + t.v1[k] + t.v2[k]) / 3.0)
-    }
     fn split(tris: &mut [crate::raytracer::Triangle]) {
         if tris.len() <= 128 {
             return;
@@ -268,6 +265,17 @@ pub fn cluster_reorder(tris: &mut [crate::raytracer::Triangle]) {
         split(right);
     }
     split(tris);
+}
+
+fn centroid(t: &crate::raytracer::Triangle) -> [f32; 3] {
+    std::array::from_fn(|k| (t.v0[k] + t.v1[k] + t.v2[k]) / 3.0)
+}
+
+/// Découpe une soupe en AMAS de ≤ 128 triangles (les tranches de
+/// `cluster_reorder`, rendues explicites) : l'unité de la hiérarchie.
+pub fn split_clusters(mut tris: Vec<crate::raytracer::Triangle>) -> Vec<Vec<crate::raytracer::Triangle>> {
+    cluster_reorder(&mut tris);
+    tris.chunks(128).map(|c| c.to_vec()).collect()
 }
 
 /// DÉCIMATION par grille de sommets : chaque sommet est aimanté au
@@ -318,9 +326,25 @@ pub fn simplify_qem(
     tris: &[crate::raytracer::Triangle],
     target_tris: usize,
 ) -> Vec<crate::raytracer::Triangle> {
+    simplify_qem_err(tris, target_tris).0
+}
+
+/// Comme [`simplify_qem`], et rend en plus l'ERREUR GÉOMÉTRIQUE du
+/// résultat, en mètres : le pire écart ORTHOGONAL d'un effondrement
+/// aux plans d'origine — le coût quadrique NORMALISÉ par son poids
+/// d'aire (√(coût/poids) = l'écart quadratique moyen aux plans
+/// accumulés). Le coût brut sous-estimait (la ruine en bouillie à
+/// 8 m), le déplacement du sommet surestimait (glisser LE LONG d'un
+/// mur plat comptait plein pot). C'est cette erreur qui ordonne la
+/// hiérarchie d'amas : un groupe ne remplace ses enfants que quand
+/// elle passe, projetée à l'écran, sous le seuil.
+pub fn simplify_qem_err(
+    tris: &[crate::raytracer::Triangle],
+    target_tris: usize,
+) -> (Vec<crate::raytracer::Triangle>, f32) {
     use std::collections::HashMap;
     if tris.len() <= target_tris {
-        return tris.to_vec();
+        return (tris.to_vec(), 0.0);
     }
     // --- Soudure des sommets par position quantifiée. --------------------
     let quant = |v: [f32; 3]| -> [i64; 3] {
@@ -341,6 +365,7 @@ pub fn simplify_qem(
     // --- Quadriques par sommet + arêtes de frontière. --------------------
     let nv = pos.len();
     let mut q: Vec<[f64; 10]> = vec![[0.0; 10]; nv]; // sym 4×4 : xx xy xz xw yy yz yw zz zw ww
+    let mut qw: Vec<f64> = vec![0.0; nv]; // le poids d'aire accumulé de chaque quadrique
     let mut edge_faces: HashMap<(u32, u32), u32> = HashMap::new();
     let mut alive: Vec<bool> = faces.iter().map(|f| f[0] != f[1] && f[1] != f[2] && f[0] != f[2]).collect();
     for (fi, f) in faces.iter().enumerate() {
@@ -377,6 +402,7 @@ pub fn simplify_qem(
             for (qi, ki) in q[vi as usize].iter_mut().zip(k.iter()) {
                 *qi += ki * w;
             }
+            qw[vi as usize] += w;
         }
         for (x, y) in [(f[0], f[1]), (f[1], f[2]), (f[2], f[0])] {
             let key = (x.min(y), x.max(y));
@@ -469,8 +495,9 @@ pub fn simplify_qem(
         }
         v
     };
+    let mut max_err = 0.0f64;
     while live_faces > target_tris {
-        let Some(Reverse(Cand(_, from, to, key))) = heap.pop() else {
+        let Some(Reverse(Cand(cost, from, to, key))) = heap.pop() else {
             break; // plus rien d'effondrable (tout est verrouillé)
         };
         let from = resolve(&mut redirect, from);
@@ -513,6 +540,9 @@ pub fn simplify_qem(
             continue;
         }
         // L'effondrement : from → to.
+        let weight = (qw[from as usize] + qw[to as usize]).max(1e-12);
+        max_err = max_err.max((cost.max(0.0) / weight).sqrt());
+        qw[to as usize] = weight;
         redirect[from as usize] = to;
         version[from as usize] += 1;
         version[to as usize] += 1;
@@ -568,7 +598,7 @@ pub fn simplify_qem(
         t.v2 = np(ids[2]);
         out.push(t);
     }
-    out
+    (out, max_err as f32)
 }
 
 fn sub3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -583,6 +613,137 @@ fn cross3(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 }
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Un amas de la hiérarchie : ses triangles, et ses deux erreurs — la
+/// sienne (celle du groupe qui l'a fabriqué en simplifiant ; 0 aux
+/// feuilles) et celle du groupe qui le REMPLACERA (∞ aux racines).
+/// La coupe à seuil τ affiche l'amas ssi `own_error ≤ τ < parent_error` :
+/// le long de toute chaîne feuille → racine ces intervalles pavent
+/// [0, ∞), donc chaque bout de surface est affiché exactement une fois.
+pub struct DagCluster {
+    pub tris: Vec<crate::raytracer::Triangle>,
+    pub own_error: f32,
+    pub parent_error: f32,
+}
+
+/// La HIÉRARCHIE D'AMAS de Nanite v2, construite hors ligne.
+pub struct ClusterDag {
+    pub clusters: Vec<DagCluster>,
+}
+
+/// Construit la hiérarchie : la soupe est découpée en amas-feuilles de
+/// 128 triangles, puis niveau après niveau des GROUPES de ~4 amas
+/// voisins sont fusionnés, simplifiés de moitié (QEM, frontières
+/// OUVERTES verrouillées) et re-découpés en amas. Tous les amas issus
+/// d'un même groupe partagent son erreur, et tous ses enfants le même
+/// `parent_error` : le groupe se remplace EN BLOC, jamais à moitié.
+///
+/// Pas de fissures, par construction : la frontière entre deux groupes
+/// est une arête ouverte de chacun, donc verrouillée — elle ne bouge
+/// pas tant que les deux côtés ne sont pas fusionnés dans un même
+/// groupe ; et l'erreur d'un groupe majorant STRICTEMENT celles de ses
+/// enfants, un côté ne saute un niveau que si son voisin déjà grossier
+/// est lui-même sous le seuil.
+pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
+    let mut clusters: Vec<DagCluster> = split_clusters(tris.to_vec())
+        .into_iter()
+        .map(|c| DagCluster { tris: c, own_error: 0.0, parent_error: f32::INFINITY })
+        .collect();
+    let mut current: Vec<usize> = (0..clusters.len()).collect();
+    // Les groupes de ~4 amas VOISINS : coupe médiane récursive sur les
+    // centres d'amas — le pendant de `cluster_reorder`, un cran plus haut.
+    fn group_quads(clusters: &[DagCluster], ids: &[usize]) -> Vec<Vec<usize>> {
+        fn center(c: &DagCluster) -> [f32; 3] {
+            let mut s = [0.0f32; 3];
+            for t in &c.tris {
+                let g = centroid(t);
+                for k in 0..3 {
+                    s[k] += g[k];
+                }
+            }
+            s.map(|v| v / c.tris.len().max(1) as f32)
+        }
+        let mut keyed: Vec<(usize, [f32; 3])> =
+            ids.iter().map(|&i| (i, center(&clusters[i]))).collect();
+        fn split(keyed: &mut [(usize, [f32; 3])], out: &mut Vec<Vec<usize>>) {
+            if keyed.len() <= 4 {
+                out.push(keyed.iter().map(|(i, _)| *i).collect());
+                return;
+            }
+            let mut lo = [f32::INFINITY; 3];
+            let mut hi = [f32::NEG_INFINITY; 3];
+            for (_, c) in keyed.iter() {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(c[k]);
+                    hi[k] = hi[k].max(c[k]);
+                }
+            }
+            let axis = (0..3)
+                .max_by(|&a, &b| (hi[a] - lo[a]).total_cmp(&(hi[b] - lo[b])))
+                .unwrap();
+            let mid = (keyed.len() / 2).next_multiple_of(4).min(keyed.len() - 1);
+            keyed.select_nth_unstable_by(mid, |a, b| a.1[axis].total_cmp(&b.1[axis]));
+            let (left, right) = keyed.split_at_mut(mid);
+            split(left, out);
+            split(right, out);
+        }
+        let mut out = Vec::new();
+        split(&mut keyed, &mut out);
+        out
+    }
+    for _ in 0..24 {
+        if current.len() <= 1 {
+            break;
+        }
+        let mut next = Vec::new();
+        for group in group_quads(&clusters, &current) {
+            let merged: Vec<crate::raytracer::Triangle> = group
+                .iter()
+                .flat_map(|&i| clusters[i].tris.iter().copied())
+                .collect();
+            let (simp, err) = simplify_qem_err(&merged, merged.len() / 2);
+            if simp.len() * 10 > merged.len() * 9 {
+                // Les verrous de frontière bloquent tout : ce groupe est
+                // fini, ses amas restent des racines.
+                continue;
+            }
+            let child_max = group
+                .iter()
+                .map(|&i| clusters[i].own_error)
+                .fold(0.0f32, f32::max);
+            // Strictement au-dessus des enfants : c'est l'inégalité qui
+            // interdit de sauter un niveau avant son voisin.
+            let gerr = child_max.max(err) + 1e-4;
+            for &i in &group {
+                clusters[i].parent_error = gerr;
+            }
+            for part in split_clusters(simp) {
+                next.push(clusters.len());
+                clusters.push(DagCluster { tris: part, own_error: gerr, parent_error: f32::INFINITY });
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        current = next;
+    }
+    ClusterDag { clusters }
+}
+
+/// La COUPE à seuil τ : les amas dont l'intervalle d'erreur contient τ,
+/// concaténés (déjà des tranches de ≤ 128 — la vue « groupes » les
+/// colore telles quelles). τ = 0 rend les feuilles (la géométrie
+/// d'origine), τ = ∞ les racines.
+pub fn dag_cut(dag: &ClusterDag, tau: f32) -> Vec<crate::raytracer::Triangle> {
+    // τ = ∞ doit rendre les racines : leur intervalle est [own, ∞),
+    // semi-ouvert — on borne τ juste en dessous.
+    let tau = tau.min(f32::MAX);
+    dag.clusters
+        .iter()
+        .filter(|c| c.own_error <= tau && tau < c.parent_error)
+        .flat_map(|c| c.tris.iter().copied())
+        .collect()
 }
 
 /// Les lampes ponctuelles du glTF (KHR_lights_punctual) réduites en
@@ -998,5 +1159,65 @@ mod qem_tests {
         let tris = plane(2);
         let out = simplify_qem(&tris, 100);
         assert_eq!(out.len(), tris.len());
+    }
+
+    /// L'invariant central de la hiérarchie : quelle que soit la coupe,
+    /// la surface est couverte EXACTEMENT une fois. Sur un plan à bord
+    /// verrouillé, l'aire est le juge parfait : un trou la fait baisser,
+    /// un recouvrement la fait monter.
+    #[test]
+    fn le_dag_couvre_le_plan_a_toutes_les_coupes() {
+        use super::{build_cluster_dag, dag_cut};
+        let n = 32; // 2048 triangles → 16 amas-feuilles
+        let tris = plane(n);
+        let dag = build_cluster_dag(&tris);
+        assert!(dag.clusters.len() > 16, "hiérarchie sans étages");
+        for c in &dag.clusters {
+            assert!(
+                c.own_error < c.parent_error,
+                "erreurs non croissantes : {} ≥ {}",
+                c.own_error,
+                c.parent_error
+            );
+        }
+        // La coupe fine, c'est la géométrie d'origine.
+        assert_eq!(dag_cut(&dag, 0.0).len(), tris.len());
+        let area = |ts: &[Triangle]| -> f64 {
+            ts.iter()
+                .map(|t| {
+                    let e1 = Vec3::from(t.v1) - Vec3::from(t.v0);
+                    let e2 = Vec3::from(t.v2) - Vec3::from(t.v0);
+                    e1.cross(e2).length() as f64 * 0.5
+                })
+                .sum()
+        };
+        let full = area(&tris);
+        // Toutes les frontières de la hiérarchie, et un τ entre chaque.
+        let mut taus: Vec<f32> = dag
+            .clusters
+            .iter()
+            .map(|c| c.own_error)
+            .chain([f32::INFINITY])
+            .collect();
+        taus.sort_by(f32::total_cmp);
+        taus.dedup();
+        for tau in taus {
+            let cut = dag_cut(&dag, tau);
+            assert!(!cut.is_empty(), "coupe vide à τ = {tau}");
+            let a = area(&cut);
+            assert!(
+                (a - full).abs() < full * 1e-3,
+                "aire {a} ≠ {full} à τ = {tau} ({} triangles)",
+                cut.len()
+            );
+        }
+        // Et la coupe grossière réduit vraiment.
+        let coarse = dag_cut(&dag, f32::INFINITY);
+        assert!(
+            coarse.len() * 2 < tris.len(),
+            "les racines ne simplifient rien : {} → {}",
+            tris.len(),
+            coarse.len()
+        );
     }
 }
