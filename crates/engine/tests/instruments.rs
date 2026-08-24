@@ -2357,8 +2357,9 @@ fn dump_displace() {
     let gpu = pollster::block_on(GpuContext::new(false)).expect("connexion GPU");
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/golden-failures");
     std::fs::create_dir_all(&dir).unwrap();
-    // Le cube : 2 m de côté, posé à (0, −1, −4) — voir scene_instance.
-    let c = glam::Vec3::new(0.0, -1.0, -4.0);
+    // Le village : posé à (0, −1, −14) — voir scene_instance. Sa place
+    // est à l'origine locale, la rue court le long de X.
+    let c = glam::Vec3::new(0.0, -1.0, -14.0);
     let shoot = |name: &str, eye: glam::Vec3, target: glam::Vec3, ms: bool| {
         let pixels = engine::offscreen::render_to_rgba_configured(
             &gpu,
