@@ -211,28 +211,29 @@ pub(crate) fn building_transforms() -> Vec<glam::Mat4> {
 }
 
 /// Le budget d'ERREUR D'ÉCRAN du bâtiment, par mètre de distance :
-/// l'erreur géométrique tolérée (le déplacement max des sommets
-/// effondrés, en mètres) croît linéairement avec l'éloignement. À
+/// l'erreur géométrique tolérée (l'écart orthogonal aux plans
+/// d'origine, en mètres) croît linéairement avec l'éloignement. À
 /// 1080p / 60° de champ, 1 px sous-tend ~1 mm/m : le facteur tolère
 /// ~2 px d'écart — calé à l'œil, comme les paliers qu'il remplace.
 const BUILDING_ERR_PER_M: f32 = 0.002;
 
-/// Le barreau d'un bâtiment : le plus GROSSIER dont l'erreur tient
-/// dans le budget d'écran à cette distance — plus des paliers écrits à
-/// la main, mais l'erreur MESURÉE de chaque coupe du DAG contre ce que
-/// l'œil peut voir. `errs` est croissante, `errs[0] = 0` : le plein
-/// gagne toujours de près.
-pub(crate) fn building_lod_for(eye: Vec3, m: &glam::Mat4, errs: &[f32]) -> usize {
-    let p = m.w_axis;
-    let d = ((eye.x - p.x).powi(2) + (eye.z - p.z).powi(2)).sqrt();
-    let budget = d * BUILDING_ERR_PER_M;
-    let mut lod = 0;
-    for (k, &e) in errs.iter().enumerate() {
-        if e <= budget {
-            lod = k;
-        }
-    }
-    lod
+/// La COUPE d'une instance de bâtiment : quels amas de la hiérarchie
+/// cet œil dessine. L'œil est ramené en espace LOCAL de l'instance
+/// (pose sans échelle) et chaque amas juge son quotient erreur /
+/// distance contre le budget — un mur est fin du côté du joueur et
+/// grossier de l'autre, en même temps. Voie matérielle et oracle
+/// logiciel appellent la MÊME fonction : la sélection fait partie du
+/// contrat qu'ils se doivent.
+pub(crate) fn building_selection(
+    eye: Vec3,
+    m: &glam::Mat4,
+    infos: &[crate::mesh::ClusterInfo],
+) -> Vec<bool> {
+    let eye_local = m.inverse().transform_point3(eye).to_array();
+    infos
+        .iter()
+        .map(|info| crate::mesh::cluster_selected(info, eye_local, BUILDING_ERR_PER_M))
+        .collect()
 }
 
 /// Le niveau d'un ARBRE, par distance à son pied. Les paliers sont plus
@@ -775,28 +776,25 @@ impl RayTracer {
         let tree_slots = &self.tree_slots;
         let tlas = &mut self.tlas;
         let mut idx = self.tlas_flora_end;
-        // Le BÂTIMENT : une instance, le niveau que la distance élit —
-        // la même mécanique que le terrain, sur un maillage quelconque.
+        // Le BÂTIMENT : une instance TLAS par AMAS retenu — la coupe
+        // par œil de la hiérarchie, et chaque mur a la sienne.
         if !building_slots.is_empty() {
             for m in &self.building_instances {
-                // Chaque mur élit SON barreau — deux murs dans la même
-                // vue peuvent différer : c'est la mixité voulue.
-                let lod = building_lod_for(eye, m, &self.building_cut_errors);
+                let selected = building_selection(eye, m, &self.building_infos);
                 // `species_base` a fini sa course à static + espèces :
                 // la région du bâtiment commence après la flore.
                 let mut base = species_base + flora_total;
-                for f in building_slots.iter().take(lod) {
-                    base += f.tri_count;
-                }
-                let t = &building_slots[lod];
-                if t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
-                    tlas[idx] = Some(wgpu::TlasInstance::new(
-                        &t.blas,
-                        to_rows_4x3(m),
-                        ((base as u32) << 1) | 1,
-                        0xFF,
-                    ));
-                    idx += 1;
+                for (t, keep) in building_slots.iter().zip(&selected) {
+                    if *keep && t.tri_count > 0 && idx < MAX_TLAS_INSTANCES as usize - 4 {
+                        tlas[idx] = Some(wgpu::TlasInstance::new(
+                            &t.blas,
+                            to_rows_4x3(m),
+                            ((base as u32) << 1) | 1,
+                            0xFF,
+                        ));
+                        idx += 1;
+                    }
+                    base += t.tri_count;
                 }
             }
         }

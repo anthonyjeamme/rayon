@@ -615,16 +615,30 @@ fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-/// Un amas de la hiérarchie : ses triangles, et ses deux erreurs — la
-/// sienne (celle du groupe qui l'a fabriqué en simplifiant ; 0 aux
-/// feuilles) et celle du groupe qui le REMPLACERA (∞ aux racines).
-/// La coupe à seuil τ affiche l'amas ssi `own_error ≤ τ < parent_error` :
-/// le long de toute chaîne feuille → racine ces intervalles pavent
-/// [0, ∞), donc chaque bout de surface est affiché exactement une fois.
+/// Un amas de la hiérarchie : ses triangles, et sa fiche de sélection.
 pub struct DagCluster {
     pub tris: Vec<crate::raytracer::Triangle>,
+    pub info: ClusterInfo,
+}
+
+/// La fiche de SÉLECTION d'un amas — ce que la coupe consulte, sans
+/// les triangles. Deux erreurs : la sienne (celle du groupe qui l'a
+/// fabriqué en simplifiant ; 0 aux feuilles) et celle du groupe qui le
+/// REMPLACERA (∞ aux racines) — la coupe à seuil τ affiche l'amas ssi
+/// `own_error ≤ τ < parent_error` : le long de toute chaîne feuille →
+/// racine ces intervalles pavent [0, ∞), chaque bout de surface est
+/// affiché exactement une fois. Et deux SPHÈRES, celles des deux mêmes
+/// groupes, pour la coupe PAR ŒIL : la sphère parente ENGLOBE la
+/// sienne, donc l'erreur projetée (e / distance) croît strictement le
+/// long de toute chaîne — la coupe par œil garde le pavage exact.
+#[derive(Clone, Copy)]
+pub struct ClusterInfo {
     pub own_error: f32,
     pub parent_error: f32,
+    pub own_center: [f32; 3],
+    pub own_radius: f32,
+    pub parent_center: [f32; 3],
+    pub parent_radius: f32,
 }
 
 /// La HIÉRARCHIE D'AMAS de Nanite v2, construite hors ligne.
@@ -646,26 +660,52 @@ pub struct ClusterDag {
 /// enfants, un côté ne saute un niveau que si son voisin déjà grossier
 /// est lui-même sous le seuil.
 pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
+    // La sphère d'un paquet de triangles : centre au barycentre des
+    // sommets, rayon jusqu'au plus lointain.
+    fn tri_sphere(tris: &[crate::raytracer::Triangle]) -> ([f32; 3], f32) {
+        let mut c = [0.0f64; 3];
+        let mut n = 0.0f64;
+        for t in tris {
+            for v in [t.v0, t.v1, t.v2] {
+                for k in 0..3 {
+                    c[k] += v[k] as f64;
+                }
+                n += 1.0;
+            }
+        }
+        let c = c.map(|v| (v / n.max(1.0)) as f32);
+        let mut r = 0.0f32;
+        for t in tris {
+            for v in [t.v0, t.v1, t.v2] {
+                let d: f32 = (0..3).map(|k| (v[k] - c[k]).powi(2)).sum();
+                r = r.max(d.sqrt());
+            }
+        }
+        (c, r)
+    }
     let mut clusters: Vec<DagCluster> = split_clusters(tris.to_vec())
         .into_iter()
-        .map(|c| DagCluster { tris: c, own_error: 0.0, parent_error: f32::INFINITY })
+        .map(|c| {
+            let (center, radius) = tri_sphere(&c);
+            DagCluster {
+                tris: c,
+                info: ClusterInfo {
+                    own_error: 0.0,
+                    parent_error: f32::INFINITY,
+                    own_center: center,
+                    own_radius: radius,
+                    parent_center: [0.0; 3],
+                    parent_radius: 0.0,
+                },
+            }
+        })
         .collect();
     let mut current: Vec<usize> = (0..clusters.len()).collect();
     // Les groupes de ~4 amas VOISINS : coupe médiane récursive sur les
     // centres d'amas — le pendant de `cluster_reorder`, un cran plus haut.
     fn group_quads(clusters: &[DagCluster], ids: &[usize]) -> Vec<Vec<usize>> {
-        fn center(c: &DagCluster) -> [f32; 3] {
-            let mut s = [0.0f32; 3];
-            for t in &c.tris {
-                let g = centroid(t);
-                for k in 0..3 {
-                    s[k] += g[k];
-                }
-            }
-            s.map(|v| v / c.tris.len().max(1) as f32)
-        }
         let mut keyed: Vec<(usize, [f32; 3])> =
-            ids.iter().map(|&i| (i, center(&clusters[i]))).collect();
+            ids.iter().map(|&i| (i, clusters[i].info.own_center)).collect();
         fn split(keyed: &mut [(usize, [f32; 3])], out: &mut Vec<Vec<usize>>) {
             if keyed.len() <= 4 {
                 out.push(keyed.iter().map(|(i, _)| *i).collect());
@@ -710,17 +750,55 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
             }
             let child_max = group
                 .iter()
-                .map(|&i| clusters[i].own_error)
+                .map(|&i| clusters[i].info.own_error)
                 .fold(0.0f32, f32::max);
             // Strictement au-dessus des enfants : c'est l'inégalité qui
             // interdit de sauter un niveau avant son voisin.
             let gerr = child_max.max(err) + 1e-4;
+            // La sphère du groupe ENGLOBE les sphères propres de ses
+            // membres (donc, de proche en proche, toute la géométrie
+            // qu'il résume) — c'est elle qui garantit que l'erreur
+            // projetée croît le long des chaînes, quel que soit l'œil.
+            // Marge `err` : la simplification peut pousser un sommet
+            // hors de l'enveloppe.
+            let gcenter: [f32; 3] = {
+                let mut s = [0.0f64; 3];
+                for &i in &group {
+                    for k in 0..3 {
+                        s[k] += clusters[i].info.own_center[k] as f64;
+                    }
+                }
+                s.map(|v| (v / group.len() as f64) as f32)
+            };
+            let gradius = group
+                .iter()
+                .map(|&i| {
+                    let ci = clusters[i].info;
+                    let d: f32 = (0..3)
+                        .map(|k| (ci.own_center[k] - gcenter[k]).powi(2))
+                        .sum();
+                    d.sqrt() + ci.own_radius
+                })
+                .fold(0.0f32, f32::max)
+                + err;
             for &i in &group {
-                clusters[i].parent_error = gerr;
+                clusters[i].info.parent_error = gerr;
+                clusters[i].info.parent_center = gcenter;
+                clusters[i].info.parent_radius = gradius;
             }
             for part in split_clusters(simp) {
                 next.push(clusters.len());
-                clusters.push(DagCluster { tris: part, own_error: gerr, parent_error: f32::INFINITY });
+                clusters.push(DagCluster {
+                    tris: part,
+                    info: ClusterInfo {
+                        own_error: gerr,
+                        parent_error: f32::INFINITY,
+                        own_center: gcenter,
+                        own_radius: gradius,
+                        parent_center: [0.0; 3],
+                        parent_radius: 0.0,
+                    },
+                });
             }
         }
         if next.is_empty() {
@@ -741,9 +819,29 @@ pub fn dag_cut(dag: &ClusterDag, tau: f32) -> Vec<crate::raytracer::Triangle> {
     let tau = tau.min(f32::MAX);
     dag.clusters
         .iter()
-        .filter(|c| c.own_error <= tau && tau < c.parent_error)
+        .filter(|c| c.info.own_error <= tau && tau < c.info.parent_error)
         .flat_map(|c| c.tris.iter().copied())
         .collect()
+}
+
+/// La coupe PAR ŒIL : l'amas est-il affiché, vu d'ici (espace LOCAL de
+/// l'objet) ? `err_per_m` est l'erreur tolérée par mètre de distance
+/// (~1 mm/m ≈ 1 px à 1080p / 60°). Affiché ssi l'erreur projetée de
+/// son groupe (e / distance à sa sphère) tient dans le budget mais pas
+/// celle du groupe qui le remplacerait. Les deux côtés d'une frontière
+/// de groupe évaluent le MÊME quotient sur la MÊME fiche : la surface
+/// est pavée exactement, sans fissures ni doublons — et un grand objet
+/// est fin près de l'œil, grossier au loin, EN MÊME TEMPS.
+pub fn cluster_selected(info: &ClusterInfo, eye: [f32; 3], err_per_m: f32) -> bool {
+    let value = |center: [f32; 3], radius: f32, err: f32| -> f32 {
+        if err.is_infinite() {
+            return f32::INFINITY;
+        }
+        let d2: f32 = (0..3).map(|k| (eye[k] - center[k]).powi(2)).sum();
+        err / (d2.sqrt() - radius).max(0.01)
+    };
+    value(info.own_center, info.own_radius, info.own_error) <= err_per_m
+        && value(info.parent_center, info.parent_radius, info.parent_error) > err_per_m
 }
 
 /// Les lampes ponctuelles du glTF (KHR_lights_punctual) réduites en
@@ -1174,10 +1272,10 @@ mod qem_tests {
         assert!(dag.clusters.len() > 16, "hiérarchie sans étages");
         for c in &dag.clusters {
             assert!(
-                c.own_error < c.parent_error,
+                c.info.own_error < c.info.parent_error,
                 "erreurs non croissantes : {} ≥ {}",
-                c.own_error,
-                c.parent_error
+                c.info.own_error,
+                c.info.parent_error
             );
         }
         // La coupe fine, c'est la géométrie d'origine.
@@ -1196,7 +1294,7 @@ mod qem_tests {
         let mut taus: Vec<f32> = dag
             .clusters
             .iter()
-            .map(|c| c.own_error)
+            .map(|c| c.info.own_error)
             .chain([f32::INFINITY])
             .collect();
         taus.sort_by(f32::total_cmp);
@@ -1219,5 +1317,51 @@ mod qem_tests {
             tris.len(),
             coarse.len()
         );
+    }
+
+    /// La coupe PAR ŒIL garde le même pavage exact, quel que soit
+    /// l'œil : de tout près (tout fin), de très loin (tout grossier),
+    /// et surtout DE CÔTÉ — un bout du plan fin, l'autre grossier, et
+    /// l'aire toujours conservée aux frontières entre les deux.
+    #[test]
+    fn la_coupe_par_oeil_couvre_le_plan_de_partout() {
+        use super::{build_cluster_dag, cluster_selected};
+        let n = 32;
+        let tris = plane(n);
+        let dag = build_cluster_dag(&tris);
+        let area = |ts: &[Triangle]| -> f64 {
+            ts.iter()
+                .map(|t| {
+                    let e1 = Vec3::from(t.v1) - Vec3::from(t.v0);
+                    let e2 = Vec3::from(t.v2) - Vec3::from(t.v0);
+                    e1.cross(e2).length() as f64 * 0.5
+                })
+                .sum()
+        };
+        let full = area(&tris);
+        let eyes = [
+            [16.0f32, 2.0, 16.0],   // au-dessus du centre, tout près
+            [0.0, 1.0, 0.0],        // posé sur un coin
+            [-40.0, 8.0, 16.0],     // de côté : fin devant, gros derrière
+            [16.0, 400.0, 16.0],    // très loin : les racines
+            [200.0, 30.0, -100.0],  // loin en biais
+        ];
+        for eye in eyes {
+            for err_per_m in [0.0005f32, 0.002, 0.02] {
+                let cut: Vec<Triangle> = dag
+                    .clusters
+                    .iter()
+                    .filter(|c| cluster_selected(&c.info, eye, err_per_m))
+                    .flat_map(|c| c.tris.iter().copied())
+                    .collect();
+                assert!(!cut.is_empty(), "coupe vide, œil {eye:?}, {err_per_m}");
+                let a = area(&cut);
+                assert!(
+                    (a - full).abs() < full * 1e-3,
+                    "aire {a} ≠ {full}, œil {eye:?}, budget {err_per_m} ({} tris)",
+                    cut.len()
+                );
+            }
+        }
     }
 }

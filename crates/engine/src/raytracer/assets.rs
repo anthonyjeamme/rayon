@@ -20,10 +20,10 @@ pub(crate) struct Assets {
     pub(crate) ground_disp: crate::displace::HeightMap,
     /// Le second matériau du sol, la TERRE — mélangée par pixel.
     pub(crate) dirt: BrickMaps,
-    pub(crate) building_lods: Vec<Vec<Triangle>>,
-    /// L'erreur géométrique (m) de chaque barreau de l'échelle de
-    /// coupes du bâtiment — ce que la distance compare à son budget.
-    pub(crate) building_cut_errors: Vec<f32>,
+    /// La hiérarchie d'amas du bâtiment (Nanite) : un BLAS par amas,
+    /// la coupe se choisit par œil à chaque frame. Vide si l'asset
+    /// manque.
+    pub(crate) building_dag: crate::mesh::ClusterDag,
     pub(crate) flora: Vec<Vec<Triangle>>,
     /// Les indices de flore admis en PRAIRIE (les brins, pas les
     /// nappes denses qui s'auto-ombrent en noir).
@@ -530,52 +530,34 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
-    // Le BÂTIMENT passe à la HIÉRARCHIE D'AMAS (Nanite v2, deuxième
-    // étage) : le DAG hors ligne (groupes de ~4 amas → QEM de moitié,
-    // frontières verrouillées → re-découpe, niveau après niveau), puis
-    // une ÉCHELLE de coupes précuites — chaque coupe MÉLANGE les
-    // niveaux DANS l'objet : les pans plats lâchent leurs triangles
-    // pendant que les découpes fines gardent les leurs. Un BLAS par
-    // barreau ; la distance élit le sien via l'erreur d'écran
-    // (building_lod_for). Le barreau 0 (τ = 0) est la géométrie pleine.
-    let (building_lods, building_cut_errors): (Vec<Vec<Triangle>>, Vec<f32>) = if building
-        .is_empty()
-    {
-        (Vec::new(), Vec::new())
+    // Le BÂTIMENT vit dans sa HIÉRARCHIE D'AMAS (Nanite v2/v3) : le
+    // DAG hors ligne (groupes de ~4 amas → QEM de moitié, frontières
+    // verrouillées → re-découpe, niveau après niveau), et c'est TOUT —
+    // plus de niveaux précuits. Chaque amas aura son BLAS ; la coupe se
+    // choisit PAR ŒIL à chaque frame (mesh::cluster_selected) : un mur
+    // fin du côté du joueur, grossier de l'autre, en même temps.
+    let building_dag: crate::mesh::ClusterDag = if building.is_empty() {
+        crate::mesh::ClusterDag { clusters: Vec::new() }
     } else {
         let dag = crate::mesh::build_cluster_dag(&building);
-        // Les barreaux : τ = 0, puis cinq seuils en échelle géométrique
-        // entre la plus petite et la plus grande erreur de groupe.
-        let mut errs: Vec<f32> = dag
+        let leaves = dag
             .clusters
             .iter()
-            .map(|c| c.own_error)
-            .filter(|&e| e > 0.0)
-            .collect();
-        errs.sort_by(f32::total_cmp);
-        let mut taus = vec![0.0f32];
-        if let (Some(&lo), Some(&hi)) = (errs.first(), errs.last()) {
-            for k in 0..5 {
-                taus.push(lo * (hi / lo).powf(k as f32 / 4.0));
-            }
-        }
-        // Deux barreaux qui coupent pareil ne font qu'un.
-        let mut cuts: Vec<(Vec<Triangle>, f32)> = Vec::new();
-        for &tau in &taus {
-            let cut = crate::mesh::dag_cut(&dag, tau);
-            if cuts.last().is_none_or(|(prev, _)| prev.len() != cut.len()) {
-                cuts.push((cut, tau));
-            }
-        }
+            .filter(|c| c.info.own_error == 0.0)
+            .map(|c| c.tris.len())
+            .sum::<usize>();
+        let total = dag.clusters.iter().map(|c| c.tris.len()).sum::<usize>();
         log::info!(
-            "ruine industrielle : DAG de {} amas, coupes {}",
+            "ruine industrielle : DAG de {} amas, {} triangles cumulés ({} aux feuilles, erreurs ≤ {:.3} m)",
             dag.clusters.len(),
-            cuts.iter()
-                .map(|(c, tau)| format!("{} tris (τ {:.3} m)", c.len(), tau))
-                .collect::<Vec<_>>()
-                .join(" / ")
+            total,
+            leaves,
+            dag.clusters
+                .iter()
+                .map(|c| c.info.own_error)
+                .fold(0.0f32, f32::max)
         );
-        cuts.into_iter().unzip()
+        dag
     };
 
 
@@ -887,8 +869,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         ground,
         ground_disp,
         dirt,
-        building_lods,
-        building_cut_errors,
+        building_dag,
         flora,
         prairie_variants,
         tree_lods,

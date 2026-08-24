@@ -115,14 +115,14 @@ pub struct RayTracer {
     /// Les variantes de FLORE : maillage local + BLAS partagé chacune —
     /// instanciées par le TLAS dans chaque chunk résident.
     flora_slots: Vec<FloraGpu>,
-    /// Le BÂTIMENT : l'échelle de coupes de sa hiérarchie d'amas
-    /// (Nanite v2), un BLAS par barreau — le barreau 0 est la géométrie
-    /// pleine. Chaque instance élit son barreau par l'erreur d'écran,
-    /// chaque frame. Vide si l'asset manque.
+    /// Le BÂTIMENT : sa hiérarchie d'amas (Nanite), un BLAS PAR AMAS —
+    /// la coupe se choisit par œil et par instance à chaque frame
+    /// (mesh::cluster_selected), gratuite à changer puisque le TLAS
+    /// est refait de toute façon. Vide si l'asset manque.
     building_slots: Vec<FloraGpu>,
-    /// L'erreur géométrique (m) de chaque barreau — le juge de
-    /// `building_lod_for`.
-    building_cut_errors: Vec<f32>,
+    /// La fiche de sélection de chaque amas (erreurs + sphères), dans
+    /// l'ordre des slots.
+    building_infos: Vec<crate::mesh::ClusterInfo>,
     /// Les poses des murs (figées à la création).
     building_instances: Vec<glam::Mat4>,
     /// L'ARBRE en trois niveaux (plein, décimé 35 cm, décimé 90 cm) —
@@ -298,8 +298,7 @@ impl RayTracer {
             ground,
             ground_disp,
             dirt,
-            building_lods,
-            building_cut_errors,
+            building_dag,
             flora,
             prairie_variants,
             tree_lods,
@@ -432,11 +431,15 @@ impl RayTracer {
         let scene_instance =
             glam::Mat4::from_translation(Vec3::from(crate::world::SCENE_POS));
 
-        // Les barreaux de l'échelle du bâtiment, le même moule que la
-        // flore : maillage local + BLAS partagé.
-        let building_slots: Vec<FloraGpu> = building_lods
+        // Les amas du bâtiment, le même moule que la flore : maillage
+        // local + BLAS partagé — mais un BLAS par AMAS (≤ 128
+        // triangles), et la fiche de sélection gardée à côté.
+        let building_infos: Vec<crate::mesh::ClusterInfo> =
+            building_dag.clusters.iter().map(|c| c.info).collect();
+        let building_slots: Vec<FloraGpu> = building_dag
+            .clusters
             .into_iter()
-            .map(|tris| FloraGpu::upload(device, queue, "BLAS bâtiment", tris))
+            .map(|c| FloraGpu::upload(device, queue, "BLAS amas bâtiment", c.tris))
             .collect();
 
         // L'HORIZON : le terrain au-delà de la démo, en trois COQUILLES
@@ -630,7 +633,7 @@ impl RayTracer {
             slots,
             flora_slots,
             building_slots,
-            building_cut_errors,
+            building_infos,
             building_instances,
             tree_slots,
             tree_instances: Vec::new(),

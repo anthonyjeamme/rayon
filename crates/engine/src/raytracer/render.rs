@@ -6,7 +6,7 @@ use glam::Vec3;
 
 use crate::camera::Camera;
 
-use super::accel::{blas_entry, building_lod_for, terrain_lod_for, tree_lod_for, CharacterSlot};
+use super::accel::{blas_entry, building_selection, terrain_lod_for, tree_lod_for, CharacterSlot};
 use super::*;
 
 /// Miroir exact du `struct RtUniforms` de raytrace.wgsl (attention aux
@@ -433,23 +433,28 @@ impl RayTracer {
                 };
                 bake_flora(&mut current);
                 bake_flora(&mut prev);
-                // Les MURS, cuits chacun au niveau que la voie
-                // matérielle pose (même œil) — l'oracle juge aussi
-                // cette sélection, mur par mur.
+                // Les MURS, cuits chacun à la COUPE D'AMAS que la voie
+                // matérielle pose (même œil, même fonction) — l'oracle
+                // juge aussi cette sélection, mur par mur.
                 if !self.building_slots.is_empty() {
                     for m in &self.building_instances {
                         let rot = glam::Mat3::from_mat4(*m);
-                        let lod = building_lod_for(camera.eye, m, &self.building_cut_errors);
+                        let selected = building_selection(camera.eye, m, &self.building_infos);
                         let bake_building = |out: &mut Vec<Triangle>| {
-                            for t in &self.building_slots[lod].tris {
-                                let mut w = *t;
-                                w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
-                                w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
-                                w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
-                                w.n0 = (rot * Vec3::from(t.n0)).to_array();
-                                w.n1 = (rot * Vec3::from(t.n1)).to_array();
-                                w.n2 = (rot * Vec3::from(t.n2)).to_array();
-                                out.push(w);
+                            for (slot, keep) in self.building_slots.iter().zip(&selected) {
+                                if !*keep {
+                                    continue;
+                                }
+                                for t in &slot.tris {
+                                    let mut w = *t;
+                                    w.v0 = m.transform_point3(Vec3::from(t.v0)).to_array();
+                                    w.v1 = m.transform_point3(Vec3::from(t.v1)).to_array();
+                                    w.v2 = m.transform_point3(Vec3::from(t.v2)).to_array();
+                                    w.n0 = (rot * Vec3::from(t.n0)).to_array();
+                                    w.n1 = (rot * Vec3::from(t.n1)).to_array();
+                                    w.n2 = (rot * Vec3::from(t.n2)).to_array();
+                                    out.push(w);
+                                }
                             }
                         };
                         bake_building(&mut current);
