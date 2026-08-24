@@ -30,19 +30,33 @@ fn main() -> Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,engine=info"))
         .init();
 
-    // La SCÈNE INVITÉE : si le Bistro est sur le disque, le viewer
-    // l'active (RAYON_SCENE le pilote aussi à la main ; les tests, eux,
-    // ne posent jamais cette variable — leurs références n'en dépendent
-    // pas). Posé dans la clairière au nord des plaines (SCENE_POS).
-    if std::env::var("RAYON_SCENE").is_err() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // CE QU'ON OUVRE. Trois mondes, un par lancement — le défaut est le
+    // TERRAIN NU (la page blanche : ni pylônes, ni herbe, ni arbres, ni
+    // murs), et chacun des deux autres se demande par son option :
+    //   (rien)    le terrain seul
+    //   --demo    l'ancien monde de démo, celui des tests et des goldens
+    //   --bistro  le terrain nu + la scène invitée (assets/bistro)
+    // Les deux variables restent maîtresses si elles sont déjà posées
+    // (RAYON_WORLD, RAYON_SCENE) : les tests ne les posent jamais et
+    // gardent donc la démo, quoi que fasse le viewer.
+    if std::env::var("RAYON_WORLD").is_err() && !args.iter().any(|a| a == "--demo") {
+        std::env::set_var("RAYON_WORLD", "terrain");
+    }
+    if args.iter().any(|a| a == "--bistro") && std::env::var("RAYON_SCENE").is_err() {
         let bistro = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/bistro/bistro.gltf");
         if std::path::Path::new(bistro).exists() {
             std::env::set_var("RAYON_SCENE", "bistro");
-            log::info!("scène invitée : le Bistro (assets/bistro) — RAYON_SCENE= pour l'éteindre");
+        } else {
+            log::warn!("--bistro : {bistro} absent — le monde restera nu");
         }
     }
-
-    let args: Vec<String> = std::env::args().collect();
+    log::info!(
+        "monde : {} ; scène invitée : {}",
+        if engine::world::props_enabled() { "démo complète" } else { "terrain nu" },
+        std::env::var("RAYON_SCENE").unwrap_or_else(|_| "aucune".into())
+    );
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
         let (w, h) = args
             .get(pos + 1)

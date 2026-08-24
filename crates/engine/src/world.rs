@@ -56,6 +56,23 @@ pub const BUNKER_CHUNK: (i32, i32) = (7, 7);
 /// Le centre de la boîte (l'intérieur fait ~5,2 × 4 × 5,2 m).
 pub const BUNKER_CENTER: [f32; 3] = [90.0, 1.0, 90.0];
 
+/// Le monde porte-t-il son MOBILIER (pylônes, lanternes, bacs,
+/// reliques, herbe, arbres, murs ruinés, bunker) — ou seulement son
+/// TERRAIN ? `RAYON_WORLD=terrain` le vide ; toute autre valeur (et
+/// l'absence de variable) garde la démo complète.
+///
+/// Le défaut est la DÉMO, et c'est délibéré : les références des tests
+/// et les oracles cuisent ce monde-là, ils ne posent jamais la
+/// variable. C'est le VIEWER qui demande le terrain nu (Anthony
+/// repart de la page blanche pour reposer de meilleurs assets) — voir
+/// son option `--demo` pour retrouver l'ancien.
+pub fn props_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("RAYON_WORLD").map_or(true, |v| v.trim() != "terrain")
+    })
+}
+
 /// Un chunk généré : la matière et les lampes.
 pub struct Chunk {
     /// Géométrie solide HORS terrain (pylônes, bacs, reliques…), en
@@ -635,6 +652,35 @@ impl World {
         let mut solid = Vec::new();
         let mut lights = Vec::new();
         let (cube_verts, cube_idx) = crate::mesh::cube();
+
+        // LE MONDE NU (RAYON_WORLD=terrain) : le terrain, et rien
+        // d'autre — ni bunker, ni pylônes, ni bacs, ni flore, ni
+        // arbres. La page blanche sur laquelle reposer de meilleurs
+        // assets ; la démo complète reste le défaut (donc les tests).
+        if !props_enabled() {
+            let ring = cx.abs().max(cz.abs());
+            return Chunk {
+                solid,
+                lights,
+                flora: Vec::new(),
+                trees: Vec::new(),
+                terrain_lods: if ring > TERRAIN_RING {
+                    [Vec::new(), Vec::new(), Vec::new()]
+                } else {
+                    [
+                        terrain_patch(
+                            origin,
+                            CHUNK_SIZE,
+                            48,
+                            self.ground,
+                            Some(&self.ground_disp),
+                        ),
+                        terrain_patch(origin, CHUNK_SIZE, 12, self.ground, None),
+                        terrain_patch(origin, CHUNK_SIZE, 6, self.ground, None),
+                    ]
+                },
+            };
+        }
 
         // Le chunk du BUNKER : rien d'autre que la boîte close. Un cube
         // fermé (maillage étanche, sommets partagés) — pas six murs

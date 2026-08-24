@@ -191,6 +191,10 @@ pub(crate) struct TerrainLodGpu {
 /// pied recalé sur le terrain. Plusieurs exemplaires : chacun élit SON
 /// niveau de détail par sa propre distance, et la mixité se voit.
 pub(crate) fn building_transforms() -> Vec<glam::Mat4> {
+    // Monde nu : pas de murs (voir world::props_enabled).
+    if !crate::world::props_enabled() {
+        return Vec::new();
+    }
     [
         (3.0f32, -6.5f32, 0.35f32), // l'historique, face au spawn
         (-16.0, 9.0, 1.2),
@@ -260,6 +264,10 @@ pub(crate) fn tree_lod_for(eye: Vec3, m: &glam::Mat4) -> usize {
 /// les arbres des chunks : ni cimes enneigées, ni à-pics.
 pub(crate) fn far_tree_transforms() -> Vec<glam::Mat4> {
     let mut out = Vec::new();
+    // Monde nu : pas de forêt lointaine non plus.
+    if !crate::world::props_enabled() {
+        return out;
+    }
     let cell = 15.0f32;
     let n = 54i32; // ±810 m
     for tz in -n..n {
