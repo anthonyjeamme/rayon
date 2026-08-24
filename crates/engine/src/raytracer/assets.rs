@@ -115,8 +115,9 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // tableau descend à 1024² — 170 couches de 2048² ne tiennent pas
     // en VRAM à côté de la géométrie.
     let scene_path = std::env::var("RAYON_SCENE").ok().filter(|v| !v.is_empty());
-    // Le BANC de displacement ne charge qu'un matériau : il garde les
-    // 2048², c'est justement la finesse qu'on vient regarder.
+    // Le BANC de displacement ne charge que deux matériaux (la brique
+    // des murs, le contreplaqué des barrières) : il garde les 2048²,
+    // c'est justement la finesse qu'on vient regarder.
     let texture_dim: u32 = if scene_path.as_deref().is_some_and(|p| p != "displace") {
         1024
     } else {
@@ -1010,55 +1011,8 @@ fn displacement_bench(
     layers: &mut Vec<Vec<u8>>,
     texture_dim: u32,
 ) -> Vec<Triangle> {
-    let dir = format!("{root}textures/brick_wall_wgukbfj_8k");
-    let mut tex = |file: &str, gray: bool| -> f32 {
-        match image::open(format!("{dir}/Brick_Wall_wgukbfj_8K_{file}.jpg")) {
-            Ok(img) => {
-                let mut rgba = image::imageops::resize(
-                    &img.to_rgba8(),
-                    texture_dim,
-                    texture_dim,
-                    image::imageops::FilterType::Triangle,
-                );
-                if gray {
-                    // Le shader lit la rugosité dans le canal G, comme
-                    // pour les autres packs.
-                    for px in rgba.pixels_mut() {
-                        let g = px.0[1];
-                        px.0 = [g, g, g, 255];
-                    }
-                }
-                layers.push(rgba.into_raw());
-                layers.len() as f32
-            }
-            Err(err) => {
-                log::warn!("banc displacement : {file} illisible ({err})");
-                0.0
-            }
-        }
-    };
-    let base = tex("BaseColor", false);
-    let normal = tex("Normal", false);
-    let rough = tex("Roughness", true);
-    // La carte de HAUTEUR côté CPU : c'est elle qui déplace les
-    // sommets. Réduite à 2048² — au-delà, la grille ne suit plus (on
-    // n'a pas 8 192 sommets par côté) et la lecture coûte cher.
-    let height = match image::open(format!(
-        "{dir}/Brick_Wall_wgukbfj_8K_Displacement.jpg"
-    )) {
-        Ok(img) => crate::displace::HeightMap::from_image(
-            &image::DynamicImage::ImageLuma16(image::imageops::resize(
-                &img.to_luma16(),
-                2048,
-                2048,
-                image::imageops::FilterType::Triangle,
-            )),
-        ),
-        Err(err) => {
-            log::warn!("banc displacement : carte de hauteur illisible ({err})");
-            crate::displace::HeightMap::flat()
-        }
-    };
+    let brique = load_pack(root, "brick_wall_wgukbfj_8k", "Brick_Wall_wgukbfj_8K", layers, texture_dim);
+    let bois = load_pack(root, "plywood_vf1oairg_8k", "Plywood_vf1oairg_8K", layers, texture_dim);
     let env = |name: &str, default: f32| -> f32 {
         std::env::var(name)
             .ok()
@@ -1069,10 +1023,13 @@ fn displacement_bench(
     // descend, sinon les 8,4 M de triangles du custom index du TLAS
     // seraient dépassés bien avant la dixième maison.
     let vpm = env("RAYON_DISPLACE_VPM", 48.0);
-    // 20 cm de creux : cinq fois le relief d'un vrai mur de briques.
-    // C'est de l'EXAGÉRATION assumée — on est sur un banc, on veut voir
-    // l'algorithme travailler, pas décorer.
-    let amplitude = env("RAYON_DISPLACE_AMP", 0.2);
+    // 5 cm de creux. On était à 20 — cinq fois le relief d'un vrai mur,
+    // pour voir l'algorithme travailler. Ça se voyait : des joints
+    // devenus canyons, que le tracé ombrait honnêtement, en noir. Le
+    // relief crédible d'un mur de briques tient dans 3 à 5 cm ; le reste
+    // du détail, c'est la normal map qui le porte.
+    // RAYON_DISPLACE_AMP=0.2 rend l'exagération d'avant.
+    let amplitude = env("RAYON_DISPLACE_AMP", 0.05);
     // Les BÂTIMENTS : (centre au sol, demi-dimensions). Deux rangées le
     // long d'une rue, des hauteurs qui varient, quelques murets — de
     // quoi juger la charge ET voir comment les blocs se rencontrent.
@@ -1100,51 +1057,180 @@ fn displacement_bench(
     ];
     let mut out: Vec<Triangle> = Vec::new();
     for (x, z, w, d, h) in maisons {
-        let cmd = crate::displace::BoxDisplacement {
-            center: glam::Vec3::new(x, h * 0.5 - SINK, z),
-            half: glam::Vec3::new(w * 0.5, h * 0.5, d * 0.5),
-            // Une répétition tous les 2 m : la brique garde sa taille
-            // réelle quel que soit le bâtiment.
-            tile: 2.0,
-            amplitude,
-            vertices_per_meter: vpm,
-            // La carte passe l'essentiel de sa dynamique sur les
-            // briques et garde les joints dans une bande étroite :
-            // resserrer creuse les joints sans un triangle de plus.
-            range: (0.25, 1.0),
-            // Le chanfrein : la direction de déplacement se plie sur
-            // cette largeur autour des arêtes.
-            bevel: (amplitude * 1.5).max(0.03),
-            height: &height,
-        };
-        let s = crate::displace::displace_box(&cmd);
-        for t in s.indices.chunks_exact(3) {
-            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
-            let mut tri = Triangle::flat(
-                s.positions[i0],
-                s.positions[i1],
-                s.positions[i2],
-                [1.0; 3],
-                0.04,
-            )
-            .with_roughness(0.9);
-            tri.n0 = s.normals[i0].to_array();
-            tri.n1 = s.normals[i1].to_array();
-            tri.n2 = s.normals[i2].to_array();
-            tri.uv0 = s.uvs[i0];
-            tri.uv1 = s.uvs[i1];
-            tri.uv2 = s.uvs[i2];
-            tri.textured = base;
-            tri.normal_tex = normal;
-            tri.rough_tex = rough;
-            out.push(tri);
+        emit_box(
+            &mut out,
+            &crate::displace::BoxDisplacement {
+                center: glam::Vec3::new(x, h * 0.5 - SINK, z),
+                half: glam::Vec3::new(w * 0.5, h * 0.5, d * 0.5),
+                // Une répétition tous les 2 m : la brique garde sa taille
+                // réelle quel que soit le bâtiment.
+                tile: 2.0,
+                amplitude,
+                vertices_per_meter: vpm,
+                // La carte passe l'essentiel de sa dynamique sur les
+                // briques et garde les joints dans une bande étroite ;
+                // resserrer un peu les creuse sans un triangle de plus.
+                // Pas trop : à (0,25 – 1), les joints touchaient le fond
+                // sur toute leur largeur — un fossé à parois droites, pas
+                // un joint.
+                range: (0.12, 1.0),
+                // Le chanfrein : la direction de déplacement se plie sur
+                // cette largeur autour des arêtes.
+                bevel: (amplitude * 1.5).max(0.03),
+                height: &brique.height,
+            },
+            &brique,
+        );
+    }
+    let murs = out.len();
+    // LES BARRIÈRES, en contreplaqué : deux lisses et un poteau tous les
+    // deux mètres, de part et d'autre de la rue. Le bois est presque
+    // plat — 4 mm de relief, juste de quoi accrocher la lumière rasante.
+    const BOIS_AMP: f32 = 0.004;
+    let mut planche = |c: glam::Vec3, half: glam::Vec3| {
+        emit_box(
+            &mut out,
+            &crate::displace::BoxDisplacement {
+                center: c,
+                half,
+                tile: 1.5,
+                amplitude: BOIS_AMP,
+                vertices_per_meter: vpm,
+                range: (0.0, 1.0),
+                bevel: 0.01,
+                height: &bois.height,
+            },
+            &bois,
+        );
+    };
+    let mut sections = 0;
+    for cote in if env("RAYON_DISPLACE_FENCE", 1.0) > 0.5 {
+        [-1.0f32, 1.0].as_slice()
+    } else {
+        [].as_slice()
+    } {
+        let cote = *cote;
+        let x = 3.4 * cote;
+        // De z = −9 à z = +9, un module tous les 2 m.
+        for k in 0..9 {
+            let z = -9.0 + 2.0 * k as f32 + 1.0;
+            // Le poteau, enfoncé lui aussi (une barrière POSÉE flotte).
+            planche(
+                glam::Vec3::new(x, 0.55 - SINK, z - 1.0),
+                glam::Vec3::new(0.06, 0.55, 0.06),
+            );
+            // Les deux lisses, à hauteur de hanche et de main.
+            for y in [0.45f32, 0.92] {
+                planche(
+                    glam::Vec3::new(x, y, z),
+                    glam::Vec3::new(0.018, 0.09, 0.94),
+                );
+            }
+            sections += 1;
         }
     }
     log::info!(
-        "banc displacement : village de {} batiments, {} triangles          ({vpm} sommets/m, creux {amplitude} m, enfonces de {SINK} m) —          RAYON_DISPLACE_VPM / _AMP pour regler",
+        "banc displacement : village de {} batiments ({murs} triangles) + {sections} sections          de barriere ({} triangles) — {vpm} sommets/m, creux {amplitude} m,          enfonces de {SINK} m ; RAYON_DISPLACE_VPM / _AMP pour regler",
         maisons.len(),
-        out.len()
+        out.len() - murs
     );
     crate::mesh::cluster_reorder(&mut out);
     out
+}
+
+/// Un pack de textures Megascans : les trois couches envoyées au GPU
+/// (couleur, normales, rugosité) et la carte de hauteurs, elle, gardée
+/// côté CPU — c'est elle qui déplace les sommets.
+struct TexturePack {
+    base: f32,
+    normal: f32,
+    rough: f32,
+    height: crate::displace::HeightMap,
+}
+
+fn load_pack(
+    root: &str,
+    folder: &str,
+    prefix: &str,
+    layers: &mut Vec<Vec<u8>>,
+    texture_dim: u32,
+) -> TexturePack {
+    let dir = format!("{root}textures/{folder}");
+    let mut tex = |file: &str, gray: bool| -> f32 {
+        match image::open(format!("{dir}/{prefix}_{file}.jpg")) {
+            Ok(img) => {
+                let mut rgba = image::imageops::resize(
+                    &img.to_rgba8(),
+                    texture_dim,
+                    texture_dim,
+                    image::imageops::FilterType::Triangle,
+                );
+                if gray {
+                    // Le shader lit la rugosité dans le canal G, comme
+                    // pour les autres packs.
+                    for px in rgba.pixels_mut() {
+                        let g = px.0[1];
+                        px.0 = [g, g, g, 255];
+                    }
+                }
+                layers.push(rgba.into_raw());
+                layers.len() as f32
+            }
+            Err(err) => {
+                log::warn!("banc displacement : {folder}/{file} illisible ({err})");
+                0.0
+            }
+        }
+    };
+    let base = tex("BaseColor", false);
+    let normal = tex("Normal", false);
+    let rough = tex("Roughness", true);
+    // La carte de HAUTEUR, réduite à 2048² — au-delà, la lecture coûte
+    // cher pour rien : displace_box la ramène de toute façon à ce que la
+    // grille de sommets peut porter (voir HeightMap::filtered_for).
+    let height = match image::open(format!("{dir}/{prefix}_Displacement.jpg")) {
+        Ok(img) => crate::displace::HeightMap::from_image(&image::DynamicImage::ImageLuma16(
+            image::imageops::resize(&img.to_luma16(), 2048, 2048, image::imageops::FilterType::Triangle),
+        )),
+        Err(err) => {
+            log::warn!("banc displacement : {folder} sans carte de hauteur ({err})");
+            crate::displace::HeightMap::flat()
+        }
+    };
+    TexturePack {
+        base,
+        normal,
+        rough,
+        height,
+    }
+}
+
+/// Cuit une boîte déplacée et verse ses triangles, texturés par le pack.
+fn emit_box(
+    out: &mut Vec<Triangle>,
+    cmd: &crate::displace::BoxDisplacement,
+    pack: &TexturePack,
+) {
+    let s = crate::displace::displace_box(cmd);
+    for t in s.indices.chunks_exact(3) {
+        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+        let mut tri = Triangle::flat(
+            s.positions[i0],
+            s.positions[i1],
+            s.positions[i2],
+            [1.0; 3],
+            0.04,
+        )
+        .with_roughness(0.9);
+        tri.n0 = s.normals[i0].to_array();
+        tri.n1 = s.normals[i1].to_array();
+        tri.n2 = s.normals[i2].to_array();
+        tri.uv0 = s.uvs[i0];
+        tri.uv1 = s.uvs[i1];
+        tri.uv2 = s.uvs[i2];
+        tri.textured = pack.base;
+        tri.normal_tex = pack.normal;
+        tri.rough_tex = pack.rough;
+        out.push(tri);
+    }
 }

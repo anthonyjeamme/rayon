@@ -73,6 +73,57 @@ impl HeightMap {
         self.width
     }
 
+    pub fn height_px(&self) -> u32 {
+        self.height
+    }
+
+    /// La carte RAMENÉE à ce que la grille peut porter.
+    ///
+    /// C'est le pendant exact des mipmaps de textures, côté géométrie.
+    /// Une carte 2048² lue par une grille à 48 sommets/m sur une
+    /// répétition de 2 m, c'est un sommet tous les 21 texels : les
+    /// joints de mortier (une bande de 15 texels) tombent ENTRE deux
+    /// sommets. Selon l'endroit où le sommet atterrit, il plonge de
+    /// toute l'amplitude ou ne bouge pas — d'où des creux isolés au
+    /// milieu des briques, des joints dentelés et des ombres qui
+    /// cognent. Ce n'est pas du relief, c'est du CRÉNELAGE.
+    ///
+    /// La grille porte `tile × sommets/m` échantillons par répétition,
+    /// donc au mieux la moitié autant de cycles (Nyquist) ; une carte
+    /// de N texels en porte N/2. On divise donc par deux jusqu'à
+    /// descendre à cette taille — moyenne 2×2, la carte se raccorde à
+    /// elle-même, aucun bord à traiter. Le détail perdu n'est pas
+    /// perdu pour l'image : c'est exactement celui que la normal map
+    /// porte, et elle, elle est filtrée par le GPU.
+    pub fn filtered_for(&self, tile: f32, vertices_per_meter: f32) -> HeightMap {
+        let target = (tile * vertices_per_meter).max(1.0);
+        let (mut w, mut h) = (self.width, self.height);
+        let mut data = self.data.clone();
+        while w % 2 == 0 && h % 2 == 0 && (w / 2) as f32 >= target {
+            let (nw, nh) = (w / 2, h / 2);
+            let mut next = vec![0.0f32; (nw * nh) as usize];
+            for y in 0..nh {
+                for x in 0..nw {
+                    let (sx, sy) = ((x * 2) as usize, (y * 2) as usize);
+                    let row = |r: usize| r * w as usize;
+                    next[(y * nw + x) as usize] = 0.25
+                        * (data[row(sy) + sx]
+                            + data[row(sy) + sx + 1]
+                            + data[row(sy + 1) + sx]
+                            + data[row(sy + 1) + sx + 1]);
+                }
+            }
+            data = next;
+            w = nw;
+            h = nh;
+        }
+        HeightMap {
+            width: w,
+            height: h,
+            data,
+        }
+    }
+
     /// Une carte plate (pas de relief) — utile aux tests et au repli
     /// quand le fichier manque.
     pub fn flat() -> Self {
@@ -171,6 +222,7 @@ pub struct Displacement<'a> {
 /// des chemins flottants différents obtiennent quand même le MÊME
 /// point, donc le même déplacement. L'étanchéité ne repose pas sur un
 /// epsilon de comparaison, mais sur une entrée identique.
+#[derive(Clone, Copy)]
 pub struct BoxDisplacement<'a> {
     pub center: Vec3,
     /// Demi-dimensions de la boîte.
@@ -224,6 +276,14 @@ impl BoxDisplacement<'_> {
 
 /// Fabrique la boîte déplacée (voir [`BoxDisplacement`]).
 pub fn displace_box(cmd: &BoxDisplacement) -> DisplacedSurface {
+    // La carte d'abord RAMENÉE à la finesse de la grille (voir
+    // [`HeightMap::filtered_for`]) : sans ça, la grille échantillonne au
+    // hasard une carte bien plus fine qu'elle, et le relief crénèle.
+    let filtered = cmd.height.filtered_for(cmd.tile, cmd.vertices_per_meter);
+    let cmd = &BoxDisplacement {
+        height: &filtered,
+        ..*cmd
+    };
     // Le centième de millimètre : sous la précision de tout ce qu'on
     // rend, et bien au-dessus du bruit flottant des deux chemins.
     let snap = |v: Vec3| -> Vec3 {
@@ -1204,5 +1264,95 @@ mod tests {
         let n = cmd.shared_normal(Vec3::new(0.0, 1.0, 1.0));
         let attendu = (Vec3::Y + Vec3::Z).normalize();
         assert!((n - attendu).length() < 1e-5, "arête : {n} au lieu de {attendu}");
+    }
+
+    /// Une carte en colonnes noir/blanc alternées : c'est la fréquence la
+    /// plus haute qu'une image puisse porter, et AUCUNE grille de sommets
+    /// ne peut la représenter. Filtrée à la finesse de la grille, elle
+    /// doit devenir plate — pas être ré-échantillonnée au hasard.
+    #[test]
+    fn le_relief_trop_fin_pour_la_grille_devient_plat() {
+        let n = 64u32;
+        let data: Vec<f32> = (0..n * n)
+            .map(|i| if (i % n) % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let carte = HeightMap::new(n, n, data).unwrap();
+        // 8 sommets par répétition : la carte doit descendre à 8 texels.
+        let filtre = carte.filtered_for(1.0, 8.0);
+        assert_eq!(filtre.width(), 8, "la carte n'est pas descendue");
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for y in 0..filtre.height_px() {
+            for x in 0..filtre.width() {
+                let h = filtre.texel(x as i64, y as i64);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        assert!(
+            hi - lo < 1e-5,
+            "le crénelage a survécu au filtrage : {lo} à {hi}"
+        );
+    }
+
+    /// Le pendant : ce que la grille PEUT porter doit survivre intact.
+    /// Une carte coupée en deux moitiés garde tout son contraste.
+    #[test]
+    fn le_relief_que_la_grille_porte_survit() {
+        let n = 64u32;
+        let data: Vec<f32> = (0..n * n)
+            .map(|i| if (i % n) < n / 2 { 0.0 } else { 1.0 })
+            .collect();
+        let carte = HeightMap::new(n, n, data).unwrap();
+        let filtre = carte.filtered_for(1.0, 8.0);
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for y in 0..filtre.height_px() {
+            for x in 0..filtre.width() {
+                let h = filtre.texel(x as i64, y as i64);
+                lo = lo.min(h);
+                hi = hi.max(h);
+            }
+        }
+        assert!(hi - lo > 0.99, "le contraste utile a été mangé : {lo} à {hi}");
+    }
+
+    /// Le crénelage vu de l'extérieur : sur une carte trop fine, la
+    /// boîte déplacée doit sortir LISSE. Sans filtrage, des sommets
+    /// isolés plongeaient de toute l'amplitude entre leurs voisins
+    /// restés en surface — les creux noirs au milieu des briques.
+    #[test]
+    fn la_boite_ne_crenelle_pas_sur_une_carte_trop_fine() {
+        let n = 256u32;
+        let data: Vec<f32> = (0..n * n)
+            .map(|i| if (i % n) % 2 == 0 { 0.0 } else { 1.0 })
+            .collect();
+        let carte = HeightMap::new(n, n, data).unwrap();
+        let cmd = BoxDisplacement {
+            center: Vec3::ZERO,
+            half: Vec3::splat(1.0),
+            tile: 1.0,
+            amplitude: 0.2,
+            vertices_per_meter: 16.0,
+            range: (0.0, 1.0),
+            bevel: 0.1,
+            height: &carte,
+        };
+        let s = displace_box(&cmd);
+        // Le dessus de la boîte, chanfrein exclu (là, la direction de
+        // déplacement s'incline — c'est voulu) : tous les sommets
+        // doivent y être à la même hauteur.
+        let dessus: Vec<f32> = s
+            .positions
+            .iter()
+            .filter(|p| p.y > 0.5 && p.x.abs() < 0.7 && p.z.abs() < 0.7)
+            .map(|p| p.y)
+            .collect();
+        assert!(dessus.len() > 100, "pas assez de sommets sur le dessus");
+        let lo = dessus.iter().cloned().fold(f32::MAX, f32::min);
+        let hi = dessus.iter().cloned().fold(f32::MIN, f32::max);
+        assert!(
+            hi - lo < 1e-3,
+            "la face crénèle encore : {} mm d'écart",
+            (hi - lo) * 1000.0
+        );
     }
 }
