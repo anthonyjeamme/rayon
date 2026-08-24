@@ -78,7 +78,11 @@ struct RtUniforms {
     dirt_base: f32,
     dirt_normal: f32,
     dirt_rough: f32,
-    _pad8: f32,
+    // Biais de MIP (en niveaux, ≤ 0). En DLSS, le rendu est plus bas que
+    // l'affichage mais l'upscaler reconstruit des pixels d'AFFICHAGE :
+    // l'empreinte doit viser leur taille, pas celle du pixel de rendu —
+    // log2(hauteur de rendu / hauteur d'affichage), −1 en Performance.
+    mip_bias: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -441,9 +445,15 @@ fn mip_level(tri: Triangle, t: f32, cos_i: f32) -> f32 {
         length(tri.uv1 - tri.uv0) / max(length(tri.v1 - tri.v0), 1e-4),
         length(tri.uv2 - tri.uv0) / max(length(tri.v2 - tri.v0), 1e-4),
     );
-    let footprint = t * 2.0 * u.half_h / f32(u.size.y) / max(cos_i, 0.2);
+    // En rasante l'empreinte s'allonge dans UNE direction (1/cos) mais
+    // garde sa largeur dans l'autre : le filtrage isotrope doit trancher.
+    // 1/cos (le grand axe) noyait les surfaces vues de biais — le flanc
+    // du tronc, le mur en oblique — jusqu'à +2,3 mips de flou. La
+    // moyenne géométrique des deux axes (1/√cos) partage l'écart ;
+    // l'accumulation temporelle absorbe l'aliasing résiduel du grand axe.
+    let footprint = t * 2.0 * u.half_h / f32(u.size.y) / max(sqrt(cos_i), 0.2);
     let texels = footprint * density * f32(textureDimensions(base_tex).x);
-    return clamp(log2(max(texels, 1.0)), 0.0, 5.0);
+    return clamp(log2(max(texels, 1.0)) + u.mip_bias, 0.0, 5.0);
 }
 
 fn apply_normal_map(tri: Triangle, n: vec3f, uv: vec2f, map: f32, mip: f32) -> vec3f {

@@ -61,7 +61,9 @@ pub(crate) struct RtUniforms {
     dirt_base: f32,
     dirt_normal: f32,
     dirt_rough: f32,
-    _pad8: f32,
+    /// Biais de mip (≤ 0) : log2(rendu/affichage) — en DLSS, viser la
+    /// taille du pixel d'AFFICHAGE que l'upscaler reconstruira.
+    mip_bias: f32,
 }
 
 impl RayTracer {
@@ -632,7 +634,9 @@ impl RayTracer {
             dirt_base: self.ground_dirt.base,
             dirt_normal: self.ground_dirt.normal,
             dirt_rough: self.ground_dirt.roughness,
-            _pad8: 0.0,
+            mip_bias: (self.height as f32 / self.display_height.max(1) as f32)
+                .log2()
+                .min(0.0),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
