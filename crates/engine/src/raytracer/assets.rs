@@ -539,7 +539,10 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     let building_dag: crate::mesh::ClusterDag = if building.is_empty() {
         crate::mesh::ClusterDag { clusters: Vec::new() }
     } else {
-        let dag = crate::mesh::build_cluster_dag(&building);
+        let dag = crate::mesh::cluster_dag_cached(
+            &building,
+            &format!("{root}../target/dag-cache/ruine.dag"),
+        );
         let leaves = dag
             .clusters
             .iter()

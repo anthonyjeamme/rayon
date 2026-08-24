@@ -631,7 +631,9 @@ pub struct DagCluster {
 /// groupes, pour la coupe PAR ŒIL : la sphère parente ENGLOBE la
 /// sienne, donc l'erreur projetée (e / distance) croît strictement le
 /// long de toute chaîne — la coupe par œil garde le pavage exact.
-#[derive(Clone, Copy)]
+/// (`Pod` : la fiche part telle quelle dans le cache disque du DAG.)
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ClusterInfo {
     pub own_error: f32,
     pub parent_error: f32,
@@ -736,14 +738,60 @@ pub fn build_cluster_dag(tris: &[crate::raytracer::Triangle]) -> ClusterDag {
         if current.len() <= 1 {
             break;
         }
+        let groups = group_quads(&clusters, &current);
+        // Les groupes d'un niveau sont INDÉPENDANTS : leurs QEM
+        // cuisent en parallèle (compteur atomique, résultats rangés
+        // par indice — déterministe quel que soit l'ordonnancement).
+        // Indispensable au-delà du jouet : 4 M de triangles (le
+        // Bistro) valent des milliers de groupes par niveau.
+        let merged: Vec<Vec<crate::raytracer::Triangle>> = groups
+            .iter()
+            .map(|g| {
+                g.iter()
+                    .flat_map(|&i| clusters[i].tris.iter().copied())
+                    .collect()
+            })
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_sub(2))
+            .unwrap_or(2)
+            .clamp(2, 12)
+            .min(merged.len());
+        let cursor = std::sync::atomic::AtomicUsize::new(0);
+        let mut simplified: Vec<Option<(Vec<crate::raytracer::Triangle>, f32)>> =
+            (0..merged.len()).map(|_| None).collect();
+        let parts: Vec<Vec<(usize, (Vec<crate::raytracer::Triangle>, f32))>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = (0..workers)
+                    .map(|_| {
+                        s.spawn(|| {
+                            let mut out = Vec::new();
+                            loop {
+                                let i = cursor
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if i >= merged.len() {
+                                    break;
+                                }
+                                out.push((i, simplify_qem_err(&merged[i], merged[i].len() / 2)));
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("cuisson d'un groupe d'amas"))
+                    .collect()
+            });
+        for part in parts {
+            for (i, r) in part {
+                simplified[i] = Some(r);
+            }
+        }
         let mut next = Vec::new();
-        for group in group_quads(&clusters, &current) {
-            let merged: Vec<crate::raytracer::Triangle> = group
-                .iter()
-                .flat_map(|&i| clusters[i].tris.iter().copied())
-                .collect();
-            let (simp, err) = simplify_qem_err(&merged, merged.len() / 2);
-            if simp.len() * 10 > merged.len() * 9 {
+        for (gi, group) in groups.into_iter().enumerate() {
+            let (simp, err) = simplified[gi].take().expect("groupe cuit");
+            if simp.len() * 10 > merged[gi].len() * 9 {
                 // Les verrous de frontière bloquent tout : ce groupe est
                 // fini, ses amas restent des racines.
                 continue;
@@ -832,6 +880,77 @@ pub fn dag_cut(dag: &ClusterDag, tau: f32) -> Vec<crate::raytracer::Triangle> {
 /// de groupe évaluent le MÊME quotient sur la MÊME fiche : la surface
 /// est pavée exactement, sans fissures ni doublons — et un grand objet
 /// est fin près de l'œil, grossier au loin, EN MÊME TEMPS.
+/// Le DAG avec CACHE DISQUE : cuit une fois, relu ensuite en une
+/// memcpy — la cuisson QEM d'un gros objet vaut des minutes, le cache
+/// la ramène au temps de lecture. Le fichier est scellé par un hachage
+/// de la soupe d'entrée (FNV-1a sur les octets des triangles) : toute
+/// retouche du chargeur, du displacement ou de l'asset invalide, et on
+/// recuit. C'est aussi la première brique du STREAMING : les amas
+/// vivent sur disque dans un format qu'on sait relire morceau par
+/// morceau.
+pub fn cluster_dag_cached(tris: &[crate::raytracer::Triangle], path: &str) -> ClusterDag {
+    const MAGIC: u64 = 0x5241_5944_4147_0003; // « RAYDAG », version 3
+    let fnv = |bytes: &[u8]| -> u64 {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    };
+    let soup_hash = fnv(bytemuck::cast_slice(tris));
+    // Relecture : magie + hachage assortis, sinon on recuit.
+    if let Ok(bytes) = std::fs::read(path) {
+        let dag: Option<ClusterDag> = (|| {
+            let mut off = 0usize;
+            let mut take = |n: usize| -> Option<&[u8]> {
+                let s = bytes.get(off..off + n)?;
+                off += n;
+                Some(s)
+            };
+            let word = |s: &[u8]| u64::from_le_bytes(s.try_into().unwrap());
+            if word(take(8)?) != MAGIC || word(take(8)?) != soup_hash {
+                return None;
+            }
+            let n_clusters = word(take(8)?) as usize;
+            let mut clusters = Vec::with_capacity(n_clusters);
+            for _ in 0..n_clusters {
+                let info: ClusterInfo =
+                    bytemuck::pod_read_unaligned(take(std::mem::size_of::<ClusterInfo>())?);
+                let n_tris = word(take(8)?) as usize;
+                let raw = take(n_tris * std::mem::size_of::<crate::raytracer::Triangle>())?;
+                let mut tris: Vec<crate::raytracer::Triangle> =
+                    vec![crate::raytracer::Triangle::zeroed(); n_tris];
+                bytemuck::cast_slice_mut(&mut tris).copy_from_slice(raw);
+                clusters.push(DagCluster { tris, info });
+            }
+            (off == bytes.len()).then_some(ClusterDag { clusters })
+        })();
+        if let Some(dag) = dag {
+            log::info!("DAG relu du cache : {path} ({} amas)", dag.clusters.len());
+            return dag;
+        }
+    }
+    let dag = build_cluster_dag(tris);
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(&MAGIC.to_le_bytes());
+    out.extend_from_slice(&soup_hash.to_le_bytes());
+    out.extend_from_slice(&(dag.clusters.len() as u64).to_le_bytes());
+    for c in &dag.clusters {
+        out.extend_from_slice(bytemuck::bytes_of(&c.info));
+        out.extend_from_slice(&(c.tris.len() as u64).to_le_bytes());
+        out.extend_from_slice(bytemuck::cast_slice(&c.tris));
+    }
+    if let Some(dir) = std::path::Path::new(path).parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    match std::fs::write(path, &out) {
+        Ok(()) => log::info!("DAG cuit et mis en cache : {path} ({} Mo)", out.len() >> 20),
+        Err(err) => log::warn!("cache DAG inécrivable ({path}) : {err}"),
+    }
+    dag
+}
+
 pub fn cluster_selected(info: &ClusterInfo, eye: [f32; 3], err_per_m: f32) -> bool {
     let value = |center: [f32; 3], radius: f32, err: f32| -> f32 {
         if err.is_infinite() {
@@ -1317,6 +1436,42 @@ mod qem_tests {
             tris.len(),
             coarse.len()
         );
+    }
+
+    /// Le cache disque rend le MÊME DAG au bit près — et un cache
+    /// d'une autre soupe est refusé (le hachage scelle l'entrée).
+    #[test]
+    fn le_cache_du_dag_rend_le_meme_au_bit_pres() {
+        use super::cluster_dag_cached;
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/dag-cache");
+        let path = format!("{dir}/test-roundtrip.dag");
+        let _ = std::fs::remove_file(&path);
+        let tris = plane(16);
+        let cuit = cluster_dag_cached(&tris, &path);
+        let relu = cluster_dag_cached(&tris, &path);
+        assert_eq!(cuit.clusters.len(), relu.clusters.len());
+        for (a, b) in cuit.clusters.iter().zip(&relu.clusters) {
+            assert_eq!(
+                bytemuck::bytes_of(&a.info),
+                bytemuck::bytes_of(&b.info),
+                "fiche divergente après relecture"
+            );
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&a.tris),
+                bytemuck::cast_slice::<_, u8>(&b.tris),
+                "triangles divergents après relecture"
+            );
+        }
+        // Une autre soupe ne doit PAS relire ce cache : elle recuit —
+        // sa coupe fine (τ = 0) rend SA géométrie, pas celle du cache.
+        let autres = plane(8);
+        let recuit = cluster_dag_cached(&autres, &path);
+        assert_eq!(
+            super::dag_cut(&recuit, 0.0).len(),
+            autres.len(),
+            "le cache d'une autre soupe a été accepté"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     /// La coupe PAR ŒIL garde le même pavage exact, quel que soit
