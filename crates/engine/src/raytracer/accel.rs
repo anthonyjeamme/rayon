@@ -440,7 +440,17 @@ impl RayTracer {
         queue: &wgpu::Queue,
         eye: Vec3,
     ) -> bool {
-        let desired = crate::world::World::resident_around_radius(eye, self.resident_radius);
+        // Monde ouvert : la tuile de coquille sur laquelle le carré se
+        // cale, avec HYSTÉRÉSIS (voir shell_tile_with_hysteresis — sans
+        // elle, tourner la caméra près d'une frontière réécrivait tout
+        // le statique plusieurs fois par seconde).
+        let desired = if self.resident_radius < 0 {
+            let tile = crate::world::shell_tile_with_hysteresis(eye, self.resident_tile);
+            self.resident_tile = Some(tile);
+            crate::world::World::resident_square_of_tile(tile)
+        } else {
+            crate::world::World::resident_around_radius(eye, self.resident_radius)
+        };
         self.loader.drain();
         // Monde ouvert : la mémoïse des chunks cuits ne grandit pas
         // sans borne pendant les promenades.
@@ -476,6 +486,7 @@ impl RayTracer {
             return false;
         }
 
+        let swap_start = std::time::Instant::now();
         // Les chunks partis rendent leur GPU (BLAS compris) ; les
         // livrés construisent le leur.
         self.chunks_gpu.retain(|k, _| desired.contains(k));
@@ -744,6 +755,17 @@ impl RayTracer {
         // bord se juge sur ce qui est réellement affiché.
         self.resident = ready;
         self.refresh_tlas_instances(eye);
+        // Ce que l'échange a coûté. Un ÉCHANGE EST CHER (tout
+        // l'assemblage repart vers le GPU) : le chiffrer dans les logs
+        // évite d'avoir à le supposer quand quelqu'un signale des
+        // à-coups — c'est comme ça que l'hystérésis de la tuile a été
+        // trouvée.
+        log::info!(
+            "carré résident échangé : {} chunks, {} triangles statiques, {:.0} ms",
+            self.resident.len(),
+            self.static_region.len(),
+            swap_start.elapsed().as_secs_f32() * 1000.0
+        );
         true
     }
 

@@ -92,6 +92,53 @@ pub fn world_kind() -> WorldKind {
     })
 }
 
+/// La TUILE de coquille (48 m) qui contient ce point — le carré
+/// résident se cale dessus. Bornée à ±384 m, le domaine de la coquille
+/// fine.
+pub fn shell_tile_of(eye: Vec3) -> (i32, i32) {
+    (
+        ((eye.x / SHELL_TILE).floor() as i32).clamp(-7, 6),
+        ((eye.z / SHELL_TILE).floor() as i32).clamp(-7, 6),
+    )
+}
+
+/// La tuile à garder, vue de l'œil et de celle où l'on est DÉJÀ.
+///
+/// Sans hystérésis, un œil posé sur une frontière de tuile rebascule à
+/// la moindre oscillation — et chaque bascule refait l'assemblage
+/// statique en entier (~170 Mo vers le GPU). Or l'œil est celui de la
+/// CAMÉRA, qui orbite de 4,5 à 12 m autour du personnage : il suffit
+/// que celui-ci se tienne près d'une frontière pour que TOURNER LA
+/// CAMÉRA suffise à déclencher l'échange, plusieurs fois par seconde.
+/// C'était exactement le symptôme du banc de displacement, dont le
+/// point d'apparition (0,6 m) est à un pas du coin de quatre tuiles.
+///
+/// On ne quitte donc la tuile courante qu'une fois sorti d'une MARGE
+/// d'un chunk autour d'elle. Le carré fait 144 m pour une tuile de
+/// 48 : le décentrage que la marge autorise reste très en deçà de ce
+/// qu'il couvre.
+pub fn shell_tile_with_hysteresis(eye: Vec3, current: Option<(i32, i32)>) -> (i32, i32) {
+    let Some(cur) = current else {
+        return shell_tile_of(eye);
+    };
+    // Un chunk et demi : la caméra s'éloigne jusqu'à 12 m du
+    // personnage (molette), il faut que le tour complet tienne dans la
+    // marge. Le carré couvre 144 m pour une tuile de 48 : même
+    // décentré de 18 m, il reste 30 m de monde fin devant l'œil avant
+    // que la coquille d'horizon ne prenne le relais.
+    const MARGIN: f32 = CHUNK_SIZE * 1.5;
+    let (x0, z0) = (cur.0 as f32 * SHELL_TILE, cur.1 as f32 * SHELL_TILE);
+    let inside = eye.x >= x0 - MARGIN
+        && eye.x < x0 + SHELL_TILE + MARGIN
+        && eye.z >= z0 - MARGIN
+        && eye.z < z0 + SHELL_TILE + MARGIN;
+    if inside {
+        cur
+    } else {
+        shell_tile_of(eye)
+    }
+}
+
 /// Un chunk généré : la matière et les lampes.
 pub struct Chunk {
     /// Géométrie solide HORS terrain (pylônes, bacs, reliques…), en
@@ -677,6 +724,18 @@ impl World {
     /// La même résidence, à rayon choisi — les tests d'ORACLE réduisent
     /// la scène (le brute force teste chaque triangle par rayon sous le
     /// TDR de Windows : 25 chunks avec l'herbe le dépassent).
+    /// Le carré résident (12×12 chunks) autour d'une TUILE de coquille.
+    pub fn resident_square_of_tile((sx, sz): (i32, i32)) -> Vec<(i32, i32)> {
+        let tiles = (SHELL_TILE / CHUNK_SIZE) as i32; // 4 chunks par tuile
+        let mut out = Vec::new();
+        for z in (sz - 1) * tiles..(sz + 2) * tiles {
+            for x in (sx - 1) * tiles..(sx + 2) * tiles {
+                out.push((x, z));
+            }
+        }
+        out
+    }
+
     pub fn resident_around_radius(eye: Vec3, radius: i32) -> Vec<(i32, i32)> {
         // Rayon NÉGATIF : le monde OUVERT du viewer — un carré MOBILE
         // de 12×12 chunks (144 m) calé sur les TUILES DE 48 M de la
@@ -689,18 +748,7 @@ impl World {
         // quand l'œil change de tuile ; il reste dans le domaine de la
         // coquille fine (±384 m) — au-delà, les chaînes sont un décor.
         if radius < 0 {
-            let tiles = (SHELL_TILE / CHUNK_SIZE) as i32; // 4 chunks par tuile
-            let sx = (eye.x / SHELL_TILE).floor() as i32;
-            let sz = (eye.z / SHELL_TILE).floor() as i32;
-            let sx = sx.clamp(-7, 6); // le carré 3 tuiles reste dans ±384
-            let sz = sz.clamp(-7, 6);
-            let mut out = Vec::new();
-            for z in (sz - 1) * tiles..(sz + 2) * tiles {
-                for x in (sx - 1) * tiles..(sx + 2) * tiles {
-                    out.push((x, z));
-                }
-            }
-            return out;
+            return Self::resident_square_of_tile(shell_tile_of(eye));
         }
         let cx = (eye.x / CHUNK_SIZE).floor() as i32;
         let cz = (eye.z / CHUNK_SIZE).floor() as i32;
@@ -1445,5 +1493,50 @@ mod tests {
         assert_eq!(r[24], (2, 2));
         let r2 = World::resident_around(Vec3::new(CHUNK_SIZE + 0.5, 0.0, 0.5));
         assert_eq!(r2[0], (-1, -2));
+    }
+
+    /// LA CAMÉRA QUI TOURNE ne doit pas déménager le monde. Le point
+    /// d'apparition du banc est à 60 cm du coin de quatre tuiles de
+    /// 48 m ; la caméra orbite jusqu'à 12 m autour du personnage. Sans
+    /// hystérésis, un tour complet traverse les quatre tuiles et
+    /// déclenche autant d'échanges de carré — 210 ms chacun, mesurés
+    /// (« grosses lenteurs quand je bouge la caméra », 2026-08-24).
+    #[test]
+    fn tourner_la_camera_ne_change_pas_de_tuile() {
+        let perso = Vec3::new(0.6, 0.0, 0.6);
+        let mut nu = 0;
+        let mut avec = 0;
+        let mut tile = Some(shell_tile_of(perso));
+        let mut brut = shell_tile_of(perso);
+        for i in 0..360 {
+            let a = i as f32 * std::f32::consts::TAU / 360.0;
+            // Le pire cas : la molette au maximum (12 m).
+            let eye = perso + Vec3::new(a.cos(), 0.0, a.sin()) * 12.0;
+            let b = shell_tile_of(eye);
+            if b != brut {
+                nu += 1;
+                brut = b;
+            }
+            let t = shell_tile_with_hysteresis(eye, tile);
+            if Some(t) != tile {
+                avec += 1;
+            }
+            tile = Some(t);
+        }
+        assert!(nu >= 4, "le tour devrait traverser plusieurs tuiles sans hystérésis (vu {nu})");
+        assert_eq!(avec, 0, "l'hystérésis laisse encore {avec} échanges par tour de caméra");
+    }
+
+    /// Mais elle ne doit pas non plus COLLER : en marchant, on finit
+    /// par changer de tuile — sinon le monde ne suivrait plus.
+    #[test]
+    fn marcher_loin_finit_par_changer_de_tuile() {
+        let mut tile = Some(shell_tile_of(Vec3::ZERO));
+        let start = tile;
+        for i in 0..200 {
+            let eye = Vec3::new(i as f32, 0.0, 0.0);
+            tile = Some(shell_tile_with_hysteresis(eye, tile));
+        }
+        assert_ne!(tile, start, "le carré ne suit plus le joueur");
     }
 }

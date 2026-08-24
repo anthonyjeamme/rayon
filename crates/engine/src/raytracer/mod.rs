@@ -105,6 +105,11 @@ pub struct RayTracer {
     pub resident_radius: i32,
     /// Les chunks ASSEMBLÉS (prêts ∩ désirés), dans l'ordre déterministe.
     resident: Vec<(i32, i32)>,
+    /// La TUILE de coquille sur laquelle le carré résident est calé
+    /// (monde ouvert). Gardée d'une frame à l'autre : c'est elle qui
+    /// donne son hystérésis à la bascule — voir
+    /// `world::shell_tile_with_hysteresis`.
+    resident_tile: Option<(i32, i32)>,
     /// Le GPU de chaque chunk résident : son BLAS et ses buffers.
     chunks_gpu: std::collections::HashMap<(i32, i32), ChunkGpu>,
     /// L'assemblage des chunks résidents : la « partie statique » de la
@@ -638,6 +643,7 @@ impl RayTracer {
             loader,
             async_chunks: false,
             resident: Vec::new(),
+            resident_tile: None,
             chunks_gpu: std::collections::HashMap::new(),
             static_region: Vec::new(),
             slots,
