@@ -373,6 +373,30 @@ impl DebugView {
 /// à l'écart des pylônes, jamais à moins de 1,5 m du bord d'un chunk).
 pub const CHARACTER_SPAWN: [f32; 3] = [0.6, -1.0, 0.6];
 
+/// Où l'on APPARAÎT vraiment. C'est [`CHARACTER_SPAWN`] — sauf quand
+/// une scène invitée est chargée : elle vit à 300 m des plaines
+/// (world::SCENE_POS), et personne n'a envie de marcher 300 m pour
+/// voir ce qu'il vient d'ouvrir. On se pose alors DEVANT elle : 55 m
+/// au sud, soit une douzaine de mètres hors de son emprise (le Bistro
+/// descend jusqu'à 43 m au sud de son pivot — se poser plus près colle
+/// le nez à un mur, essayé), et bien à l'intérieur du disque aplani de
+/// sa clairière (78 m). Les tests, qui ne posent jamais RAYON_SCENE,
+/// gardent le spawn des plaines.
+/// Une SCÈNE INVITÉE est-elle demandée (RAYON_SCENE non vide) ? Elle
+/// décide du point d'apparition et du cap : on ouvre le viewer pour la
+/// regarder, pas pour lui tourner le dos.
+pub fn guest_scene() -> bool {
+    std::env::var("RAYON_SCENE").map_or(false, |v| !v.trim().is_empty())
+}
+
+pub fn character_spawn() -> [f32; 3] {
+    if !guest_scene() {
+        return CHARACTER_SPAWN;
+    }
+    let (x, z) = (crate::world::SCENE_POS[0], crate::world::SCENE_POS[2] - 55.0);
+    [x, -1.0 + crate::world::terrain_height(x, z), z]
+}
+
 /// L'allure du personnage contrôlé — chacune a son clip.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Gait {

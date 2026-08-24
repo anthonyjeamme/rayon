@@ -320,7 +320,7 @@ impl RayTracer {
         if !models.is_empty() {
             instances.push((
                 0,
-                glam::Mat4::from_translation(glam::Vec3::from(CHARACTER_SPAWN)),
+                glam::Mat4::from_translation(glam::Vec3::from(character_spawn())),
             ));
         }
 

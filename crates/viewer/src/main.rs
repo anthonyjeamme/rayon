@@ -374,7 +374,14 @@ impl State {
         // L'orientation initiale, déduite de la caméra par défaut.
         let camera = Camera::default_orbit();
         let dir = (camera.target - camera.eye).normalize();
-        let yaw = dir.x.atan2(-dir.z);
+        // Avec une scène invitée, on apparaît 55 m au SUD d'elle
+        // (character_spawn) : le cadrage historique regarde le sud, donc
+        // le vide. π regarde le nord — la scène qu'on vient d'ouvrir.
+        let yaw = if engine::raytracer::guest_scene() {
+            std::f32::consts::PI
+        } else {
+            dir.x.atan2(-dir.z)
+        };
         let pitch = dir.y.asin();
         Ok(Self {
             window,
@@ -389,8 +396,9 @@ impl State {
             looking: false,
             yaw,
             pitch,
-            char_pos: glam::Vec3::from(engine::raytracer::CHARACTER_SPAWN),
+            char_pos: glam::Vec3::from(engine::raytracer::character_spawn()),
             char_yaw: 0.0,
+            char_vel: glam::Vec3::ZERO,
             char_vel_y: 0.0,
             airborne: false,
             cam_dist: 4.5,

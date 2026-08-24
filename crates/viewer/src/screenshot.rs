@@ -18,6 +18,21 @@ pub fn capture(
 ) -> Result<()> {
     let gpu = pollster::block_on(GpuContext::new(true))?;
     let mut camera = Camera::default_orbit();
+    // Avec une SCÈNE INVITÉE, le cadrage historique ne vaut plus rien :
+    // il vise les plaines, à 300 m de là où l'on apparaît. On reprend
+    // alors la caméra d'ÉPAULE du viewer, au point d'apparition et
+    // tournée vers la scène — ce qu'Anthony verra en ouvrant. Sans
+    // scène invitée, rien ne bouge : c'est le cadrage des captures
+    // d'hier, comparable aux anciennes.
+    if engine::raytracer::guest_scene() {
+        let spawn = glam::Vec3::from(engine::raytracer::character_spawn());
+        let pitch = (camera.target - camera.eye).normalize().y.asin();
+        // yaw = π : plein nord, là où la scène se tient.
+        let look = glam::Vec3::new(0.0, pitch.sin(), pitch.cos());
+        let head = spawn + glam::Vec3::new(0.0, 1.7, 0.0);
+        camera.eye = head - look * 4.5;
+        camera.target = head + look * 8.0;
+    }
     // `--yaw` : la caméra pivote autour de son œil — pour regarder ce que
     // le cadrage standard tourne le dos (le ciel, la sortie de la pièce).
     if yaw_deg != 0.0 {
