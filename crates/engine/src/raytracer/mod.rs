@@ -438,10 +438,10 @@ impl RayTracer {
         let scene_slot: Option<FloraGpu> =
             (!scene.is_empty()).then(|| FloraGpu::upload(device, queue, "BLAS scène", scene));
         let scene_instance = if crate::world::world_kind() == crate::world::WorldKind::Displace {
-            // Le banc : le cube est posé sur la table, à quelques mètres
-            // devant le point d'apparition — pas dans la clairière du
-            // nord comme une scène invitée.
-            glam::Mat4::from_translation(Vec3::new(0.0, -1.0, -4.0))
+            // Le banc : le village est posé sur la table, sa place à
+            // une dizaine de mètres devant le point d'apparition — pas
+            // dans la clairière du nord comme une scène invitée.
+            glam::Mat4::from_translation(Vec3::new(0.0, -1.0, -14.0))
         } else {
             glam::Mat4::from_translation(Vec3::from(crate::world::SCENE_POS))
         };

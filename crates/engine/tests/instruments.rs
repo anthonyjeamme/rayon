@@ -2385,37 +2385,41 @@ fn dump_displace() {
             .unwrap();
         println!("  {name}.png");
     };
-    // 1. DE FACE, à 1,2 m du mur sud : le relief doit se creuser.
+    // 1. LA RUE, à hauteur d'homme : la charge telle qu'on la traverse.
     shoot(
-        "displace-face",
-        c + glam::Vec3::new(0.0, 1.0, 1.0 + 1.2),
-        c + glam::Vec3::new(0.0, 1.0, 1.0),
-        false,
-    );
-    // 2. EN RASANTE le long de la face sud : la silhouette du bord
-    // droit doit être DENTELÉE. Une normal map, elle, laisse un bord
-    // parfaitement droit — c'est le juge de paix.
-    shoot(
-        "displace-rasante",
-        c + glam::Vec3::new(-2.2, 1.0, 1.02),
-        c + glam::Vec3::new(2.0, 1.0, 1.02),
-        false,
-    );
-    // 3. L'ARÊTE verticale sud-est, de près : les deux faces creusées
-    // séparément se rejoignent-elles sans fente ni marche ?
-    shoot(
-        "displace-arete",
-        c + glam::Vec3::new(1.9, 1.2, 1.9),
-        c + glam::Vec3::new(1.0, 1.0, 1.0),
+        "displace-rue",
+        c + glam::Vec3::new(0.0, 1.7, 16.0),
+        c + glam::Vec3::new(0.0, 1.7, 0.0),
         true,
     );
-    // 4. L'ARÊTE SUPÉRIEURE en plongée — LE cas d'Anthony : le dessus
-    // se creuse vers le bas, la face sud vers le nord, et sans couture
-    // l'angle bâillait sur toute l'amplitude.
+    // 2. UN MUR de près : le relief doit se creuser franchement.
     shoot(
-        "displace-arete-haute",
-        c + glam::Vec3::new(0.0, 3.4, 3.0),
-        c + glam::Vec3::new(0.0, 2.0, 0.6),
+        "displace-face",
+        c + glam::Vec3::new(-6.0, 1.5, -2.0),
+        c + glam::Vec3::new(-6.0, 1.5, -4.0),
         false,
+    );
+    // 3. EN RASANTE le long d'une façade : la silhouette doit être
+    // DENTELÉE. Une normal map laisse un bord droit — le juge de paix.
+    shoot(
+        "displace-rasante",
+        c + glam::Vec3::new(-1.0, 1.5, -3.9),
+        c + glam::Vec3::new(-12.0, 1.5, -3.9),
+        false,
+    );
+    // 4. LE PIED d'un mur : il doit MORDRE dans le sol, pas se poser
+    // dessus en montrant sa tranche.
+    shoot(
+        "displace-pied",
+        c + glam::Vec3::new(-6.0, 0.6, -1.4),
+        c + glam::Vec3::new(-6.0, 0.0, -4.0),
+        false,
+    );
+    // 5. VUE D'ENSEMBLE en surplomb : le village entier.
+    shoot(
+        "displace-village",
+        c + glam::Vec3::new(-16.0, 12.0, 20.0),
+        c + glam::Vec3::new(0.0, 1.0, 0.0),
+        true,
     );
 }

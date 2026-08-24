@@ -1065,58 +1065,84 @@ fn displacement_bench(
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(default)
     };
-    let vpm = env("RAYON_DISPLACE_VPM", 128.0);
-    // 20 cm de creux sur un cube de 2 m : cinq fois le relief d'un vrai
-    // mur de briques. C'est de l'EXAGÉRATION assumée — on est sur un
-    // banc, on veut voir l'algorithme travailler, pas décorer.
+    // Le VILLAGE en tient plus que le cube d'essai : la finesse
+    // descend, sinon les 8,4 M de triangles du custom index du TLAS
+    // seraient dépassés bien avant la dixième maison.
+    let vpm = env("RAYON_DISPLACE_VPM", 48.0);
+    // 20 cm de creux : cinq fois le relief d'un vrai mur de briques.
+    // C'est de l'EXAGÉRATION assumée — on est sur un banc, on veut voir
+    // l'algorithme travailler, pas décorer.
     let amplitude = env("RAYON_DISPLACE_AMP", 0.2);
-    // Un cube de 2 m, posé sur le sol : le côté d'un mur qu'on regarde
-    // de près, et la taille d'un motif de briques qui se lit. Il est
-    // cuit d'un bloc par `displace_box` — normales partagées et hauteur
-    // triplanaire — donc CLOS par construction : plus de fente aux
-    // arêtes, et plus de bande plate pour la boucher.
-    const SIDE: f32 = 2.0;
-    let cmd = crate::displace::BoxDisplacement {
-        center: glam::Vec3::new(0.0, SIDE * 0.5, 0.0),
-        half: glam::Vec3::splat(SIDE * 0.5),
-        tile: SIDE,
-        amplitude,
-        vertices_per_meter: vpm,
-        // La carte passe l'essentiel de sa dynamique sur les briques et
-        // garde les joints dans une bande étroite : resserrer creuse
-        // les joints sans un triangle de plus (voir `range`).
-        range: (0.25, 1.0),
-        // Le chanfrein : la direction de déplacement se plie sur cette
-        // largeur autour des arêtes. Assez large pour que le pli se
-        // voie doux, assez étroit pour ne pas manger la face.
-        bevel: (amplitude * 1.5).max(0.03),
-        height: &height,
-    };
-    let s = crate::displace::displace_box(&cmd);
-    let mut out = Vec::with_capacity(s.triangle_count());
-    for t in s.indices.chunks_exact(3) {
-        let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
-        let mut tri = Triangle::flat(
-            s.positions[i0],
-            s.positions[i1],
-            s.positions[i2],
-            [1.0; 3],
-            0.04,
-        )
-        .with_roughness(0.9);
-        tri.n0 = s.normals[i0].to_array();
-        tri.n1 = s.normals[i1].to_array();
-        tri.n2 = s.normals[i2].to_array();
-        tri.uv0 = s.uvs[i0];
-        tri.uv1 = s.uvs[i1];
-        tri.uv2 = s.uvs[i2];
-        tri.textured = base;
-        tri.normal_tex = normal;
-        tri.rough_tex = rough;
-        out.push(tri);
+    // Les BÂTIMENTS : (centre au sol, demi-dimensions). Deux rangées le
+    // long d'une rue, des hauteurs qui varient, quelques murets — de
+    // quoi juger la charge ET voir comment les blocs se rencontrent.
+    // Chacun est ENFONCÉ de 25 cm : un mur posé sur le sol montre sa
+    // tranche du dessous et flotte au moindre relief, alors qu'un mur
+    // qui mord dans la terre a l'air d'y tenir.
+    const SINK: f32 = 0.25;
+    let maisons: [(f32, f32, f32, f32, f32); 14] = [
+        // (x, z, largeur, profondeur, hauteur)
+        (-6.0, -6.0, 4.0, 4.0, 3.4),
+        (-6.0, 0.0, 4.0, 3.5, 2.8),
+        (-6.5, 6.0, 3.5, 4.5, 4.0),
+        (6.0, -6.5, 4.5, 4.0, 3.0),
+        (6.0, 0.5, 4.0, 4.0, 3.8),
+        (6.5, 6.5, 3.5, 3.5, 2.6),
+        (0.0, -11.0, 6.0, 3.0, 4.4),
+        (-12.0, -3.0, 3.0, 5.0, 2.4),
+        (12.0, 3.0, 3.0, 5.0, 2.4),
+        (0.0, 11.0, 5.0, 3.0, 3.2),
+        // Les murets de la rue : bas, longs, ils cadrent la place.
+        (-2.6, -2.0, 0.6, 3.0, 0.9),
+        (2.6, 2.0, 0.6, 3.0, 0.9),
+        (-2.6, 3.0, 0.6, 2.0, 1.2),
+        (2.6, -3.0, 0.6, 2.0, 1.2),
+    ];
+    let mut out: Vec<Triangle> = Vec::new();
+    for (x, z, w, d, h) in maisons {
+        let cmd = crate::displace::BoxDisplacement {
+            center: glam::Vec3::new(x, h * 0.5 - SINK, z),
+            half: glam::Vec3::new(w * 0.5, h * 0.5, d * 0.5),
+            // Une répétition tous les 2 m : la brique garde sa taille
+            // réelle quel que soit le bâtiment.
+            tile: 2.0,
+            amplitude,
+            vertices_per_meter: vpm,
+            // La carte passe l'essentiel de sa dynamique sur les
+            // briques et garde les joints dans une bande étroite :
+            // resserrer creuse les joints sans un triangle de plus.
+            range: (0.25, 1.0),
+            // Le chanfrein : la direction de déplacement se plie sur
+            // cette largeur autour des arêtes.
+            bevel: (amplitude * 1.5).max(0.03),
+            height: &height,
+        };
+        let s = crate::displace::displace_box(&cmd);
+        for t in s.indices.chunks_exact(3) {
+            let (i0, i1, i2) = (t[0] as usize, t[1] as usize, t[2] as usize);
+            let mut tri = Triangle::flat(
+                s.positions[i0],
+                s.positions[i1],
+                s.positions[i2],
+                [1.0; 3],
+                0.04,
+            )
+            .with_roughness(0.9);
+            tri.n0 = s.normals[i0].to_array();
+            tri.n1 = s.normals[i1].to_array();
+            tri.n2 = s.normals[i2].to_array();
+            tri.uv0 = s.uvs[i0];
+            tri.uv1 = s.uvs[i1];
+            tri.uv2 = s.uvs[i2];
+            tri.textured = base;
+            tri.normal_tex = normal;
+            tri.rough_tex = rough;
+            out.push(tri);
+        }
     }
     log::info!(
-        "banc displacement : cube de {SIDE} m clos, {} triangles          ({vpm} sommets/m, creux {amplitude} m) — RAYON_DISPLACE_VPM / _AMP pour régler",
+        "banc displacement : village de {} batiments, {} triangles          ({vpm} sommets/m, creux {amplitude} m, enfonces de {SINK} m) —          RAYON_DISPLACE_VPM / _AMP pour regler",
+        maisons.len(),
         out.len()
     );
     crate::mesh::cluster_reorder(&mut out);
