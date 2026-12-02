@@ -1,16 +1,26 @@
-//! Le raytracer v0 — brute force, en compute shader.
+//! Le path tracer temps réel, en compute shader.
 //!
-//! Là où le [`Renderer`](crate::renderer::Renderer) donne des triangles au
-//! GPU et le laisse les projeter, le raytracer fait l'inverse : pour chaque
-//! pixel, un programme ([`shaders/raytrace.wgsl`]) lance un rayon dans la
-//! scène et calcule ce qu'il voit. Aucune structure d'accélération encore :
-//! chaque rayon teste TOUS les objets. Lent, mais correct — c'est notre
-//! référence, celle que le BVH puis les cœurs RT devront battre.
+//! Pour chaque pixel, un programme ([`shaders/raytrace.wgsl`]) lance un
+//! rayon dans la scène et suit son chemin de rebond en rebond. La
+//! traversée passe par les cœurs RT (ray queries sur BLAS/TLAS) ; le BVH
+//! logiciel et la force brute restent là comme ORACLES des tests.
 //!
-//! Le trajet d'une image : compute shader → texture de travail → recopie
-//! plein écran vers la cible ([`shaders/blit.wgsl`]).
+//! Le trajet d'une image :
+//! 1. CPU : skinning des personnages, reconstruction de leurs BLAS et
+//!    du TLAS (`render.rs`) ;
+//! 2. passe « dedup » : réutilisation temporelle ReSTIR ;
+//! 3. passe « cache » : résolution du cache de radiance ;
+//! 4. passe « noyau » : le megakernel — rayon caméra, guides DLSS
+//!    (profondeur, normales, motion vectors), chemin complet ;
+//! 5. passe « spatial » : réutilisation spatiale ReSTIR ;
+//! 6. DLSS (Ray Reconstruction ou Super Resolution), puis tone mapping
+//!    et recopie vers la cible ([`shaders/blit.wgsl`]).
+//!
+//! Les passes 2 à 6 sont chronométrées sur le GPU (`timing.rs`).
 
 
+use crate::collide;
+use crate::skinned;
 use glam::Vec3;
 
 
@@ -22,6 +32,7 @@ mod pipelines;
 mod render;
 mod scene;
 mod timing;
+mod trees;
 
 use accel::*;
 use dlss::{DlssKind, DlssState};
@@ -130,6 +141,10 @@ pub struct RayTracer {
     building_infos: Vec<crate::mesh::ClusterInfo>,
     /// Les poses des murs (figées à la création).
     building_instances: Vec<glam::Mat4>,
+    /// La soupe BRUTE du bâtiment (espace local) : la géométrie de
+    /// COLLISION, indépendante de la coupe du DAG. Voir
+    /// [`RayTracer::collision_around`].
+    building_mesh: Vec<Triangle>,
     /// L'ARBRE en trois niveaux (plein, décimé 35 cm, décimé 90 cm) —
     /// chaque instance élit son niveau par distance, chaque frame.
     /// Vide si l'asset manque.
@@ -263,6 +278,60 @@ pub struct RayTracer {
     timer: Option<GpuTimer>,
 }
 
+/// La hauteur du tronc pris pour la collision : au-delà, le personnage
+/// est de toute façon sous le feuillage, dans lequel on doit pouvoir
+/// entrer.
+const TRUNK_HEIGHT: f32 = 4.0;
+
+/// Le RAYON DU TRONC d'un maillage d'arbre, mesuré : la distance
+/// horizontale à l'axe qui contient 90 % des sommets du bas. Le
+/// nonantième centile plutôt que le maximum parce que les racines
+/// s'évasent — un rayon pris sur elles ferait un pilier invisible autour
+/// de l'arbre. Retourne (rayon, hauteur).
+fn trunk_radius(tris: &[Triangle]) -> (f32, f32) {
+    let mut base = f32::MAX;
+    for t in tris {
+        for v in [t.v0, t.v1, t.v2] {
+            base = base.min(v[1]);
+        }
+    }
+    // La tranche du pied : 30 cm au-dessus de la base. Assez haut pour
+    // sortir des racines, assez bas pour rester dans le fût.
+    let mut radii: Vec<f32> = Vec::new();
+    for t in tris {
+        for v in [t.v0, t.v1, t.v2] {
+            if v[1] <= base + 0.3 {
+                radii.push((v[0] * v[0] + v[2] * v[2]).sqrt());
+            }
+        }
+    }
+    if radii.is_empty() {
+        return (0.2, TRUNK_HEIGHT);
+    }
+    radii.sort_by(f32::total_cmp);
+    let r = radii[radii.len() * 9 / 10];
+    // Un arbre sans tronc mesurable (feuillage seul) ne doit pas devenir
+    // un obstacle invisible de plusieurs mètres.
+    (r.clamp(0.05, 1.5), TRUNK_HEIGHT)
+}
+
+/// Ajoute un prisme octogonal vertical à la soupe — l'approximation d'un
+/// cylindre qui évite d'écrire une seconde primitive de collision : tout
+/// reste des triangles, donc tout passe par le seul chemin testé.
+fn push_prism(out: &mut Vec<[Vec3; 3]>, base: Vec3, radius: f32, height: f32) {
+    const SIDES: usize = 8;
+    let ring = |i: usize, y: f32| {
+        let a = i as f32 / SIDES as f32 * std::f32::consts::TAU;
+        base + Vec3::new(a.cos() * radius, y, a.sin() * radius)
+    };
+    for i in 0..SIDES {
+        let (a0, a1) = (ring(i, 0.0), ring((i + 1) % SIDES, 0.0));
+        let (b0, b1) = (ring(i, height), ring((i + 1) % SIDES, height));
+        out.push([a0, b0, b1]);
+        out.push([a0, b1, a1]);
+    }
+}
+
 impl RayTracer {
     pub fn new(
         device: &wgpu::Device,
@@ -304,6 +373,7 @@ impl RayTracer {
             ground_disp,
             dirt,
             building_dag,
+            building_mesh,
             flora,
             prairie_variants,
             tree_lods,
@@ -651,6 +721,7 @@ impl RayTracer {
             building_slots,
             building_infos,
             building_instances,
+            building_mesh,
             tree_slots,
             tree_instances: Vec::new(),
             far_trees,
@@ -710,27 +781,186 @@ impl RayTracer {
         }
     }
 
-    /// Pilote LE personnage : sa transformation monde et son allure — le
-    /// mélangeur de clips fait les fondus (0,25 s). À appeler chaque
-    /// frame depuis le contrôleur ; sans effet si le personnage ou ses
-    /// clips manquent sur le disque.
-    pub fn drive_character(&mut self, transform: glam::Mat4, gait: Gait) {
+    /// Pilote LE personnage : sa transformation monde, son allure, la
+    /// vitesse à laquelle le contrôleur le déplace vraiment (unités de
+    /// scène par seconde, horizontale) et le pas de temps de la frame. À
+    /// appeler chaque frame ; sans effet si le personnage ou ses clips
+    /// manquent sur le disque.
+    ///
+    /// La locomotion n'est plus une suite d'états qu'on fondrait l'un
+    /// dans l'autre : c'est UN BLENDSPACE continu repos → marche →
+    /// course, dont les jalons sont les vitesses MESURÉES des clips. À
+    /// 1,8 u/s le mélange sort 77 % de marche, et la cadence partagée se
+    /// règle pour que ce mélange-là avance exactement à 1,8 — c'est ça
+    /// qui plante les pieds au sol, pas un fondu. Seule la chute reste un
+    /// état à part (aucune foulée à mélanger) ; on y va par un fondu
+    /// court, lui aussi porté par un paramètre qui glisse.
+    ///
+    /// L'arbre est posé à la PREMIÈRE frame pilotée, pas au chargement :
+    /// tant que personne ne pilote, le personnage garde sa playlist —
+    /// une pure fonction du temps, dont dépendent les rendus de
+    /// référence.
+    pub fn drive_character(
+        &mut self,
+        transform: glam::Mat4,
+        gait: Gait,
+        ground_speed: f32,
+        dt: f32,
+    ) {
         let Some([idle, walk, run, fall]) = self.character_clips else {
             return;
         };
         if let Some(inst) = self.instances.first_mut() {
             inst.1 = transform;
         }
-        if let Some(slot) = self.slots.first_mut() {
-            let (clip, fade) = match gait {
-                Gait::Idle => (idle, 0.25),
-                Gait::Walk => (walk, 0.25),
-                Gait::Run => (run, 0.25),
-                // Décoller et atterrir se voient : le fondu est plus sec.
-                Gait::Fall => (fall, 0.12),
-            };
-            slot.model.drive(clip, fade);
+        let Some(slot) = self.slots.first_mut() else {
+            return;
+        };
+        if !slot.model.has_blend_tree() {
+            slot.model.set_locomotion_tree([idle, walk, run, fall]);
         }
+        // Les paramètres GLISSENT : c'est eux qui portent la transition,
+        // il n'y a plus de fondu entre états à faire. 0,12 s pour la
+        // vitesse, plus sec pour le décollage — sauter et atterrir se
+        // voient, les traîner en longueur fait flotter.
+        slot.model
+            .approach_param(skinned::P_LOCO_SPEED, ground_speed, 0.12, dt);
+        slot.model.approach_param(
+            skinned::P_LOCO_AIR,
+            if gait == Gait::Fall { 1.0 } else { 0.0 },
+            0.06,
+            dt,
+        );
+        // La cadence suit la MÊME vitesse lissée que le mélange, sinon
+        // l'amplitude de la foulée et son rythme se contrediraient
+        // pendant toute la montée en vitesse.
+        slot.model
+            .match_ground_speed(Some(slot.model.param(skinned::P_LOCO_SPEED)));
+    }
+
+    /// La GÉOMÉTRIE DE COLLISION autour d'un point, en espace monde :
+    /// les props solides des chunks assemblés, les murs, et les TRONCS
+    /// des arbres proches.
+    ///
+    /// C'est une géométrie À PART, jamais celle du rendu. Le rendu
+    /// choisit son niveau de détail par distance et par frame ; une
+    /// collision qui suivrait ces choix ferait traverser un mur selon
+    /// l'endroit d'où on le regarde. Les murs viennent donc de la soupe
+    /// brute (`building_mesh`) et pas des amas du DAG, et les troncs sont
+    /// des prismes — pas le maillage du feuillage, dans lequel on doit
+    /// pouvoir entrer.
+    ///
+    /// NE CONTIENT PAS le terrain : une fonction analytique le donne
+    /// exactement (`world::terrain_height_render`), c'est plus juste et
+    /// mille fois moins cher que ses triangles. Ni la scène invitée (le
+    /// Bistro) : 4,2 M de triangles demandent leur propre index, filtrer
+    /// la soupe entière à chaque changement de secteur coûterait plus que
+    /// tout le reste.
+    ///
+    /// À reconstruire quand le personnage change de secteur, pas à chaque
+    /// frame.
+    pub fn collision_around(&self, eye: Vec3, radius: f32) -> collide::CollisionWorld {
+        let mut tris: Vec<[Vec3; 3]> = Vec::new();
+        let near = |p: Vec3, margin: f32| {
+            let d = Vec3::new(p.x - eye.x, 0.0, p.z - eye.z);
+            d.length() <= radius + margin
+        };
+        let mut push = |t: &Triangle, m: Option<&glam::Mat4>| {
+            let v = [Vec3::from(t.v0), Vec3::from(t.v1), Vec3::from(t.v2)];
+            tris.push(match m {
+                None => v,
+                Some(m) => v.map(|p| m.transform_point3(p)),
+            });
+        };
+
+        // 1. Les props des chunks ASSEMBLÉS (pylônes, bacs, reliques) —
+        // déjà en espace monde. Le monde nu n'en a aucun.
+        let half = crate::world::CHUNK_SIZE * 0.5;
+        for &key in &self.resident {
+            let center = Vec3::new(
+                (key.0 as f32 + 0.5) * crate::world::CHUNK_SIZE,
+                0.0,
+                (key.1 as f32 + 0.5) * crate::world::CHUNK_SIZE,
+            );
+            if !near(center, half * std::f32::consts::SQRT_2) {
+                continue;
+            }
+            if let Some(gpu) = self.chunks_gpu.get(&key) {
+                for t in &gpu.chunk.solid {
+                    push(t, None);
+                }
+            }
+        }
+
+        // 2. Les MURS : la soupe brute, posée par chaque instance. On
+        // n'inclut que celles dont le pied tombe dans le rayon élargi de
+        // la demi-diagonale du bâtiment.
+        if !self.building_mesh.is_empty() {
+            let mut lo = Vec3::splat(f32::MAX);
+            let mut hi = Vec3::splat(f32::MIN);
+            for t in &self.building_mesh {
+                for v in [t.v0, t.v1, t.v2] {
+                    lo = lo.min(Vec3::from(v));
+                    hi = hi.max(Vec3::from(v));
+                }
+            }
+            let reach = (hi - lo).length() * 0.5;
+            for m in &self.building_instances {
+                if !near(m.w_axis.truncate(), reach) {
+                    continue;
+                }
+                // Le tri se fait en espace LOCAL : on y ramène l'œil une
+                // fois, plutôt que de transformer les 8 000 triangles du
+                // mur pour découvrir que les trois quarts sont loin.
+                let local_eye = m.inverse().transform_point3(eye);
+                for t in &self.building_mesh {
+                    let c = (Vec3::from(t.v0) + Vec3::from(t.v1) + Vec3::from(t.v2)) / 3.0;
+                    let d = Vec3::new(c.x - local_eye.x, 0.0, c.z - local_eye.z);
+                    // La marge couvre la taille d'un triangle : on garde
+                    // celui dont le centre sort à peine du rayon.
+                    if d.length() > radius + 1.0 {
+                        continue;
+                    }
+                    push(t, Some(m));
+                }
+            }
+        }
+
+        // 3. Les TRONCS : un prisme par arbre proche. Le rayon est
+        // MESURÉ sur le maillage de l'espèce (voir trunk_radius), pas
+        // choisi — un chêne et un bouleau du pack n'ont pas le même pied.
+        let species = if TREE_LODS > 0 {
+            self.tree_slots.len() / TREE_LODS
+        } else {
+            0
+        };
+        let mut measured: Vec<Option<(f32, f32)>> = vec![None; species];
+        for (sp, m) in &self.tree_instances {
+            let sp = *sp as usize;
+            if sp >= species || !near(m.w_axis.truncate(), 3.0) {
+                continue;
+            }
+            let (r, h) = *measured[sp].get_or_insert_with(|| {
+                // Le niveau le plus GROSSIER suffit : la simplification
+                // épargne le bois, seul le feuillage s'éclaircit.
+                trunk_radius(&self.tree_slots[sp * TREE_LODS + TREE_LODS - 1].tris)
+            });
+            let scale = m.x_axis.truncate().length().max(1e-3);
+            push_prism(&mut tris, m.w_axis.truncate(), r * scale, h * scale);
+        }
+
+        log::debug!(
+            "collision : {} triangles dans {radius} m autour de {eye:?}",
+            tris.len()
+        );
+        collide::CollisionWorld::new(tris, 1.0)
+    }
+
+    /// La vitesse au sol qu'implique la pose affichée du personnage —
+    /// l'instrument du patinage, à comparer à la vitesse réelle du
+    /// contrôleur. `None` s'il n'y a pas de personnage.
+    pub fn character_ground_speed(&self) -> Option<f32> {
+        self.slots.first().map(|s| s.model.ground_speed())
     }
 
     /// Changement de taille d'affichage. Désactive DLSS (sa feature est

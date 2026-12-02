@@ -99,10 +99,10 @@ impl RayTracer {
                 match dlss_wgpu::ray_reconstruction::DlssRayReconstruction::new(
                     display,
                     // Performance (rendu à la moitié de la résolution dans
-                    // chaque dimension = 4× moins de rayons) : la traversée
-                    // logicielle du BVH est notre plafond tant que les
-                    // cœurs RT ne sont pas branchés — le débruiteur
-                    // reconstruit très bien à ce ratio.
+                    // chaque dimension = 4× moins de rayons). Choisi quand
+                    // la traversée était encore logicielle ; les cœurs RT
+                    // sont branchés depuis — le banc (`--bench`) dit ce
+                    // que coûterait un mode plus fin.
                     dlss_wgpu::DlssPerfQualityMode::Performance,
                     flags,
                     // La rugosité voyage dans le canal alpha des normales.

@@ -691,17 +691,15 @@ impl World {
             }
             let species = (hash(cx, cz, salt + 80) as usize % self.tree_species) as u32;
             let yaw = hashf(cx, cz, salt + 40) * std::f32::consts::TAU;
-            // Le pack livre des arbres de 7 à 17 m à l'échelle 1, avec
-            // des couronnes qui vont jusqu'à 22 m d'envergure : à 0,85 et
-            // trois par chunk de 12 m, on ouvrait le viewer DANS un
-            // feuillage (capture d'Anthony, 2026-08-24). 0,5 à 0,75 fait
-            // des arbres de 4 à 13 m, à l'échelle du personnage.
-            let scale = 0.5 + hashf(cx, cz, salt + 60) * 0.25;
-            // Enfoncé de 20 cm : le pied est posé à la hauteur du PIVOT,
+            // Les arbres calculés (raytracer::trees) sortent à leur taille
+            // réelle — chêne ~10 m, bouleau ~7 à 12 m : ±15 % suffit à
+            // casser la répétition sans en faire des bonsaïs.
+            let scale = 0.85 + hashf(cx, cz, salt + 60) * 0.3;
+            // Enfoncé de 25 cm : le pied est posé à la hauteur du PIVOT,
             // sur une pente le côté aval flotterait.
             trees.push((
                 species,
-                glam::Mat4::from_translation(Vec3::new(px, -1.2 + hy, pz))
+                glam::Mat4::from_translation(Vec3::new(px, -1.25 + hy, pz))
                     * glam::Mat4::from_rotation_y(yaw)
                     * glam::Mat4::from_scale(Vec3::splat(scale)),
             ));
@@ -786,6 +784,9 @@ impl World {
         // assets ; la démo complète reste le défaut (donc les tests).
         if !props_enabled() {
             let ring = cx.abs().max(cz.abs());
+            if world_kind() == WorldKind::Terrain {
+                showcase(cx, cz, &mut solid, &mut lights);
+            }
             return Chunk {
                 solid,
                 lights,
@@ -1538,5 +1539,95 @@ mod tests {
             tile = Some(shell_tile_with_hysteresis(eye, tile));
         }
         assert_ne!(tile, start, "le carré ne suit plus le joueur");
+    }
+}
+
+/// LA VITRINE du monde nu : huit pylônes en cercle autour du point
+/// d'apparition, chacun d'une matière que le moteur sait rendre — chrome
+/// poli, or brossé, cuivre, verre, laque noire, plastique rouge, pierre,
+/// acier — et chacun sa lanterne colorée sous potence, tournée vers le
+/// centre. De quoi voir d'un coup d'œil les reflets nets et flous, la
+/// réfraction, les ombres douces et la lumière colorée qui rebondit.
+///
+/// Chaque pylône appartient au chunk qui contient son pied (le cercle
+/// est tourné de 22,5° pour qu'aucun pied ne tombe sur une frontière).
+fn showcase(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLight>) {
+    const RADIUS: f32 = 8.0;
+    const HEIGHT: f32 = 3.4;
+    let center = Vec3::new(
+        crate::raytracer::CHARACTER_SPAWN[0],
+        0.0,
+        crate::raytracer::CHARACTER_SPAWN[2],
+    );
+    // (albedo, matière, teinte de la lanterne)
+    #[derive(Clone, Copy)]
+    enum Finish {
+        Metal(f32),
+        Glass,
+        Gloss(f32),
+    }
+    let pylons: [([f32; 3], Finish, [f32; 3]); 8] = [
+        ([0.95, 0.95, 0.96], Finish::Metal(0.02), [1.00, 0.55, 0.20]), // chrome, lanterne ambre
+        ([1.00, 0.78, 0.34], Finish::Metal(0.28), [0.35, 0.60, 1.00]), // or brossé, bleu
+        ([0.95, 0.64, 0.54], Finish::Metal(0.12), [0.30, 1.00, 0.55]), // cuivre, vert
+        ([0.92, 0.97, 1.00], Finish::Glass, [1.00, 0.30, 0.65]),       // verre, magenta
+        ([0.02, 0.02, 0.02], Finish::Gloss(0.04), [1.00, 0.95, 0.85]), // laque noire, blanc chaud
+        ([0.70, 0.06, 0.05], Finish::Gloss(0.35), [0.25, 0.90, 1.00]), // plastique rouge, cyan
+        ([0.42, 0.40, 0.37], Finish::Gloss(0.85), [1.00, 0.80, 0.25]), // pierre, jaune
+        ([0.56, 0.57, 0.60], Finish::Metal(0.45), [0.65, 0.35, 1.00]), // acier, violet
+    ];
+    let (cube_verts, cube_idx) = crate::mesh::cube();
+    let push_box = |c: Vec3, half: Vec3, yaw: f32, albedo: [f32; 3], finish: Finish, out: &mut Vec<Triangle>| {
+        let rot = glam::Mat3::from_rotation_y(yaw);
+        for tri in cube_idx.chunks(3) {
+            let p = |i: u16| c + rot * (Vec3::from(cube_verts[i as usize].position) * half);
+            let t = Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), albedo, 0.04);
+            out.push(match finish {
+                Finish::Metal(r) => t.metal(r),
+                Finish::Glass => t.glass(),
+                Finish::Gloss(r) => t.with_roughness(r),
+            });
+        }
+    };
+    for (k, (albedo, finish, tint)) in pylons.into_iter().enumerate() {
+        let a = (k as f32 + 0.5) * std::f32::consts::TAU / 8.0;
+        let (x, z) = (center.x + RADIUS * a.cos(), center.z + RADIUS * a.sin());
+        if ((x / CHUNK_SIZE).floor() as i32, (z / CHUNK_SIZE).floor() as i32) != (cx, cz) {
+            continue;
+        }
+        // Le pied enfoncé de 30 cm : sur une pente, l'aval ne flotte pas.
+        let ground = -1.0 + terrain_height(x, z) - 0.3;
+        let yaw = -a;
+        let h = HEIGHT + 0.3;
+        // Un socle de pierre sombre, le fût de la matière montrée.
+        push_box(
+            Vec3::new(x, ground + 0.25, z),
+            Vec3::new(0.42, 0.25, 0.42),
+            yaw,
+            [0.16, 0.16, 0.17],
+            Finish::Gloss(0.7),
+            solid,
+        );
+        push_box(
+            Vec3::new(x, ground + 0.5 + (h - 0.5) * 0.5, z),
+            Vec3::new(0.26, (h - 0.5) * 0.5, 0.26),
+            yaw,
+            albedo,
+            finish,
+            solid,
+        );
+        // La potence, vers le centre, et la lanterne qui pend dessous.
+        let toward = Vec3::new(center.x - x, 0.0, center.z - z).normalize_or_zero();
+        let top = ground + h - 0.15;
+        let arm = Vec3::new(x, top, z) + toward * 0.45;
+        push_box(arm, Vec3::new(0.05, 0.05, 0.45), yaw + std::f32::consts::FRAC_PI_2, [0.08, 0.08, 0.09], Finish::Metal(0.4), solid);
+        let lamp = Vec3::new(x, top - 0.08, z) + toward * 0.75;
+        let power = 32.0;
+        lights.push(QuadLight::new(
+            lamp + Vec3::new(-0.18, 0.0, -0.18),
+            Vec3::new(0.0, 0.0, 0.36),
+            Vec3::new(0.36, 0.0, 0.0),
+            [power * tint[0], power * tint[1], power * tint[2]],
+        ));
     }
 }

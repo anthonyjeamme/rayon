@@ -61,30 +61,6 @@
       ]
     },
     {
-      "id": "crates-viewer-bistro",
-      "name": "Graphic Engine · Bistro",
-      "dir": "crates/viewer",
-      "command": "cargo run -- --bistro",
-      "port": null,
-      "description": "Le terrain nu + la scène invitée (assets/bistro)",
-      "kind": "service",
-      "locks": [
-        "target:root"
-      ]
-    },
-    {
-      "id": "crates-viewer-demo",
-      "name": "Graphic Engine · Démo",
-      "dir": "crates/viewer",
-      "command": "cargo run -- --demo",
-      "port": null,
-      "description": "L'ancien monde : pylônes, herbe, arbres, murs ruinés",
-      "kind": "service",
-      "locks": [
-        "target:root"
-      ]
-    },
-    {
       "id": "crates-viewer-cargo-build",
       "name": "viewer · cargo build",
       "dir": "crates/viewer",
@@ -104,6 +80,30 @@
       "port": null,
       "description": "",
       "kind": "check",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "bistro",
+      "name": "Bistro",
+      "dir": "crates/viewer",
+      "command": "cargo run -- --bistro",
+      "port": null,
+      "description": "",
+      "kind": "service",
+      "locks": [
+        "target:root"
+      ]
+    },
+    {
+      "id": "displace",
+      "name": "Displace",
+      "dir": "crates/viewer",
+      "command": "cargo run -p viewer -- --displace",
+      "port": null,
+      "description": "",
+      "kind": "service",
       "locks": [
         "target:root"
       ]

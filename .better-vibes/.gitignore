@@ -15,3 +15,13 @@ conversations.json
 # éphémère ; une tâche ne l'est pas, et ses photos à elle sont dans
 # captures/.
 attachments/
+
+# Ce que ce poste a dépensé en agents jetables. Les trois autres
+# origines — terminal, conversation, exécution — se lisent dans le
+# stockage de Claude Code, qui ne part pas avec le dépôt. Versionné,
+# ce registre serait le seul à voyager : après un clone, la note de
+# consommation afficherait les agents jetables de tout le monde et
+# rien d'autre — un total partiel qui se lit comme un total. Il
+# s'allonge en plus à chaque titre calculé, et deux branches qui
+# travaillent se heurtent sur sa dernière ligne.
+usage.jsonl

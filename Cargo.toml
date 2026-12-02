@@ -3,7 +3,7 @@
 # `viewer` est la petite application qui ouvre une fenêtre et affiche le rendu.
 [workspace]
 resolver = "2"
-members = ["crates/dlss_wgpu", "crates/engine", "crates/ngx", "crates/viewer"]
+members = ["crates/dlss_wgpu", "crates/engine", "crates/flora", "crates/ngx", "crates/viewer"]
 
 # Les versions des dépendances sont déclarées une seule fois ici,
 # et chaque crate y fait référence avec `workspace = true`.

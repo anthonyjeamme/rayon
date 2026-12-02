@@ -34,18 +34,8 @@ quand on saute, les lumieres font des trainés, surtout sur le skybox
 
 
 
-----> Herbe très fournie ?
-----> heighmap sol
 
-- le gros morceau Nanite — la hiérarchie d'amas avec simplification QEM à frontières verrouillées, pour qu'un même mur ou un même arbre mélange des niveaux différents selon la distance de chaque partie (le v1 « un niveau par instance » est maintenant prouvé sur terrain, murs et arbres — c'est la marche d'après) ;
-/// Géométrie 8. Nanite v2 — hiérarchie d'amas QEM à frontières verrouillées, pour qu'un même mur mélange les niveaux selon la distance de chaque partie. Le v1 « un niveau par instance » est prouvé ; c'est LE gros morceau.
-
-
-
-
-1. Translucidité du feuillage — court, et ça soigne le contraste ombre/vert de la forêt.
 2. Lampes et émissifs du Bistro (KHR_lights) + décodage des normal maps ddna — pour que le village vive de nuit.
-3. étage spatial de ReSTIR
 
 
 

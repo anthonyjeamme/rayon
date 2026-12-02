@@ -73,7 +73,18 @@ fn main() -> Result<()> {
             .and_then(|s| s.split_once('x'))
             .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
             .unwrap_or((2560, 1417));
-        return bench::run(w, h);
+        // DLSS comme la fenêtre (RR) sauf demande contraire.
+        let dlss = match args
+            .iter()
+            .position(|a| a == "--dlss")
+            .and_then(|p| args.get(p + 1))
+            .map(String::as_str)
+        {
+            Some("off") => DlssMode::Off,
+            Some("sr") => DlssMode::SuperResolution,
+            _ => DlssMode::RayReconstruction,
+        };
+        return bench::run(w, h, dlss);
     }
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let path = args
@@ -151,10 +162,23 @@ struct State {
     pitch: f32,
     char_pos: glam::Vec3,
     char_yaw: f32,
+    /// La vitesse HORIZONTALE réelle : elle rejoint la consigne des
+    /// touches en ~0,1 s au lieu de sauter. Ce n'est pas du confort de
+    /// pilotage, c'est ce qui permet à l'animation d'être juste — le
+    /// blendspace lit cette vitesse-là, et une vitesse qui saute fait
+    /// sauter la pose.
+    char_vel: glam::Vec3,
     /// La vitesse verticale du saut ; la gravité la ronge.
     char_vel_y: f32,
     /// En l'air (Espace) : falling_idle, jusqu'au sol.
     airborne: bool,
+    /// La géométrie de COLLISION du secteur courant (murs, props,
+    /// troncs). Reconstruite quand le personnage change de secteur — la
+    /// rassembler coûte des millisecondes, la consulter des
+    /// microsecondes.
+    collision: engine::collide::CollisionWorld,
+    /// Le secteur pour lequel elle a été construite.
+    collision_sector: (i32, i32),
     cam_dist: f32,
     last_frame: std::time::Instant,
     // Le compteur de performance affiché dans le titre.
@@ -411,6 +435,9 @@ impl State {
             char_vel: glam::Vec3::ZERO,
             char_vel_y: 0.0,
             airborne: false,
+            collision: engine::collide::CollisionWorld::empty(),
+            // Un secteur impossible : la première frame la construira.
+            collision_sector: (i32::MIN, i32::MIN),
             cam_dist: 4.5,
             last_frame: std::time::Instant::now(),
             frames: 0,
@@ -500,16 +527,25 @@ impl State {
             } else {
                 Gait::Walk
             };
-            let speed = match gait {
+            // Des vitesses choisies pour le TOUCHER, plus pour la cadence
+            // des clips : c'est l'animation qui se cale dessus maintenant
+            // (la vitesse part au moteur, qui ajuste la foulée).
+            let wanted = match gait {
                 Gait::Idle => 0.0,
-                // Calée sur la CADENCE du clip de marche : plus lent, les
-                // pieds patinaient (la course, elle, tombait juste).
                 Gait::Walk => 1.8,
                 Gait::Run => 4.5,
                 // En l'air : on garde un peu de contrôle.
                 Gait::Fall => 2.5,
             };
-            self.char_pos += dir * speed * dt;
+            // La vitesse REJOINT sa consigne (≈ 95 % en 0,3 s) : c'est la
+            // même grandeur qui déplace le personnage et qui choisit le
+            // mélange d'animation, donc les deux ne peuvent pas se
+            // contredire — un départ instantané ferait patiner le temps
+            // que la pose rattrape.
+            let target = dir * wanted;
+            self.char_vel += (target - self.char_vel) * (1.0 - (-dt / 0.1).exp());
+            self.char_pos += self.char_vel * dt;
+            let speed = self.char_vel.length();
 
             // Le SOL n'est plus un plan : le personnage ÉPOUSE le
             // terrain — il monte, descend, et ne passe plus au travers.
@@ -535,6 +571,51 @@ impl State {
                     self.airborne = false;
                 }
             }
+
+            // LA COLLISION : le terrain est déjà exact (une fonction le
+            // donne), il reste la matière POSÉE dessus — murs, props,
+            // troncs. On rassemble le secteur une fois par changement de
+            // secteur, on l'interroge à chaque frame.
+            const SECTOR: f32 = 16.0;
+            let sector = (
+                (self.char_pos.x / SECTOR).floor() as i32,
+                (self.char_pos.z / SECTOR).floor() as i32,
+            );
+            if sector != self.collision_sector {
+                self.collision_sector = sector;
+                // Le rayon couvre le secteur ET de quoi voir venir
+                // l'obstacle du secteur suivant.
+                self.collision = self
+                    .raytracer
+                    .collision_around(self.char_pos, SECTOR * 1.5);
+            }
+            let capsule = engine::collide::Capsule {
+                foot: self.char_pos,
+                height: 1.8, // Ch36 : 1,8 m
+                radius: 0.35,
+            };
+            let push = self.collision.resolve(&capsule);
+            self.char_pos += push;
+            // Repoussé de côté : la part de vitesse qui rentrait dans le
+            // mur ne sert plus à rien, et la garder ferait vibrer la
+            // pose contre lui (et le blendspace annoncerait une marche
+            // que les pieds ne font pas). On la retire, le reste glisse
+            // le long du mur.
+            if push.length_squared() > 1e-8 {
+                let n = push.normalize();
+                self.char_vel -= n * self.char_vel.dot(n).min(0.0);
+                // Repoussé vers le HAUT en tombant : on a atterri sur
+                // quelque chose plutôt que sur le terrain.
+                if push.y > 0.0 && self.airborne && self.char_vel_y < 0.0 {
+                    self.char_vel_y = 0.0;
+                    self.airborne = false;
+                }
+            }
+            // Le sol de référence reste le TERRAIN : chaque frame on y
+            // retombe puis la collision nous en ressort. Conséquence
+            // assumée : sortir d'une plateforme fait redescendre d'un
+            // coup au lieu de tomber. Une vraie chute demanderait de
+            // garder la hauteur d'appui d'une frame à l'autre.
             if dir != glam::Vec3::ZERO {
                 // Le cap le plus court, lissé (≈ 90 % du chemin en 0,2 s).
                 let target = dir.x.atan2(dir.z);
@@ -551,6 +632,8 @@ impl State {
                 glam::Mat4::from_translation(self.char_pos)
                     * glam::Mat4::from_rotation_y(self.char_yaw),
                 gait,
+                speed,
+                dt,
             );
 
             // La caméra d'épaule : elle orbite autour de la tête (souris,

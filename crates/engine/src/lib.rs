@@ -14,6 +14,7 @@
 
 pub mod bvh;
 pub mod camera;
+pub mod collide;
 pub mod displace;
 pub mod ggx;
 pub mod gpu;

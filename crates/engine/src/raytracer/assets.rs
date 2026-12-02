@@ -5,7 +5,7 @@
 //! Tout est optionnel : un asset absent se signale et laisse un trou,
 //! jamais un plantage (les modèles sont trop lourds pour git).
 
-use super::scene::{BrickMaps, Triangle, TREE_LODS};
+use super::scene::{BrickMaps, Triangle};
 
 /// Ce que le chargement livre à `RayTracer::new` : les maillages encore
 /// côté CPU, et les ressources GPU déjà montées (textures, ciel, LUT).
@@ -77,14 +77,33 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     };
     let mut models = Vec::new();
     let mut character_clips = None;
-    if let Some(mut m) = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]) {
-        // Les clips du PERSONNAGE : téléchargés pour le rig de
-        // l'alien (mixamorig1), un fichier par mouvement, recalés
-        // par le nom des os. La playlist repos → marche → course
-        // reste le défaut DÉTERMINISTE (tests, captures) ; le
-        // contrôleur du viewer la remplace au premier drive_character.
+    // Le PERSONNAGE : Ch36 (Mixamo, converti par FBX2glTF — voir
+    // assets/character/README.md), 1,8 m, avec SES quatre clips ; à
+    // défaut l'ancien alien et les siens. Les deux rigs sont des
+    // mixamorig1, mais pas aux mêmes unités (Ch36 en mètres Y-up,
+    // l'alien en centimètres Z-up) : chacun garde ses propres clips.
+    let (model, clip_files) = match load("character/ch36.glb", 1.8, [1.0, 1.0, 1.0]) {
+        Some(m) => (
+            Some(m),
+            [
+                "ch36_idle.glb",
+                "ch36_walking.glb",
+                "ch36_running.glb",
+                "ch36_falling_idle.glb",
+            ],
+        ),
+        None => (
+            load("Alien.glb", 2.4, [0.55, 0.80, 0.50]),
+            ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"],
+        ),
+    };
+    if let Some(mut m) = model {
+        // Les clips : un fichier par mouvement, recalés par le nom des
+        // os. La playlist repos → marche → course reste le défaut
+        // DÉTERMINISTE (tests, captures) ; le contrôleur du viewer la
+        // remplace au premier drive_character.
         let mut clips = Vec::new();
-        for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
+        for file in clip_files {
             match std::fs::read(format!("{root}character/{file}")) {
                 Ok(bytes) => match m.add_clip_from_glb(&bytes) {
                     Ok(id) => clips.push(id),
@@ -222,7 +241,11 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
     // textures rejoignent le tableau commun ; l'ORM ne livre que sa
     // rugosité (canal G) répliquée en niveaux de gris — le format
     // que le shader lit déjà pour le mur de briques.
-    let building = {
+    // Hors du monde de démo (celui des tests), la ruine n'est plus posée
+    // nulle part : on ne la charge plus, ses trois cartes non plus.
+    let building = if !crate::world::props_enabled() {
+        Vec::new()
+    } else {
         let dir = format!("{root}buildings/industrial_brickruin");
         let mut tex = |file: &str, gray_from_g: bool| -> f32 {
             match image::open(format!("{dir}/Textures/{file}")) {
@@ -458,174 +481,9 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         }
     };
 
-    // L'ARBRE (HighPoly Tree Pack, assets/nature/tree) : un seul modèle,
-    // converti du FBX en GLB (FBX2glTF --binary — le buffer embarqué en
-    // data-URI d'un .gltf ne se lit pas, appris à la dure), TRONC plein
-    // + FEUILLAGE découpé — deux matériaux, chargés par primitive. Le
-    // maillage est en Z-up : redressé (x, y, z) → (x, z, −y), base
-    // recalée à y = 0.
-    let tree_lods = {
-        let dir = format!("{root}nature/tree");
-        let mut tex = |file: &str| -> f32 {
-            match image::open(format!("{dir}/Textures/{file}")) {
-                Ok(img) => {
-                    let rgba = img.to_rgba8();
-                    let resized = if rgba.dimensions() == (texture_dim, texture_dim) {
-                        rgba
-                    } else {
-                        image::imageops::resize(
-                            &rgba,
-                            texture_dim,
-                            texture_dim,
-                            image::imageops::FilterType::Triangle,
-                        )
-                    };
-                    layers.push(resized.into_raw());
-                    layers.len() as f32
-                }
-                Err(_) => {
-                    log::warn!("arbre : {file} absente");
-                    0.0
-                }
-            }
-        };
-        let leaf = tex("T_HP_Tree_Leaf.PNG");
-        let trunk = tex("T_HP_Tree_Trunk.PNG");
-        let trunk_n = tex("T_HP_Tree_Trunk_normal.PNG");
-        match crate::mesh::load_gltf_by_material(&format!("{dir}/Model/SM_HP_Tree.glb"), |mat| {
-            if mat.is_some_and(|m| m.contains("Leaf")) {
-                // 2.0 = feuillage : découpe alpha pour les rayons qui
-                // regardent, opaque pour les rayons d'ombre (le
-                // compromis sans OMM, comme l'herbe).
-                (leaf, 0.0, 0.0, 2.0)
-            } else {
-                (trunk, trunk_n, 0.0, 0.0)
-            }
-        }) {
-            Ok(mut tris) => {
-                let mut min_y = f32::INFINITY;
-                for t in &mut tris {
-                    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
-                        *v = [v[0], v[2], -v[1]];
-                        min_y = min_y.min(v[1]);
-                    }
-                    for n in [&mut t.n0, &mut t.n1, &mut t.n2] {
-                        *n = [n[0], n[2], -n[1]];
-                    }
-                }
-                for t in &mut tris {
-                    for v in [&mut t.v0, &mut t.v1, &mut t.v2] {
-                        v[1] -= min_y;
-                    }
-                }
-                // Les trois NIVEAUX. La décimation par grille rognait
-                // les feuilles (UV inchangés sur des sommets déplacés)
-                // et tuait les brindilles (triangles fins effondrés) :
-                // couronnes de feuilles COUPÉES qui FLOTTAIENT — vu à
-                // l'écran. Le feuillage s'éclaircit désormais par
-                // ÎLOTS ENTIERS (une feuille disparaît ou reste, jamais
-                // déformée) ; seul le BOIS du niveau lointain passe par
-                // la grille, caché sous sa couronne.
-                let (leaves, wood): (Vec<_>, Vec<_>) =
-                    tris.iter().copied().partition(|t| t.alpha_mask > 1.5);
-                let mut l1 = wood.clone();
-                l1.extend(crate::mesh::thin_foliage(&leaves, 2, 3));
-                let mut l2 = crate::mesh::decimate_grid(&wood, 0.5);
-                l2.extend(crate::mesh::thin_foliage(&leaves, 1, 3));
-                crate::mesh::cluster_reorder(&mut tris);
-                crate::mesh::cluster_reorder(&mut l1);
-                crate::mesh::cluster_reorder(&mut l2);
-                log::info!(
-                    "arbre en niveaux : {} / {} / {} triangles",
-                    tris.len(),
-                    l1.len(),
-                    l2.len()
-                );
-                vec![tris, l1, l2]
-            }
-            Err(err) => {
-                log::warn!("arbre non chargé : {err:#}");
-                Vec::new()
-            }
-        }
-    };
-
-    // LE PACK D'ARBRES v1 (Sketchfab, assets/nature/tree_pack_v1_gltf) :
-    // dix arbres de 7 à 17 m, feuillage en VRAIES feuilles 3D (pas de
-    // cartons alpha). Le pack livre ses arbres MÉLANGÉS dans des
-    // tranches par matériau ; mesh::split_tree_pack les rend un par un,
-    // pied posé à l'origine (voir sa doc et dump_tree_pack). S'il est
-    // là, il REMPLACE l'arbre unique — dix espèces valent mieux qu'une.
-    let tree_lods = {
-        let path = format!("{root}nature/tree_pack_v1_gltf/scene.gltf");
-        if !std::path::Path::new(&path).exists() {
-            tree_lods
-        } else {
-            let mut add = |img: image::RgbaImage| -> f32 {
-                let resized = if img.dimensions() == (texture_dim, texture_dim) {
-                    img
-                } else {
-                    image::imageops::resize(
-                        &img,
-                        texture_dim,
-                        texture_dim,
-                        image::imageops::FilterType::Triangle,
-                    )
-                };
-                layers.push(resized.into_raw());
-                layers.len() as f32
-            };
-            match crate::mesh::load_gltf_scene(&path, &mut add) {
-                Ok((tris, _)) => {
-                    let trees = crate::mesh::split_tree_pack(&tris, 300);
-                    let mut out = Vec::with_capacity(trees.len() * TREE_LODS);
-                    let mut totals = [0usize; TREE_LODS];
-                    for (mut tree, wood) in trees {
-                        // Les feuilles se déclarent FEUILLAGE (2.0) : le
-                        // shader leur donne alors la translucidité à
-                        // contre-jour et les garde opaques aux rayons
-                        // d'ombre. Sans ça, ces feuilles-ci — de vrais
-                        // petits volumes, pas des cartons troués — font
-                        // des dessous de couronne NOIRS (vu à l'écran).
-                        // Leurs textures n'ont pas de canal alpha : la
-                        // découpe ne perce rien, elle ne coûte rien.
-                        for t in &mut tree[wood..] {
-                            t.alpha_mask = 2.0;
-                        }
-                        // Les niveaux : le BOIS reste intact (il porte
-                        // la silhouette), les FEUILLES s'éclaircissent
-                        // par îlots entiers — une feuille disparaît ou
-                        // reste, jamais rognée.
-                        let (wood_tris, leaves) = tree.split_at(wood);
-                        let mut lods = vec![tree.clone()];
-                        for (num, den) in [(1u32, 2u32), (1, 4)] {
-                            let mut l = wood_tris.to_vec();
-                            l.extend(crate::mesh::thin_foliage(leaves, num, den));
-                            lods.push(l);
-                        }
-                        for (i, mut l) in lods.into_iter().enumerate() {
-                            crate::mesh::cluster_reorder(&mut l);
-                            totals[i] += l.len();
-                            out.push(l);
-                        }
-                    }
-                    log::info!(
-                        "pack d'arbres : {} espèces × {TREE_LODS} niveaux, \
-                         {} / {} / {} triangles au total",
-                        out.len() / TREE_LODS,
-                        totals[0],
-                        totals[1],
-                        totals[2]
-                    );
-                    out
-                }
-                Err(err) => {
-                    log::warn!("pack d'arbres non chargé : {err:#}");
-                    tree_lods
-                }
-            }
-        }
-    };
+    // Les ARBRES CALCULÉS (générateur de pz2, assets/flora) : chêne et
+    // bouleau, trois graines chacun — voir raytracer::trees.
+    let tree_lods = super::trees::procedural_trees(root, texture_dim, &mut layers);
 
     // Le BÂTIMENT vit dans sa HIÉRARCHIE D'AMAS (Nanite v2/v3) : le
     // DAG hors ligne (groupes de ~4 amas → QEM de moitié, frontières

@@ -1,0 +1,10 @@
+[package]
+name = "flora"
+version = "0.1.0"
+edition = "2021"
+description = "Le générateur d'arbres de pz2 : des arbres calculés depuis une poignée de nombres."
+
+[dependencies]
+glam = { workspace = true }
+ron = "0.8"
+serde = { version = "1", features = ["derive"] }
