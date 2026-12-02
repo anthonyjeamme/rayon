@@ -1546,7 +1546,8 @@ mod tests {
 /// d'apparition, chacun d'une matière que le moteur sait rendre — chrome
 /// poli, or brossé, cuivre, verre, laque noire, plastique rouge, pierre,
 /// acier — et chacun sa lanterne colorée sous potence, tournée vers le
-/// centre. De quoi voir d'un coup d'œil les reflets nets et flous, la
+/// centre ; plus un grand MIROIR plan derrière le cercle. De quoi voir
+/// d'un coup d'œil les reflets nets et flous, la
 /// réfraction, les ombres douces et la lumière colorée qui rebondit.
 ///
 /// Chaque pylône appartient au chunk qui contient son pied (le cercle
@@ -1629,5 +1630,35 @@ fn showcase(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLi
             Vec3::new(0.36, 0.0, 0.0),
             [power * tint[0], power * tint[1], power * tint[2]],
         ));
+    }
+
+    // LE MIROIR : un grand panneau plan, métal poli à 98 % et rugosité
+    // nulle — un vrai miroir de salle de bains, là où le chrome du
+    // pylône n'offre qu'une face de 52 cm. Posé derrière le cercle, entre
+    // la laque noire et le plastique rouge, face au centre : on s'y voit
+    // dès l'apparition. Sur une diagonale, pour que le panneau entier
+    // tienne dans un seul chunk.
+    let a = 225.0f32.to_radians();
+    let (x, z) = (center.x + 10.0 * a.cos(), center.z + 10.0 * a.sin());
+    if ((x / CHUNK_SIZE).floor() as i32, (z / CHUNK_SIZE).floor() as i32) == (cx, cz) {
+        let ground = -1.0 + terrain_height(x, z) - 0.3;
+        // Le socle de pierre sombre, puis le panneau (mince dans le sens
+        // du rayon, large de 2,4 m, haut de 2,6 m).
+        push_box(
+            Vec3::new(x, ground + 0.25, z),
+            Vec3::new(0.2, 0.25, 1.3),
+            -a,
+            [0.16, 0.16, 0.17],
+            Finish::Gloss(0.7),
+            solid,
+        );
+        push_box(
+            Vec3::new(x, ground + 0.5 + 1.3, z),
+            Vec3::new(0.04, 1.3, 1.2),
+            -a,
+            [0.98, 0.98, 0.98],
+            Finish::Metal(0.0),
+            solid,
+        );
     }
 }
