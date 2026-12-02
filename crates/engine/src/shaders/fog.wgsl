@@ -76,6 +76,17 @@ struct FogUniforms {
     dust_density: f32,
     dust_max: vec3f,
     dust_g: f32,
+    // Les deux OUVERTURES du volume clos (rectangles à x constant) :
+    // le ciel n'entre dans la poussière que par elles.
+    open0_min: vec3f,
+    open_count: u32,
+    open0_max: vec3f,
+    // L'épaisseur du mur percé (m).
+    open_wall: f32,
+    open1_min: vec3f,
+    open_pad1: f32,
+    open1_max: vec3f,
+    open_pad2: f32,
 };
 
 @group(0) @binding(0) var<uniform> f: FogUniforms;
@@ -186,6 +197,46 @@ fn visible_along(p: vec3f, dir: vec3f, len: f32) -> f32 {
     return select(1.0, 0.0, hit.kind != RAY_QUERY_INTERSECTION_NONE);
 }
 
+// Le terme d'un coin dans l'angle solide d'un rectangle vu de face, à
+// la distance d de son plan.
+fn corner_angle(y: f32, z: f32, d: f32) -> f32 {
+    return atan(y * z / (d * sqrt(d * d + y * y + z * z)));
+}
+
+// La part de ciel que p reçoit par UNE ouverture (rectangle à x
+// constant, de lo à hi, percé dans un mur épais de `wall`) : la fraction
+// de la sphère qu'elle occupe vue de p, si rien ne la cache.
+//
+// Un rayon tiré au hasard ne trouvait la porte qu'une fois sur cent et
+// plus : chaque case clignotait — le grain de la salle (captures du
+// 2026-12-02). Ici, plus de hasard dans la mesure : ce que p voit à
+// travers le mur est l'intersection du rectangle intérieur et du
+// rectangle extérieur (ramené sur le plan intérieur), et son angle
+// solide a une formule fermée. Il ne reste qu'UN rayon, vers un point de
+// cette fenêtre utile, pour ce qui passe devant (le personnage).
+fn opening_sky(p: vec3f, lo: vec3f, hi: vec3f, wall: f32, h1: f32, h2: f32) -> f32 {
+    let d = max(abs(lo.x - p.x), 0.05);
+    // Les modules des murs débordent de 2 cm : l'ouverture réelle est un
+    // peu plus étroite.
+    let a_in = lo.yz - p.yz + vec2f(0.03);
+    let b_in = hi.yz - p.yz - vec2f(0.03);
+    let k = d / (d + wall);
+    let a = max(a_in, a_in * k);
+    let b = min(b_in, b_in * k);
+    if a.x >= b.x || a.y >= b.y {
+        return 0.0;
+    }
+    let omega = abs(
+        corner_angle(b.x, b.y, d) - corner_angle(a.x, b.y, d)
+            - corner_angle(b.x, a.y, d) + corner_angle(a.x, a.y, d)
+    );
+    let t = mix(a, b, vec2f(h1, h2));
+    let v = vec3f(lo.x - p.x, t.x, t.y);
+    let r = length(v);
+    // Jusqu'à la face extérieure du mur.
+    return omega / 12.566371 * visible_along(p, v / r, r / k);
+}
+
 fn ray_dir(uv: vec2f, fwd: vec3f, right: vec3f, up: vec3f, hw: f32, hh: f32) -> vec3f {
     return normalize(fwd + (uv.x * 2.0 - 1.0) * hw * right + (1.0 - uv.y * 2.0) * hh * up);
 }
@@ -232,10 +283,12 @@ fn inject_main(@builtin(global_invocation_id) gid: vec3u) {
     if in_dust {
         let h = hash3(vec3i(gid) + vec3i(i32(f.frame) * 7919, i32(f.frame) * 104729, 0));
         let h2 = hash3(vec3i(gid) + vec3i(31, i32(f.frame) * 15485863, 17));
-        let r = sqrt(h);
-        let phi = 6.2831853 * h2;
-        let sdir = vec3f(r * cos(phi), sqrt(max(1.0 - h, 0.0)), r * sin(phi));
-        sky_vis = visible_along(p, sdir, 500.0);
+        sky_vis = 0.0;
+        if f.open_count > 0u {
+            sky_vis += opening_sky(p, f.open0_min, f.open0_max, f.open_wall, h, h2);
+            sky_vis += opening_sky(p, f.open1_min, f.open1_max, f.open_wall, h2, h);
+        }
+        sky_vis = min(sky_vis, 1.0);
     }
     var s = f.sky * sky_vis * (0.9 * (fog + air + dust) + ray);
     // … et le soleil, s'il atteint la case, filtré par la phase de

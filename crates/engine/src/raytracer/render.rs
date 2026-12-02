@@ -682,6 +682,7 @@ impl RayTracer {
         const DUST_DENSITY: f32 = 0.12;
         const DUST_G: f32 = 0.55;
         let dust = crate::world::hall_dust();
+        let openings = crate::world::hall_openings();
         let uniforms = RtUniforms {
             eye: camera.eye.to_array(),
             time: time_secs,
@@ -832,6 +833,14 @@ impl RayTracer {
                     dust_density: if dust.is_some() { DUST_DENSITY } else { 0.0 },
                     dust_max: dust.map_or([0.0; 3], |d| d.1),
                     dust_g: DUST_G,
+                    open0_min: openings.map_or([0.0; 3], |o| o[0].0),
+                    open_count: if openings.is_some() { 2 } else { 0 },
+                    open0_max: openings.map_or([0.0; 3], |o| o[0].1),
+                    open_wall: crate::world::HALL_WALL,
+                    open1_min: openings.map_or([0.0; 3], |o| o[1].0),
+                    open_pad1: 0.0,
+                    open1_max: openings.map_or([0.0; 3], |o| o[1].1),
+                    open_pad2: 0.0,
                 },
             );
         }

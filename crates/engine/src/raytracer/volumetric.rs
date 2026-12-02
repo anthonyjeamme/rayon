@@ -62,6 +62,17 @@ pub(crate) struct FogUniforms {
     pub(crate) dust_density: f32,
     pub(crate) dust_max: [f32; 3],
     pub(crate) dust_g: f32,
+    /// Les deux OUVERTURES du volume clos (voir world::hall_openings) :
+    /// rectangles (min, max) à x constant ; `open_count` en compte 0 ou 2.
+    pub(crate) open0_min: [f32; 3],
+    pub(crate) open_count: u32,
+    pub(crate) open0_max: [f32; 3],
+    /// L'épaisseur du mur percé (m).
+    pub(crate) open_wall: f32,
+    pub(crate) open1_min: [f32; 3],
+    pub(crate) open_pad1: f32,
+    pub(crate) open1_max: [f32; 3],
+    pub(crate) open_pad2: f32,
 }
 
 pub(crate) struct FogGrid {

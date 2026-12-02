@@ -1885,7 +1885,7 @@ fn showcase(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLi
 const HALL_X: [f32; 2] = [36.0, 56.0];
 const HALL_Z: [f32; 2] = [-6.0, 6.0];
 const HALL_HEIGHT: f32 = 7.0;
-const HALL_WALL: f32 = 0.4;
+pub(crate) const HALL_WALL: f32 = 0.4;
 
 /// Le plancher de la salle (y monde) et le bas de ses fondations : au-
 /// dessus du point le plus haut du terrain sous elle, et sous le plus bas.
@@ -1917,6 +1917,21 @@ pub fn hall_dust() -> Option<([f32; 3], [f32; 3])> {
         [HALL_X[0], floor, HALL_Z[0]],
         [HALL_X[1], floor + HALL_HEIGHT, HALL_Z[1]],
     ))
+}
+
+/// Les OUVERTURES de la salle (Gap), vues de l'intérieur : la porte
+/// (ouest) puis la fente (est), chacune un rectangle (min, max) posé sur
+/// la face INTÉRIEURE de son mur (x constant). La poussière ne reçoit le
+/// ciel que par elles : la grille de brume les vise directement.
+pub fn hall_openings() -> Option<[([f32; 3], [f32; 3]); 2]> {
+    if world_kind() != WorldKind::Gap {
+        return None;
+    }
+    let (floor, _) = hall_levels();
+    Some([
+        ([HALL_X[0], floor, -0.8], [HALL_X[0], floor + 2.6, 0.8]),
+        ([HALL_X[1], floor + 0.8, -0.3], [HALL_X[1], floor + 6.2, 0.3]),
+    ])
 }
 
 /// Les arbres de Gap laissent la salle et son côté soleil dégagés (une
