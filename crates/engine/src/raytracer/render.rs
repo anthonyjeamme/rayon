@@ -83,6 +83,11 @@ pub(crate) struct RtUniforms {
     /// La direction vers la lumière (−vers le soleil) ; 0 = l'historique.
     sun: [f32; 3],
     sun_pad: f32,
+    /// L'air : aérosols (densité, diffusion vers l'avant), molécules.
+    air_density: f32,
+    air_g: f32,
+    rayleigh: f32,
+    air_pad: f32,
 }
 
 impl RayTracer {
@@ -659,7 +664,7 @@ impl RayTracer {
         // matérielle (ses rayons d'ombre passent par le TLAS) et monde
         // ouvert — jamais dans les tests.
         let fog_grid_on = self.fog_volumetric
-            && self.fog.density > 0.0
+            && (self.fog.density > 0.0 || self.air.density > 0.0 || self.air.rayleigh > 0.0)
             && self.resident_radius < 0
             && matches!(self.traversal, Traversal::Hardware);
         let uniforms = RtUniforms {
@@ -736,6 +741,10 @@ impl RayTracer {
                 None => [0.0; 3],
             },
             sun_pad: 0.0,
+            air_density: self.air.density,
+            air_g: self.air.g,
+            rayleigh: self.air.rayleigh,
+            air_pad: 0.0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -791,9 +800,13 @@ impl RayTracer {
                     near: 0.0,
                     far: 0.0,
                     patchiness: self.fog_patchiness,
-                    pad0: 0.0,
+                    air_density: self.air.density,
                     dims: [0; 3],
-                    pad1: 0,
+                    air_g: self.air.g,
+                    rayleigh: self.air.rayleigh,
+                    pad1: 0.0,
+                    pad2: 0.0,
+                    pad3: 0.0,
                 },
             );
         }

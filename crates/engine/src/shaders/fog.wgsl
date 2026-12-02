@@ -60,9 +60,16 @@ struct FogUniforms {
     far: f32,
     // Le contraste des bancs : 0 = brume lisse, 1 = bancs francs.
     patchiness: f32,
-    pad0: f32,
+    // L'AIR : aérosols (densité au niveau de base, 1/m) et leur
+    // diffusion vers l'avant ; molécules (Rayleigh, ×1 = niveau de la
+    // mer).
+    air_density: f32,
     dims: vec3u,
-    pad1: u32,
+    air_g: f32,
+    rayleigh: f32,
+    pad1: f32,
+    pad2: f32,
+    pad3: f32,
 };
 
 @group(0) @binding(0) var<uniform> f: FogUniforms;
@@ -131,6 +138,14 @@ fn density_at(p: vec3f) -> f32 {
     return layer * m;
 }
 
+const RAYLEIGH_RGB: vec3f = vec3f(5.8e-6, 13.5e-6, 33.1e-6);
+const AIR_SCALE: f32 = 1200.0;
+const RAYLEIGH_SCALE: f32 = 8000.0;
+
+fn rayleigh_phase(cos_t: f32) -> f32 {
+    return 0.0596831 * (1.0 + cos_t * cos_t);
+}
+
 fn hg_phase(cos_t: f32, g: f32) -> f32 {
     let d = 1.0 + g * g - 2.0 * g * cos_t;
     return (1.0 - g * g) / (12.566371 * pow(max(d, 1e-4), 1.5));
@@ -184,14 +199,26 @@ fn inject_main(@builtin(global_invocation_id) gid: vec3u) {
     let d = slice_depth(f32(gid.z) + jit);
     let p = f.eye + dir * d;
 
-    let sigma_t = density_at(p);
-    var light = f.sky;
-    if f.sun_on > 0.5 && sigma_t > 1e-7 {
+    // Trois couches dans la case : la brume (bancs), les aérosols et les
+    // molécules — l'AIR, partout, qui rend les rayons de soleil visibles
+    // même sans brume (l'air n'est jamais vide).
+    let fog = select(0.0, density_at(p), f.density > 0.0);
+    let air = f.air_density * exp(clamp(-(p.y - f.base) / AIR_SCALE, -60.0, 60.0));
+    let ray = RAYLEIGH_RGB * f.rayleigh * exp(clamp(-(p.y - f.base) / RAYLEIGH_SCALE, -60.0, 60.0));
+    let sigma_t = fog + air + (ray.x + ray.y + ray.z) / 3.0;
+    // Le ciel (albédo 0,9 pour brume et aérosols)…
+    var s = f.sky * (0.9 * (fog + air) + ray);
+    // … et le soleil, s'il atteint la case, filtré par la phase de
+    // chaque couche (les aérosols renvoient surtout vers l'avant).
+    if f.sun_on > 0.5 && sigma_t > 1e-9 {
         let cos_t = dot(dir, f.to_sun);
-        light += f.sun_energy * 3.14159265 * hg_phase(cos_t, f.g) * sun_visible(p);
+        s += f.sun_energy * 3.14159265 * sun_visible(p) * (
+            fog * 0.9 * hg_phase(cos_t, f.g)
+                + air * 0.9 * hg_phase(cos_t, f.air_g)
+                + ray * rayleigh_phase(cos_t)
+        );
     }
-    // Albédo de la brume : 0,9 (des gouttelettes, presque sans absorption).
-    let cur = vec4f(light * sigma_t * 0.9, sigma_t);
+    let cur = vec4f(s, sigma_t);
 
     // L'historique : la même position du monde, vue par la caméra d'hier.
     var out = cur;
@@ -236,7 +263,7 @@ fn integrate_main(@builtin(global_invocation_id) gid: vec3u) {
         // elle-même — juste à toute épaisseur.
         let tk = exp(-sigma_t * dt);
         var sint = s * dt;
-        if sigma_t > 1e-7 {
+        if sigma_t > 1e-9 {
             sint = s * (1.0 - tk) / sigma_t;
         }
         acc += trans * sint;

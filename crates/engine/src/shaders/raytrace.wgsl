@@ -123,6 +123,14 @@ struct RtUniforms {
     sun_y: f32,
     sun_z: f32,
     sun_pad: f32,
+    // L'AIR (voir fog_segment) : les aérosols (poussières, humidité
+    // fine — densité au niveau de base, 1/m, et leur diffusion vers
+    // l'avant) et les molécules (Rayleigh, ×1 = l'air au niveau de la
+    // mer). Ils sont partout, à toutes les altitudes, brume ou pas.
+    air_density: f32,
+    air_g: f32,
+    rayleigh: f32,
+    air_pad: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -630,17 +638,33 @@ fn sky_radiance(rd: vec3f) -> vec3f {
 // fog_density = 0 : aucune brume, et rien ne change au bit près (la
 // démo et ses références n'en ont pas).
 
-// L'épaisseur optique le long de ro + s·rd, s ∈ [0, t].
-fn fog_optical_depth(ro: vec3f, rd: vec3f, t: f32) -> f32 {
-    let h = max(u.fog_height, 1.0);
-    let d0 = u.fog_density * exp(clamp(-(ro.y - u.fog_base) / h, -60.0, 60.0));
+// L'épaisseur optique d'une couche de densité d0·exp(−(y − base)/h) le
+// long de ro + s·rd, s ∈ [0, t] — intégrée exactement.
+fn layer_depth(ro: vec3f, rd: vec3f, t: f32, d0: f32, base: f32, h: f32) -> f32 {
+    let hh = max(h, 1.0);
+    let d = d0 * exp(clamp(-(ro.y - base) / hh, -60.0, 60.0));
     let tt = min(t, 2e5);
-    let k = rd.y / h;
+    let k = rd.y / hh;
     if abs(k * tt) < 1e-4 {
-        return d0 * tt;
+        return d * tt;
     }
-    return d0 * (1.0 - exp(clamp(-k * tt, -60.0, 60.0))) / k;
+    return d * (1.0 - exp(clamp(-k * tt, -60.0, 60.0))) / k;
 }
+
+// La BRUME de hauteur seule (compat : l'épaisseur que la grille ne voit
+// pas au-delà de son bout).
+fn fog_optical_depth(ro: vec3f, rd: vec3f, t: f32) -> f32 {
+    return layer_depth(ro, rd, t, u.fog_density, u.fog_base, u.fog_height);
+}
+
+// Les coefficients de Rayleigh de l'air au niveau de la mer (1/m) : le
+// bleu se diffuse ~6× plus que le rouge — le ciel bleu, les crêtes
+// lointaines bleutées.
+const RAYLEIGH_RGB: vec3f = vec3f(5.8e-6, 13.5e-6, 33.1e-6);
+// Les hauteurs d'échelle (m) : les aérosols restent bas, les molécules
+// montent haut.
+const AIR_SCALE: f32 = 1200.0;
+const RAYLEIGH_SCALE: f32 = 8000.0;
 
 // La phase de Henyey-Greenstein (normalisée sur la sphère).
 fn hg_phase(cos_t: f32, g: f32) -> f32 {
@@ -648,38 +672,39 @@ fn hg_phase(cos_t: f32, g: f32) -> f32 {
     return (1.0 - g * g) / (12.566371 * pow(max(d, 1e-4), 1.5));
 }
 
-// La couleur de ce que la brume renvoie, par unité d'opacité.
-fn fog_colour(rd: vec3f) -> vec3f {
-    // Le ciel à l'horizon de cette direction : la brume lointaine se
-    // fond dans l'horizon, sans liseré.
-    var c: vec3f;
+// La phase de Rayleigh (molécules).
+fn rayleigh_phase(cos_t: f32) -> f32 {
+    return 0.0596831 * (1.0 + cos_t * cos_t);
+}
+
+// La lumière du CIEL que reçoit l'air dans cette direction.
+fn fog_sky(rd: vec3f) -> vec3f {
     if u.sky_textured == 1u {
         // Le ciel en IMAGE (la nuit, le couchant) porte des nuages et des
         // silhouettes près de l'horizon : le lire dans la direction du
         // rayon striait la brume de colonnes (capture de nuit,
         // 2026-12-02). On prend sa MOYENNE sur huit directions à 20° de
         // hauteur — une brume d'une seule teinte.
-        c = vec3f(0.0);
+        var c = vec3f(0.0);
         for (var k = 0u; k < 8u; k++) {
             let a = f32(k) * 0.785398;
             c += sky_radiance(normalize(vec3f(cos(a), 0.36, sin(a))));
         }
-        c *= 0.125;
-    } else {
-        let flat = normalize(vec3f(rd.x, 0.12, rd.z) + vec3f(0.0, 1e-4, 0.0));
-        c = sky_radiance(flat);
+        return c * 0.125;
     }
-    if u.sun_enabled == 1u {
-        // Le soleil : son éclairement (SUN_ENERGY·π, comme les surfaces)
-        // × la phase, × l'albédo de la brume (0,9 : des gouttelettes).
-        let cos_t = dot(rd, -light_dir());
-        c += sun_energy() * 3.14159265 * hg_phase(cos_t, u.fog_g) * 0.9;
-    }
-    return c;
+    let flat = normalize(vec3f(rd.x, 0.12, rd.z) + vec3f(0.0, 1e-4, 0.0));
+    return sky_radiance(flat);
 }
 
-// Le segment ro → ro + t·rd à travers la brume : (lumière renvoyée,
-// transmittance). t = 1e30 : un rayon qui part au ciel.
+// Le segment ro → ro + t·rd à travers l'air et la brume : (lumière
+// renvoyée, transmittance). t = 1e30 : un rayon qui part au ciel.
+//
+// Trois couches, chacune intégrée exactement : la BRUME de hauteur, les
+// AÉROSOLS (partout, diffusion vers l'avant : l'air s'allume autour du
+// soleil) et les MOLÉCULES (Rayleigh, bleues). Sans ombres ici — c'est
+// la grille volumétrique qui les porte, près de l'œil ; ceci couvre le
+// lointain et les reflets. (Transmittance grise : la moyenne de
+// Rayleigh ; la teinte bleue vient de ce que l'air renvoie.)
 struct FogSeg {
     inscatter: vec3f,
     transmittance: f32,
@@ -689,12 +714,31 @@ fn fog_segment(ro: vec3f, rd: vec3f, t: f32) -> FogSeg {
     var f: FogSeg;
     f.inscatter = vec3f(0.0);
     f.transmittance = 1.0;
-    if u.fog_density <= 0.0 || u.furnace != 0u {
+    if (u.fog_density <= 0.0 && u.air_density <= 0.0 && u.rayleigh <= 0.0) || u.furnace != 0u {
         return f;
     }
-    let tr = exp(-fog_optical_depth(ro, rd, t));
+    let tau_f = layer_depth(ro, rd, t, u.fog_density, u.fog_base, u.fog_height);
+    let tau_a = layer_depth(ro, rd, t, u.air_density, u.fog_base, AIR_SCALE);
+    let tau_r = RAYLEIGH_RGB * layer_depth(ro, rd, t, u.rayleigh, u.fog_base, RAYLEIGH_SCALE);
+    let tau = tau_f + tau_a + (tau_r.x + tau_r.y + tau_r.z) / 3.0;
+    if tau <= 1e-9 {
+        return f;
+    }
+    let tr = exp(-tau);
+    // Ce que chaque couche renvoie, pondéré par sa part d'épaisseur :
+    // le ciel (albédo 0,9 pour brume et aérosols), et le soleil filtré
+    // par la phase de chacune.
+    var c = fog_sky(rd) * (0.9 * (tau_f + tau_a) + tau_r);
+    if u.sun_enabled == 1u {
+        let cos_t = dot(rd, -light_dir());
+        c += sun_energy() * 3.14159265 * (
+            tau_f * 0.9 * hg_phase(cos_t, u.fog_g)
+                + tau_a * 0.9 * hg_phase(cos_t, u.air_g)
+                + tau_r * rayleigh_phase(cos_t)
+        );
+    }
     f.transmittance = tr;
-    f.inscatter = fog_colour(rd) * (1.0 - tr);
+    f.inscatter = c / tau * (1.0 - tr);
     return f;
 }
 
@@ -1946,7 +1990,7 @@ fn trace_path(
         // La BRUME du segment (sauf celui de la caméra, traité à part
         // dans main) : ce qu'elle renvoie s'ajoute, ce qu'elle cache
         // s'atténue — reflets, rebonds et rayons qui partent au ciel.
-        if bounce > 0u && u.fog_density > 0.0 {
+        if bounce > 0u && (u.fog_density > 0.0 || u.air_density > 0.0 || u.rayleigh > 0.0) {
             let fs = fog_segment(ro, rd, select(1e30, hit.t, hit.ok));
             radiance += throughput * fs.inscatter;
             throughput *= fs.transmittance;

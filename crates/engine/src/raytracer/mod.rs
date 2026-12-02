@@ -197,6 +197,8 @@ pub struct RayTracer {
     pub fog_patchiness: f32,
     /// L'HEURE du soleil (Gap) — None : le soleil historique, fixe.
     pub sun_hour: Option<f32>,
+    /// L'AIR (aérosols + molécules) : nul hors Gap.
+    pub air: Air,
     /// La forêt de Gap (None ailleurs).
     forest: Option<std::sync::Arc<forest::Forest>>,
     /// La base d'attributs de chaque tuile d'horizon dans static_region
@@ -811,6 +813,11 @@ impl RayTracer {
             fog_patchiness: 0.85,
             // Gap : un soleil bas de matin (7 h 30, ~23° de haut).
             sun_hour: (crate::world::world_kind() == crate::world::WorldKind::Gap).then_some(7.5),
+            air: if crate::world::world_kind() == crate::world::WorldKind::Gap {
+                Air::CLEAR_MOUNTAIN
+            } else {
+                Air::NONE
+            },
             forest,
             far_bases: Vec::new(),
             tlas_flora_end: 0,
@@ -833,9 +840,11 @@ impl RayTracer {
             sun_enabled: !gap_night(),
             sky_day: !gap_night(),
             fog_via_dlss: true,
-            // (RAYON_SANS_BRUME : Gap sans brume — l'A/B du banc.)
+            // Gap : PAS de brume de hauteur par défaut (« on oublie un
+            // moment la brume », 2026-12-02) — l'air seul ; RAYON_BRUME
+            // la remet au départ, la touche B en jeu.
             fog: if crate::world::world_kind() == crate::world::WorldKind::Gap
-                && std::env::var_os("RAYON_SANS_BRUME").is_none()
+                && std::env::var_os("RAYON_BRUME").is_some()
             {
                 Fog::GAP_MORNING
             } else {
@@ -1119,6 +1128,29 @@ impl Fog {
     /// 0,0014 noyait la vue face au soleil bas, la brume s'y allumant
     /// toute (diffusion vers l'avant) — 0,0009, g = 0,5.
     pub const GAP_MORNING: Fog = Fog { density: 0.0009, height: 150.0, base: -1.0, g: 0.5 };
+}
+
+/// L'AIR : il n'est jamais vide. Des AÉROSOLS (poussières, pollen,
+/// humidité fine) — partout, à toutes les altitudes, avec une diffusion
+/// surtout vers l'avant : face au soleil, l'air s'allume, et l'ombre
+/// d'un arbre le découpe en rayons — et des MOLÉCULES (Rayleigh) qui
+/// bleuissent le lointain.
+#[derive(Clone, Copy, Debug)]
+pub struct Air {
+    /// Aérosols au niveau de base (1/m) — la visibilité vaut ~3/densité.
+    pub density: f32,
+    /// Leur asymétrie (0 = partout pareil, → 1 = tout vers l'avant).
+    pub g: f32,
+    /// Les molécules : ×1 = l'air au niveau de la mer.
+    pub rayleigh: f32,
+}
+
+impl Air {
+    pub const NONE: Air = Air { density: 0.0, g: 0.75, rayleigh: 0.0 };
+    /// Un air de montagne clair (Gap, 2026-12-02) : ~25 km de
+    /// visibilité, aérosols vers l'avant (g = 0,75), Rayleigh à ~0,9
+    /// (l'air de la cuvette, ~700 m d'altitude).
+    pub const CLEAR_MOUNTAIN: Air = Air { density: 1.2e-4, g: 0.75, rayleigh: 0.9 };
 }
 
 /// Le ciel de la nuit de Gap : bien plus sombre que le crépuscule des

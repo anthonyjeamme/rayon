@@ -49,9 +49,13 @@ pub(crate) struct FogUniforms {
     pub(crate) near: f32,
     pub(crate) far: f32,
     pub(crate) patchiness: f32,
-    pub(crate) pad0: f32,
+    pub(crate) air_density: f32,
     pub(crate) dims: [u32; 3],
-    pub(crate) pad1: u32,
+    pub(crate) air_g: f32,
+    pub(crate) rayleigh: f32,
+    pub(crate) pad1: f32,
+    pub(crate) pad2: f32,
+    pub(crate) pad3: f32,
 }
 
 pub(crate) struct FogGrid {
