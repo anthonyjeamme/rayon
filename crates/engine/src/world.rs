@@ -104,10 +104,13 @@ pub fn world_kind() -> WorldKind {
 /// résident se cale dessus. Bornée à ±384 m, le domaine de la coquille
 /// fine.
 pub fn shell_tile_of(eye: Vec3) -> (i32, i32) {
-    (
-        ((eye.x / SHELL_TILE).floor() as i32).clamp(-7, 6),
-        ((eye.z / SHELL_TILE).floor() as i32).clamp(-7, 6),
-    )
+    let t = ((eye.x / SHELL_TILE).floor() as i32, (eye.z / SHELL_TILE).floor() as i32);
+    // GAP est ouvert : l'horizon se recentre sur le joueur
+    // (raytracer::horizon), le carré le suit partout.
+    if world_kind() == WorldKind::Gap {
+        return t;
+    }
+    (t.0.clamp(-7, 6), t.1.clamp(-7, 6))
 }
 
 /// La tuile à garder, vue de l'œil et de celle où l'on est DÉJÀ.
@@ -277,6 +280,22 @@ fn gnoise_cpu(px: f32, pz: f32) -> f32 {
     a + (b - a) * sx + (c - a) * sz + (a - b - c + d) * sx * sz
 }
 
+/// Le micro-relief CUIT dans le niveau fin (voir terrain_patch) : la
+/// carte de déplacement du sol (±7,5 cm), fondue depuis le plateau du
+/// spawn, effacée dans les flaques (jumeau exact du puddle_mask du
+/// shader — sinon les miroirs se facettent). Une seule formule pour le
+/// maillage et la collision.
+fn ground_disp_offset(d: &crate::displace::HeightMap, x: f32, z: f32) -> f32 {
+    let r = x.abs().max(z.abs());
+    let fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
+    let puddle = smoothstep(0.68, 0.74, gnoise_cpu(x * 0.35 + 37.0, z * 0.35 + 91.0));
+    (d.sample(x / 2.5, z / 2.5) - 0.5) * 0.15 * fade * (1.0 - puddle)
+}
+
+/// La carte de déplacement du sol que le MONDE cuit (la première posée
+/// par set_ground_disp) — pour que la collision lise le même relief.
+static GROUND_DISP: std::sync::OnceLock<crate::displace::HeightMap> = std::sync::OnceLock::new();
+
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -305,6 +324,28 @@ pub fn terrain_patch(
     ground: BrickMaps,
     disp: Option<&crate::displace::HeightMap>,
 ) -> Vec<Triangle> {
+    terrain_patch_bordered(origin, size, cells, ground, disp, None)
+}
+
+/// [`terrain_patch`] pour une tuile de COQUILLE d'horizon, qui peut
+/// toucher la coquille suivante, plus grossière : `outer = (rect, pas)`,
+/// le bord extérieur de la coquille (`[x0, z0, x1, z1]`) et le pas des
+/// cellules de la voisine. Les sommets posés SUR ce bord prennent la hauteur du
+/// bord de la voisine — ses sommets (relief bande-limité à SON pas),
+/// reliés en ligne droite — : les deux côtés tombent sur le même
+/// segment, plus de fente. Sans ça, sur un vrai relief (Gap), la
+/// coquille fine et la grossière s'écartaient de plusieurs mètres et
+/// les jupes ne couvraient plus : les FENTES NOIRES au loin (capture
+/// d'Anthony, 2026-12-02). L'intérieur fond vers son propre relief sur
+/// un pas de la voisine.
+pub fn terrain_patch_bordered(
+    origin: Vec3,
+    size: f32,
+    cells: usize,
+    ground: BrickMaps,
+    disp: Option<&crate::displace::HeightMap>,
+    outer: Option<([f32; 4], f32)>,
+) -> Vec<Triangle> {
     let step = size / cells as f32;
     // Le relief BANDE-LIMITÉ à la cellule (voir terrain_height_cell) —
     // sauf au niveau le plus fin, qui reste la fonction pleine au bit
@@ -316,22 +357,12 @@ pub fn terrain_patch(
         // micro-relief de la carte du pack (±7,5 cm), en UV monde
         // continus (mêmes répétitions que la texture, 2,5 m). Fondu
         // depuis le plateau du spawn — le mobilier y pose sa base à
-        // plat, et les références des tests avec lui. DETTE : la
-        // collision (terrain_height) l'ignore — les pieds flottent ou
-        // s'enfoncent d'au plus ~8 cm sur le relief cuit.
+        // plat, et les références des tests avec lui. La collision du
+        // viewer (terrain_height_render) l'ajoute aussi ; terrain_height,
+        // la fonction pleine, l'ignore.
         if band == 0.0 {
             if let Some(d) = disp {
-                let r = x.abs().max(z.abs());
-                let fade = ((r - 8.0) / 10.0).clamp(0.0, 1.0);
-                // L'eau des FLAQUES reste PLATE : le relief s'efface
-                // dans leurs zones (jumeau exact du puddle_mask du
-                // shader — sinon les miroirs se facettent).
-                let puddle = smoothstep(
-                    0.68,
-                    0.74,
-                    gnoise_cpu(x * 0.35 + 37.0, z * 0.35 + 91.0),
-                );
-                h += (d.sample(x / 2.5, z / 2.5) - 0.5) * 0.15 * fade * (1.0 - puddle);
+                h += ground_disp_offset(d, x, z);
             }
         }
         h
@@ -362,7 +393,18 @@ pub fn terrain_patch(
     };
     // L'intérieur : du bord vers le cœur, la langue commune FOND vers
     // le relief fin du niveau (displacement compris) sur 2 m.
-    let h_smooth = |x: f32, z: f32| -> f32 {
+    // Le bord EXTÉRIEUR de la coquille, dans la langue de la voisine
+    // grossière : ses ancres tous les `cs` mètres, à SA bande.
+    let outer_h = |x: f32, z: f32, along_z: bool, cs: f32| -> f32 {
+        let hc = |x: f32, z: f32| terrain_height_cell(x, z, cs);
+        let c = if along_z { z } else { x };
+        let k = (c / cs).floor();
+        let t = c / cs - k;
+        let (ca, cb) = (k * cs, k * cs + cs);
+        let (ha, hb) = if along_z { (hc(x, ca), hc(x, cb)) } else { (hc(ca, z), hc(cb, z)) };
+        ha + (hb - ha) * t
+    };
+    let h_inner = |x: f32, z: f32| -> f32 {
         if !stitch {
             return h_fine(x, z);
         }
@@ -370,6 +412,28 @@ pub fn terrain_patch(
         let w = smoothstep(0.0, 2.0, d);
         let c = h2(x, z);
         c + (h_fine(x, z) - c) * w
+    };
+    let h_smooth = |x: f32, z: f32| -> f32 {
+        let h = h_inner(x, z);
+        let Some((r, cs)) = outer else {
+            return h;
+        };
+        // Près du bord extérieur : on FOND vers la hauteur de la
+        // voisine sur un de ses pas (le bord le plus proche décide).
+        let (dx0, dx1) = (x - r[0], r[2] - x);
+        let (dz0, dz1) = (z - r[1], r[3] - z);
+        let (dx, dz) = (dx0.min(dx1), dz0.min(dz1));
+        let d = dx.min(dz);
+        if d >= cs {
+            return h;
+        }
+        let b = if dx <= dz {
+            outer_h(if dx0 <= dx1 { r[0] } else { r[2] }, z, true, cs)
+        } else {
+            outer_h(x, if dz0 <= dz1 { r[1] } else { r[3] }, false, cs)
+        };
+        let w = smoothstep(0.0, cs, d.max(0.0));
+        b + (h - b) * w
     };
     let n_at = |x: f32, z: f32| -> Vec3 {
         let e = 0.18;
@@ -384,7 +448,13 @@ pub fn terrain_patch(
             let z = origin.z + j as f32 * step;
             let on_x_edge = i == 0 || i == cells;
             let on_z_edge = j == 0 || j == cells;
-            let h = if stitch && (on_x_edge || on_z_edge) {
+            let on_outer_x = outer.is_some_and(|(r, _)| x == r[0] || x == r[2]);
+            let on_outer_z = outer.is_some_and(|(r, _)| z == r[1] || z == r[3]);
+            let h = if let (Some((_, cs)), true) = (outer, on_outer_x || on_outer_z) {
+                // Sur le bord extérieur : la langue de la voisine
+                // grossière (un coin donne t = 0 par les deux arêtes).
+                outer_h(x, z, on_outer_x, cs)
+            } else if stitch && (on_x_edge || on_z_edge) {
                 // Un coin donne t = 0 par les deux arêtes : même valeur.
                 border_h(x, z, on_x_edge)
             } else {
@@ -549,15 +619,58 @@ pub fn terrain_height(x: f32, z: f32) -> f32 {
 /// près d'une frontière de chunk (grille 12 m), le relief fond vers la
 /// bande 2 m sur 2 m. C'est ce que l'œil voit au niveau L0 ; la
 /// collision du viewer marche dessus (sinon les pieds s'enfoncent de
-/// l'écart de bande, jusqu'à ~2 dm, à chaque couture). Reste ignoré :
-/// le displacement cuit (±8 cm, dette connue).
+/// l'écart de bande, jusqu'à ~2 dm, à chaque couture). Le displacement
+/// cuit en fait partie (±7,5 cm — sans lui, les orteils s'enfonçaient),
+/// dès que le monde a reçu sa carte (set_ground_disp).
 pub fn terrain_height_render(x: f32, z: f32) -> f32 {
-    let lx = x - (x / CHUNK_SIZE).floor() * CHUNK_SIZE;
-    let lz = z - (z / CHUNK_SIZE).floor() * CHUNK_SIZE;
-    let d = lx.min(CHUNK_SIZE - lx).min(lz).min(CHUNK_SIZE - lz).max(0.0);
+    // Le niveau FIN est une grille de 48×48 cellules de 25 cm par chunk,
+    // coupée en deux triangles sur la diagonale (i, j)–(i+1, j+1) : on
+    // interpole CE maillage, pas la fonction. Le displacement a du
+    // détail bien plus fin que 25 cm — la fonction elle-même s'écartait
+    // du sol vu de ±5 cm (sonde rendu − collision).
+    const CELLS: usize = 48;
+    let step = CHUNK_SIZE / CELLS as f32;
+    let (cx, cz) = ((x / CHUNK_SIZE).floor(), (z / CHUNK_SIZE).floor());
+    let (ox, oz) = (cx * CHUNK_SIZE, cz * CHUNK_SIZE);
+    let fi = ((x - ox) / step).clamp(0.0, CELLS as f32 - 1e-4);
+    let fj = ((z - oz) / step).clamp(0.0, CELLS as f32 - 1e-4);
+    let (i, j) = (fi.floor() as usize, fj.floor() as usize);
+    let (tx, tz) = (fi - i as f32, fj - j as f32);
+    let v = |i: usize, j: usize| l0_vertex_height(ox, oz, step, CELLS, i, j);
+    let ha = v(i, j);
+    let hc = v(i + 1, j + 1);
+    if tx >= tz {
+        let hb = v(i + 1, j);
+        ha + tx * (hb - ha) + tz * (hc - hb)
+    } else {
+        let hd = v(i, j + 1);
+        ha + tz * (hd - ha) + tx * (hc - hd)
+    }
+}
+
+/// La hauteur d'un SOMMET du niveau fin, au bit près comme
+/// terrain_patch la calcule (bord : polyligne d'ancres 2 m ; intérieur :
+/// fondu de la bande 2 m vers le relief plein + displacement).
+fn l0_vertex_height(ox: f32, oz: f32, step: f32, cells: usize, i: usize, j: usize) -> f32 {
+    let x = ox + i as f32 * step;
+    let z = oz + j as f32 * step;
+    let h2 = |x: f32, z: f32| terrain_height_cell(x, z, 2.0);
+    let on_x_edge = i == 0 || i == cells;
+    let on_z_edge = j == 0 || j == cells;
+    if on_x_edge || on_z_edge {
+        let c = if on_x_edge { z } else { x };
+        let k = (c / 2.0).floor();
+        let t = c / 2.0 - k;
+        let (ca, cb) = (k * 2.0, k * 2.0 + 2.0);
+        let (ha, hb) = if on_x_edge { (h2(x, ca), h2(x, cb)) } else { (h2(ca, z), h2(cb, z)) };
+        return ha + (hb - ha) * t;
+    }
+    let size = cells as f32 * step;
+    let d = (x - ox).min(ox + size - x).min(z - oz).min(oz + size - z).max(0.0);
     let w = smoothstep(0.0, 2.0, d);
-    let c = terrain_height_cell(x, z, 2.0);
-    c + (terrain_height(x, z) - c) * w
+    let c = h2(x, z);
+    let disp = GROUND_DISP.get().map_or(0.0, |m| ground_disp_offset(m, x, z));
+    c + (terrain_height(x, z) + disp - c) * w
 }
 
 /// La même altitude, BANDE-LIMITÉE à une taille de cellule : la
@@ -682,6 +795,15 @@ fn gap_sample(px: f32, py: f32) -> f32 {
     cr(row(j - 1), row(j), row(j + 1), row(j + 2), ty)
 }
 
+/// Le PIXEL (fractionnaire) des cartes de Gap sous ce point du monde —
+/// la heightmap et les masques (forêt…) partagent la même grille.
+pub(crate) fn gap_pixel(x: f32, z: f32) -> [f32; 2] {
+    [GAP_CENTER_PX[0] + x / GAP_M_PER_PX, GAP_CENTER_PX[1] + z / GAP_M_PER_PX]
+}
+
+/// Côté des cartes de Gap, en pixels.
+pub(crate) const GAP_MAP_SIZE: usize = GAP_SIZE;
+
 /// Le relief de GAP en coordonnées du monde : +x vers l'EST, +z vers le
 /// SUD (le sens des lignes de l'image), 1 m = 1 m. L'altitude est
 /// RELATIVE au centre de Gap (le spawn est à 0, comme dans les autres
@@ -719,6 +841,7 @@ impl World {
     /// Déclare la carte de DÉPLACEMENT du sol (micro-relief cuit dans
     /// le terrain fin). À appeler AVANT la première génération.
     pub fn set_ground_disp(&mut self, disp: crate::displace::HeightMap) {
+        let _ = GROUND_DISP.set(disp.clone());
         self.ground_disp = disp;
     }
 
@@ -863,8 +986,14 @@ impl World {
         // assets ; la démo complète reste le défaut (donc les tests).
         if !props_enabled() {
             let ring = cx.abs().max(cz.abs());
-            if world_kind() == WorldKind::Terrain {
+            // La vitrine (pylônes, lanternes, miroir) : sur le terrain nu
+            // et sur Gap, autour du point d'apparition.
+            if matches!(world_kind(), WorldKind::Terrain | WorldKind::Gap) {
                 showcase(cx, cz, &mut solid, &mut lights);
+            }
+            // Gap : la place de fête (guirlandes, lampadaires…) — voir fete.
+            if world_kind() == WorldKind::Gap {
+                fete(cx, cz, &mut solid, &mut lights);
             }
             return Chunk {
                 solid,
@@ -875,14 +1004,18 @@ impl World {
                 // ménage. Une CLAIRIÈRE de deux chunks autour du spawn :
                 // on ouvre le viewer dans une éclaircie, pas le nez dans
                 // une couronne.
+                // (Gap : la FORÊT a son propre semis, hors chunks — voir
+                // raytracer::forest.)
                 trees: if world_kind() == WorldKind::Displace
+                    || world_kind() == WorldKind::Gap
                     || cx.abs().max(cz.abs()) <= 1
                 {
                     Vec::new()
                 } else {
                     self.sow_trees(cx, cz, origin, 2)
                 },
-                terrain_lods: if ring > TERRAIN_RING {
+                // (Gap est ouvert : du terrain partout.)
+                terrain_lods: if ring > TERRAIN_RING && world_kind() != WorldKind::Gap {
                     [Vec::new(), Vec::new(), Vec::new()]
                 } else {
                     [
@@ -1739,5 +1872,179 @@ fn showcase(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLi
             Finish::Metal(0.0),
             solid,
         );
+    }
+}
+
+/// LA PLACE DE FÊTE de Gap, autour du point d'apparition — une scène de
+/// NUIT (Gap s'ouvre de nuit) pour éprouver les lumières multiples :
+/// - huit MÂTS sur un cercle de 16 m, reliés par des GUIRLANDES qui
+///   pendent en chaînette : huit sur le pourtour (ampoules de couleurs
+///   alternées) et quatre en étoile au-dessus de la place (une couleur
+///   chacune) ;
+/// - six LAMPADAIRES à lumière chaude sur un cercle de 26 m ;
+/// - un BRASERO orange au centre-sud ;
+/// - deux ENSEIGNES au néon (magenta, cyan) sur leurs panneaux.
+/// Chaque ampoule est une vraie lampe (un petit panneau émissif) : ~270
+/// sources en tout, en plus des lanternes de la vitrine.
+///
+/// Comme la vitrine, chaque pièce appartient au chunk qui contient son
+/// point de référence (pied, milieu de segment, ampoule).
+fn fete(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLight>) {
+    let mine = |x: f32, z: f32| ((x / CHUNK_SIZE).floor() as i32, (z / CHUNK_SIZE).floor() as i32) == (cx, cz);
+    let ground = |x: f32, z: f32| -1.0 + terrain_height(x, z);
+    let (cube_verts, cube_idx) = crate::mesh::cube();
+    // Une poutre de `a` à `b`, de demi-épaisseur `r` (le fil, les mâts).
+    let mut beam = |a: Vec3, b: Vec3, r: f32, albedo: [f32; 3], metal: bool, out: &mut Vec<Triangle>| {
+        let d = b - a;
+        let len = d.length();
+        if len < 1e-4 {
+            return;
+        }
+        let rot = glam::Quat::from_rotation_arc(Vec3::Y, d / len);
+        let c = (a + b) * 0.5;
+        let half = Vec3::new(r, len * 0.5, r);
+        for tri in cube_idx.chunks(3) {
+            let p = |i: u16| c + rot * (Vec3::from(cube_verts[i as usize].position) * half);
+            let t = Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), albedo, 0.04);
+            out.push(if metal { t.metal(0.35) } else { t.with_roughness(0.8) });
+        }
+    };
+    // Une ampoule : un panneau de 9 cm tourné vers le bas.
+    let bulb = |p: Vec3, colour: [f32; 3], power: f32, out: &mut Vec<QuadLight>| {
+        let s = 0.09;
+        out.push(QuadLight::new(
+            p + Vec3::new(-s * 0.5, 0.0, -s * 0.5),
+            Vec3::new(0.0, 0.0, s),
+            Vec3::new(s, 0.0, 0.0),
+            [colour[0] * power, colour[1] * power, colour[2] * power],
+        ));
+    };
+    const PALETTE: [[f32; 3]; 6] = [
+        [1.00, 0.15, 0.10], // rouge
+        [0.20, 1.00, 0.25], // vert
+        [0.20, 0.40, 1.00], // bleu
+        [1.00, 0.80, 0.15], // jaune
+        [1.00, 0.20, 0.85], // magenta
+        [0.15, 0.95, 1.00], // cyan
+    ];
+
+    // Les MÂTS : 6 m, acier sombre.
+    const RING: f32 = 16.0;
+    const MAST: f32 = 6.0;
+    let mast_top: Vec<Vec3> = (0..8)
+        .map(|k| {
+            let a = k as f32 * std::f32::consts::TAU / 8.0 + 0.2;
+            let (x, z) = (RING * a.cos(), RING * a.sin());
+            Vec3::new(x, ground(x, z) + MAST, z)
+        })
+        .collect();
+    for top in &mast_top {
+        if mine(top.x, top.z) {
+            let foot = Vec3::new(top.x, top.y - MAST - 0.4, top.z);
+            beam(foot, *top, 0.07, [0.06, 0.06, 0.07], true, solid);
+        }
+    }
+    // Les GUIRLANDES : une chaînette de a à b, une ampoule tous les
+    // ~0,8 m, le fil en segments.
+    let mut garland = |a: Vec3, b: Vec3, colours: &[[f32; 3]], solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLight>| {
+        let span = Vec3::new(b.x - a.x, 0.0, b.z - a.z).length();
+        let sag = 0.07 * span;
+        let at = |t: f32| a.lerp(b, t) - Vec3::Y * (sag * 4.0 * t * (1.0 - t));
+        let segs = (span / 0.8).round().max(2.0) as usize;
+        for i in 0..segs {
+            let (p, q) = (at(i as f32 / segs as f32), at((i + 1) as f32 / segs as f32));
+            let m = (p + q) * 0.5;
+            if mine(m.x, m.z) {
+                beam(p, q, 0.012, [0.03, 0.03, 0.03], false, solid);
+            }
+            if i > 0 && mine(p.x, p.z) {
+                // L'ampoule pend 6 cm sous le fil.
+                bulb(p - Vec3::Y * 0.06, colours[i % colours.len()], 18.0, lights);
+            }
+        }
+    };
+    for k in 0..8 {
+        garland(mast_top[k], mast_top[(k + 1) % 8], &PALETTE, solid, lights);
+    }
+    let singles: [[f32; 3]; 4] = [
+        [1.00, 0.78, 0.45], // blanc chaud
+        [0.25, 0.45, 1.00], // bleu
+        [1.00, 0.30, 0.60], // rose
+        [0.35, 1.00, 0.40], // vert
+    ];
+    for (n, k) in [0usize, 2, 4, 6].into_iter().enumerate() {
+        // Un peu plus bas que le pourtour : les fils ne se touchent pas.
+        let drop = Vec3::Y * (0.4 + 0.25 * n as f32);
+        garland(mast_top[k] - drop, mast_top[(k + 3) % 8] - drop, &singles[n..n + 1], solid, lights);
+    }
+
+    // Les LAMPADAIRES : fût de 4,5 m, potence vers la place, lumière
+    // chaude (sodium adouci).
+    for k in 0..6 {
+        let a = k as f32 * std::f32::consts::TAU / 6.0 + 0.5;
+        let (x, z) = (26.0 * a.cos(), 26.0 * a.sin());
+        if !mine(x, z) {
+            continue;
+        }
+        let g = ground(x, z);
+        let top = Vec3::new(x, g + 4.5, z);
+        beam(Vec3::new(x, g - 0.3, z), top, 0.08, [0.10, 0.11, 0.12], true, solid);
+        let toward = Vec3::new(-x, 0.0, -z).normalize();
+        let head = top + toward * 0.9;
+        beam(top, head, 0.04, [0.10, 0.11, 0.12], true, solid);
+        let s = 0.45;
+        lights.push(QuadLight::new(
+            head - Vec3::Y * 0.08 + Vec3::new(-s * 0.5, 0.0, -s * 0.5),
+            Vec3::new(0.0, 0.0, s),
+            Vec3::new(s, 0.0, 0.0),
+            [40.0, 26.0, 13.0],
+        ));
+    }
+
+    // Le BRASERO : une vasque de pierre, et son feu (trois panneaux
+    // orangés juste au-dessus).
+    let (bx, bz) = (0.5, 4.5);
+    if mine(bx, bz) {
+        let g = ground(bx, bz);
+        beam(Vec3::new(bx, g - 0.2, bz), Vec3::new(bx, g + 0.55, bz), 0.45, [0.12, 0.11, 0.10], false, solid);
+        for (i, (dx, dz)) in [(-0.15f32, -0.1f32), (0.12, 0.05), (0.0, 0.15)].into_iter().enumerate() {
+            let s = 0.32;
+            let h = 0.62 + 0.12 * i as f32;
+            lights.push(QuadLight::new(
+                Vec3::new(bx + dx - s * 0.5, g + h, bz + dz - s * 0.5),
+                Vec3::new(0.0, 0.0, s),
+                Vec3::new(s, 0.0, 0.0),
+                [30.0, 9.0, 1.5],
+            ));
+        }
+    }
+
+    // Les ENSEIGNES : un panneau sombre de 3 × 1 m sur deux pieds, et sa
+    // bande de néon (2,4 × 0,14 m) tournée vers la place.
+    for (a, colour) in [(2.0f32, [1.0f32, 0.15, 0.8]), (4.4, [0.1, 0.9, 1.0])] {
+        let (x, z) = (21.0 * a.cos(), 21.0 * a.sin());
+        if !mine(x, z) {
+            continue;
+        }
+        let g = ground(x, z);
+        let inward = Vec3::new(-x, 0.0, -z).normalize();
+        let side = Vec3::new(-inward.z, 0.0, inward.x);
+        let c = Vec3::new(x, g + 2.6, z);
+        for s in [-1.3f32, 1.3] {
+            let f = Vec3::new(x, g, z) + side * s;
+            beam(f - Vec3::Y * 0.3, f + Vec3::Y * 3.1, 0.06, [0.08, 0.08, 0.09], true, solid);
+        }
+        // Le panneau : une poutre couchée, épaisse de 8 cm.
+        beam(c - side * 1.5, c + side * 1.5, 0.5, [0.04, 0.04, 0.05], false, solid);
+        // Le néon, 2 cm devant la face qui regarde la place.
+        let front = c + inward * 0.52;
+        for (dy, k) in [(0.22f32, 1.0f32), (-0.22, 0.6)] {
+            lights.push(QuadLight::new(
+                front - side * 1.2 + Vec3::Y * (dy - 0.07),
+                side * 2.4,
+                Vec3::Y * 0.14,
+                [colour[0] * 60.0 * k, colour[1] * 60.0 * k, colour[2] * 60.0 * k],
+            ));
+        }
     }
 }

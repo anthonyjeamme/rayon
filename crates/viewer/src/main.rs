@@ -590,7 +590,12 @@ impl State {
             let wanted = match gait {
                 Gait::Idle => 0.0,
                 Gait::Walk => 1.8,
-                Gait::Run => 4.5,
+                // Le clip de course de Ch36 avance à 3,8 m/s (mesuré :
+                // dump_clip_speeds) — un petit trot. 5,5 m/s le joue à
+                // ×1,45 : une vraie course, la foulée reste calée.
+                // DEBUG (Anthony, 2026-12-02) : ×5 pour traverser la carte
+                // vite. La vraie valeur est 5.5.
+                Gait::Run => 5.5 * 5.0,
                 // En l'air : on garde un peu de contrôle.
                 Gait::Fall => 2.5,
             };
@@ -602,6 +607,23 @@ impl State {
             let target = dir * wanted;
             self.char_vel += (target - self.char_vel) * (1.0 - (-dt / 0.1).exp());
             self.char_pos += self.char_vel * dt;
+            // Le SOL FIN (chunks à 25 cm, celui que la collision suit)
+            // ne couvre que ±384 m, et son dernier anneau de chunks est
+            // rendu en 2 m : au-delà, le sol affiché est celui de
+            // l'horizon, plus grossier, et le personnage flottait ou
+            // s'enfonçait de plusieurs décimètres. On s'arrête avant.
+            // (Gap est ouvert : le sol fin y suit le joueur partout.)
+            const WALK_LIMIT: f32 = 384.0 - engine::world::CHUNK_SIZE - 6.0;
+            let bounded = engine::world::world_kind() != engine::world::WorldKind::Gap;
+            for (p, v) in [
+                (&mut self.char_pos.x, &mut self.char_vel.x),
+                (&mut self.char_pos.z, &mut self.char_vel.z),
+            ] {
+                if bounded && p.abs() > WALK_LIMIT {
+                    *p = p.clamp(-WALK_LIMIT, WALK_LIMIT);
+                    *v = 0.0;
+                }
+            }
             let speed = self.char_vel.length();
 
             // Le SOL n'est plus un plan : le personnage ÉPOUSE le

@@ -35,6 +35,8 @@ pub(crate) struct Assets {
     /// nappes denses qui s'auto-ombrent en noir).
     pub(crate) prairie_variants: Vec<u32>,
     pub(crate) tree_lods: Vec<Vec<Triangle>>,
+    /// Les couronnes pleines de chaque espèce (forêt lointaine).
+    pub(crate) tree_crowns: Vec<super::trees::Crowns>,
     /// La scène invitée (RAYON_SCENE), déjà en espace scène.
     pub(crate) scene: Vec<Triangle>,
     /// Ses LAMPES (KHR_lights_punctual → petits panneaux), en espace
@@ -483,7 +485,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
 
     // Les ARBRES CALCULÉS (générateur de pz2, assets/flora) : chêne et
     // bouleau, trois graines chacun — voir raytracer::trees.
-    let tree_lods = super::trees::procedural_trees(root, texture_dim, &mut layers);
+    let (tree_lods, tree_crowns) = super::trees::procedural_trees(root, texture_dim, &mut layers);
 
     // Le BÂTIMENT vit dans sa HIÉRARCHIE D'AMAS (Nanite v2/v3) : le
     // DAG hors ligne (groupes de ~4 amas → QEM de moitié, frontières
@@ -839,6 +841,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         flora,
         prairie_variants,
         tree_lods,
+        tree_crowns,
         scene,
         scene_lights,
         base_color_view,

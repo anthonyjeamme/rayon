@@ -56,8 +56,11 @@ changement fait seulement pour faire marcher une machine.
 - `cargo run -p viewer -- --bench 2560x1417 --no-validation` : le banc de
   mesure (options en tête de `crates/viewer/src/bench.rs`).
 - Sans option, le viewer ouvre **Gap** : le relief réel de la cuvette de Gap
-  (`assets/gap/`, 24 × 24 km), centré sur la ville. On ne marche que dans
-  ±380 m autour du point d'apparition ; la vue porte à ±12 km.
+  (`assets/gap/`, 24 × 24 km), centré sur la ville, de nuit, avec une place
+  de fête autour du point d'apparition. La carte est explorable en entier :
+  le sol détaillé et l'horizon (±12 km) suivent le joueur
+  (`raytracer/horizon.rs`), la forêt suit le masque de la carte
+  (`raytracer/forest.rs`).
 - `cargo run -p viewer -- --terrain` : le terrain procédural d'avant.
 - `cargo run -p viewer -- --demo` : l'ancien monde de démo (celui des tests).
 - `cargo run -p viewer -- --screenshot captures/x.png` : une image sans

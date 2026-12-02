@@ -2510,6 +2510,30 @@ mod probe {
         }
     }
 
+    /// Le personnage que charge la scène (raytracer::assets) : Ch36 à
+    /// 1,8 m s'il est là, sinon l'ancien alien à 2,4 m — avec les noms de
+    /// SES clips. Les diagnostics mesurent ce qu'on voit à l'écran.
+    fn character_for_diagnostics() -> (crate::skinned::SkinnedModel, [&'static str; 4]) {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+        let load = |file: &str, height: f32, albedo: [f32; 3]| {
+            let bytes = std::fs::read(format!("{root}{file}")).ok()?;
+            Some(
+                crate::skinned::SkinnedModel::from_glb(&bytes, height, albedo, glam::Vec3::ZERO, 0.0)
+                    .expect("modèle illisible"),
+            )
+        };
+        if let Some(m) = load("character/ch36.glb", 1.8, [1.0, 1.0, 1.0]) {
+            eprintln!("personnage : Ch36 (1,8 m)");
+            return (
+                m,
+                ["ch36_idle.glb", "ch36_walking.glb", "ch36_running.glb", "ch36_falling_idle.glb"],
+            );
+        }
+        let m = load("Alien.glb", 2.4, [0.55, 0.80, 0.50]).expect("ni ch36.glb ni Alien.glb");
+        eprintln!("personnage : Alien (2,4 m)");
+        (m, ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"])
+    }
+
     /// Diagnostic : la VITESSE AU SOL de chaque clip du personnage, lue
     /// sous le pied posé. C'est le nombre dont le contrôleur a besoin
     /// pour caler la cadence sur la vitesse réelle (set_sync_speed).
@@ -2517,21 +2541,10 @@ mod probe {
     #[test]
     #[ignore]
     fn dump_clip_speeds() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
-        let Ok(bytes) = std::fs::read(format!("{root}Alien.glb")) else {
-            eprintln!("Alien.glb absent");
-            return;
-        };
-        let mut m = crate::skinned::SkinnedModel::from_glb(
-            &bytes,
-            2.4,
-            [0.55, 0.80, 0.50],
-            glam::Vec3::ZERO,
-            0.0,
-        )
-        .expect("modèle illisible");
+        let (mut m, files) = character_for_diagnostics();
         let mut names = vec!["(base)"];
-        for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+        for file in files {
             match std::fs::read(format!("{root}character/{file}")) {
                 Ok(b) => match m.add_clip_from_glb(&b) {
                     Ok(_) => names.push(file),
@@ -2561,21 +2574,10 @@ mod probe {
     #[test]
     #[ignore]
     fn dump_locomotion() {
-        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
-        let Ok(bytes) = std::fs::read(format!("{root}Alien.glb")) else {
-            eprintln!("Alien.glb absent");
-            return;
-        };
-        let mut m = crate::skinned::SkinnedModel::from_glb(
-            &bytes,
-            2.4,
-            [0.55, 0.80, 0.50],
-            glam::Vec3::ZERO,
-            0.0,
-        )
-        .expect("modèle illisible");
+        let (mut m, files) = character_for_diagnostics();
         let mut clips = Vec::new();
-        for file in ["idle.glb", "walking.glb", "running.glb", "falling_idle.glb"] {
+        let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/");
+        for file in files {
             match std::fs::read(format!("{root}character/{file}")) {
                 Ok(b) => clips.push(m.add_clip_from_glb(&b).expect("clip illisible")),
                 Err(_) => {
@@ -2594,7 +2596,7 @@ mod probe {
         eprintln!("  voulu   produit   écart");
         let (dt, mut t) = (1.0f32 / 60.0, 0.0f32);
         let mut tris = Vec::new();
-        for want in [0.0f32, 0.5, 1.0, 1.8, 2.331, 3.0, 3.935, 4.5, 6.0, 20.0] {
+        for want in [0.0f32, 0.5, 1.0, 1.8, 2.5, 3.0, 4.0, 4.5, 5.5, 6.0, 7.0, 20.0] {
             // Une seconde de régime établi : le paramètre lissé a le
             // temps d'arriver, comme après un appui sur une touche.
             for _ in 0..60 {

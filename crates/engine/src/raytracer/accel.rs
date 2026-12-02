@@ -23,7 +23,10 @@ pub(crate) struct CharacterSlot {
 /// bind groups au passage d'une frontière de chunk. 25 chunks résidents
 /// × ~3 lampes, plus les ~96 appliques d'une scène invitée (le Bistro)
 /// — de la marge.
-pub(crate) const LIGHT_CAPACITY: usize = 512;
+///
+/// (Porté à 1 024 pour la place de fête de Gap : ~270 ampoules de
+/// guirlandes, plus les lanternes.)
+pub(crate) const LIGHT_CAPACITY: usize = 1024;
 
 /// La GRILLE de lampes : un carré de cellules XZ posé sur la boîte des
 /// lampes ± leur portée. Chaque cellule liste les lampes dont la
@@ -35,8 +38,11 @@ pub(crate) const LIGHT_CAPACITY: usize = 512;
 pub(crate) const LIGHT_GRID_DIM: usize = 48;
 /// Capacité du buffer en u32 : en-tête (4) + cellules (2 par case) +
 /// liste d'index (le reste).
+/// La liste est dimensionnée au PIRE cas — chaque lampe dans chaque
+/// case (~9 Mo) : une place de fête serrée met des centaines de lampes
+/// dans les mêmes cases, et l'ancien plafond (262 144) sautait.
 pub(crate) const LIGHT_GRID_U32S: usize =
-    4 + 2 * LIGHT_GRID_DIM * LIGHT_GRID_DIM + 262_144;
+    4 + 2 * LIGHT_GRID_DIM * LIGHT_GRID_DIM + LIGHT_CAPACITY * LIGHT_GRID_DIM * LIGHT_GRID_DIM;
 
 /// Construit le contenu du buffer de grille. Layout (u32) :
 /// [0] origine x (bits f32), [1] origine z, [2] 1/cellule (bits f32),
@@ -102,7 +108,11 @@ pub(crate) fn light_grid(lights: &[QuadLight]) -> Vec<u32> {
 
 /// Plafond d'instances du TLAS : chunks + horizon + forêt (~4000), et
 /// la PRAIRIE massive (~5000 bouquets) — de la marge encore.
-pub(crate) const MAX_TLAS_INSTANCES: u32 = 16384;
+///
+/// (Porté à 65 536 pour la forêt de Gap : jusqu'à ~7 000 arbres posés
+/// un par un dans la première coquille. Le matériel en accepte bien
+/// plus — c'est notre choix, pas une limite de la carte.)
+pub(crate) const MAX_TLAS_INSTANCES: u32 = 65536;
 /// Une matrice glam → les 12 flottants (3×4, lignes) d'une instance TLAS.
 pub(crate) fn to_rows_4x3(m: &glam::Mat4) -> [f32; 12] {
     let t = m.transpose().to_cols_array();
@@ -444,9 +454,11 @@ impl RayTracer {
         // cale, avec HYSTÉRÉSIS (voir shell_tile_with_hysteresis — sans
         // elle, tourner la caméra près d'une frontière réécrivait tout
         // le statique plusieurs fois par seconde).
+        let mut horizon_target = None;
         let desired = if self.resident_radius < 0 {
             let tile = crate::world::shell_tile_with_hysteresis(eye, self.resident_tile);
             self.resident_tile = Some(tile);
+            horizon_target = Some(tile);
             crate::world::World::resident_square_of_tile(tile)
         } else {
             crate::world::World::resident_around_radius(eye, self.resident_radius)
@@ -470,7 +482,30 @@ impl RayTracer {
             .copied()
             .filter(|&k| self.loader.get(k).is_some())
             .collect();
-        if ready == self.resident {
+        // L'HORIZON MOBILE (Gap) : calé sur la même tuile que le carré,
+        // calculé en arrière-plan — et échangé AVEC lui, jamais seul :
+        // la première coquille doit entourer le carré affiché.
+        let horizon_ok = match horizon_target {
+            Some(tile) if super::horizon::mobile() && tile != self.horizon_tile => {
+                if self.horizon_job.as_ref().is_some_and(|j| j.tile != tile) {
+                    self.horizon_job = None; // visé une tuile qu'on a quittée
+                }
+                if self.horizon_job.is_none() {
+                    self.horizon_job = Some(super::horizon::HorizonJob::spawn(
+                        tile,
+                        &self.far_keys,
+                        self.horizon_ground,
+                        self.forest.clone(),
+                    ));
+                }
+                self.horizon_job.as_mut().unwrap().ready(blocking)
+            }
+            _ => true,
+        };
+        if ready == self.resident && horizon_ok && self.horizon_job.is_none() {
+            return false;
+        }
+        if !horizon_ok && !self.resident.is_empty() {
             return false;
         }
         // On n'échange JAMAIS un carré incomplet : chaque échange refait
@@ -487,6 +522,9 @@ impl RayTracer {
         }
 
         let swap_start = std::time::Instant::now();
+        if let Some(job) = self.horizon_job.take_if(|j| j.built.is_some()) {
+            self.install_horizon(gpu, queue, job);
+        }
         // Les chunks partis rendent leur GPU (BLAS compris) ; les
         // livrés construisent le leur.
         self.chunks_gpu.retain(|k, _| desired.contains(k));
@@ -767,6 +805,59 @@ impl RayTracer {
             swap_start.elapsed().as_secs_f32() * 1000.0
         );
         true
+    }
+
+    /// Pose la disposition d'horizon calculée : les tuiles déjà là se
+    /// gardent (BLAS compris), les nouvelles montent et se construisent.
+    fn install_horizon(
+        &mut self,
+        gpu: &crate::gpu::GpuContext,
+        queue: &wgpu::Queue,
+        job: super::horizon::HorizonJob,
+    ) {
+        let result = job.built.expect("recentrage fini");
+        // Les arbres PROCHES de la nouvelle première coquille : ils
+        // prennent la place de la « forêt lointaine » des mondes bornés
+        // (ajoutée aux arbres des chunks à l'assemblage qui suit).
+        if self.forest.is_some() {
+            self.far_trees = result.near_trees;
+        }
+        let mut built: std::collections::HashMap<super::horizon::HorizonKey, Vec<Triangle>> =
+            result.tiles.into_iter().collect();
+        let mut old: std::collections::HashMap<super::horizon::HorizonKey, FloraGpu> = self
+            .far_keys
+            .drain(..)
+            .zip(self.far_terrain.drain(..))
+            .collect();
+        self.far_bounds.clear();
+        let mut fresh = Vec::new();
+        for spec in &job.specs {
+            let tile = match old.remove(&spec.key) {
+                Some(t) => t,
+                None => {
+                    let tris = built
+                        .remove(&spec.key)
+                        .unwrap_or_else(|| {
+                            super::horizon::build_tile(spec, self.horizon_ground, self.forest.as_deref())
+                        });
+                    fresh.push(self.far_terrain.len());
+                    FloraGpu::upload(&gpu.device, queue, "BLAS horizon", tris)
+                }
+            };
+            self.far_terrain.push(tile);
+            self.far_keys.push(spec.key);
+            self.far_bounds.push((spec.origin.x, spec.origin.z, spec.size));
+        }
+        if !fresh.is_empty() {
+            let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("construction BLAS horizon"),
+            });
+            let entries: Vec<wgpu::BlasBuildEntry> =
+                fresh.iter().map(|&i| self.far_terrain[i].build_entry()).collect();
+            encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
+            queue.submit([encoder.finish()]);
+        }
+        self.horizon_tile = job.tile;
     }
 
     /// Les bornes (chunks inclus) du carré résident AFFICHÉ — None hors

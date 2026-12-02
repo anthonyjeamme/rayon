@@ -32,6 +32,7 @@ use glam::Vec3;
 
 /// Une carte de hauteurs en niveaux de gris, échantillonnable en continu.
 /// 0 = le plus creux, 1 = la surface d'origine.
+#[derive(Clone)]
 pub struct HeightMap {
     width: u32,
     height: u32,

@@ -29,6 +29,8 @@ use glam::Vec3;
 mod accel;
 mod assets;
 mod dlss;
+mod forest;
+mod horizon;
 mod pipelines;
 mod render;
 mod scene;
@@ -173,6 +175,17 @@ pub struct RayTracer {
     /// L'empreinte XZ de chaque tuile (x0, z0, taille) : l'éclipse des
     /// tuiles recouvertes par le carré de résidence mobile en dépend.
     far_bounds: Vec<(f32, f32, f32)>,
+    /// La clef de chaque tuile (voir horizon::HorizonKey) : au
+    /// recentrage, les tuiles déjà là se gardent.
+    far_keys: Vec<horizon::HorizonKey>,
+    /// La tuile de 48 m sur laquelle l'horizon affiché est calé.
+    horizon_tile: (i32, i32),
+    /// Un recentrage en cours de calcul (Gap).
+    horizon_job: Option<horizon::HorizonJob>,
+    /// Les cartes du sol, pour les tuiles recalculées.
+    horizon_ground: BrickMaps,
+    /// La forêt de Gap (None ailleurs).
+    forest: Option<std::sync::Arc<forest::Forest>>,
     /// La base d'attributs de chaque tuile d'horizon dans static_region
     /// (vide tant que l'assemblage ne les a pas incluses).
     far_bases: Vec<usize>,
@@ -411,6 +424,7 @@ impl RayTracer {
             flora,
             prairie_variants,
             tree_lods,
+            tree_crowns,
             scene,
             scene_lights,
             base_color_view,
@@ -570,39 +584,33 @@ impl RayTracer {
         // retain ci-dessous). En espace MONDE (bit local 0), un BLAS par
         // tuile, posées une fois pour toutes — et JAMAIS dans les tests
         // (résidence ≥ 0) : le brute force n'y survivrait pas.
-        let mut far_bounds: Vec<(f32, f32, f32)> = Vec::new();
+        // (Dans GAP, l'horizon SE RECENTRE sur le joueur : voir le
+        // module horizon. Ici, sa première disposition, autour du point
+        // d'apparition.)
+        let horizon_tile = crate::world::shell_tile_of(Vec3::from(character_spawn()));
+        let horizon_specs = horizon::layout(horizon_tile);
+        // La FORÊT de Gap (son propre semis, voir forest) : couronnes
+        // pleines dans l'horizon, instances dans la première coquille.
+        let forest: Option<std::sync::Arc<forest::Forest>> = horizon::mobile().then(|| {
+            std::sync::Arc::new(forest::Forest {
+                species: tree_crowns.len(),
+                crowns: tree_crowns,
+            })
+        });
+        let far_keys: Vec<horizon::HorizonKey> = horizon_specs.iter().map(|t| t.key).collect();
+        let far_bounds: Vec<(f32, f32, f32)> =
+            horizon_specs.iter().map(|t| (t.origin.x, t.origin.z, t.size)).collect();
+        // Dans Gap, les arbres posés un par un sont ceux de la forêt,
+        // dans la première coquille (les chunks n'en plantent plus).
+        let far_trees = match &forest {
+            Some(f) => f.near_trees(horizon::near_rect(&horizon_specs)),
+            None => far_trees,
+        };
         let far_terrain: Vec<FloraGpu> = {
-            // La PREMIÈRE coquille n'a PLUS de trou fixe : elle couvre
-            // tout ±384 m — c'est le carré de résidence MOBILE (12×12
-            // chunks calés sur ses tuiles) qui éclipse, chaque
-            // recentrage, les 3×3 tuiles qu'il recouvre exactement
-            // (update_residency). Le sol fin suit le joueur, le double
-            // sol n'existe plus nulle part.
-            let mut shells: Vec<(f32, usize, i32, i32)> = vec![
-                (48.0, 24, 0, 8),  // ±384 m, cellules 2 m
-                (192.0, 24, 2, 8), // 384→1536 m, cellules 8 m
-                (768.0, 16, 2, 4), // 1536→3072 m, cellules 48 m
-            ];
-            // GAP : la carte fait 24 km — une quatrième coquille porte la
-            // vue jusqu'à ±12 km, toute la carte (Céüse, la Durance).
-            if crate::world::world_kind() == crate::world::WorldKind::Gap {
-                shells.push((3072.0, 16, 1, 4)); // 3072→12288 m, cellules 192 m
-            }
-            let mut tiles = Vec::new();
-            for (size, cells, hole, outer) in shells {
-                for tz in -outer..outer {
-                    for tx in -outer..outer {
-                        if hole > 0 && tx >= -hole && tx < hole && tz >= -hole && tz < hole {
-                            continue; // couvert par la coquille plus fine
-                        }
-                        let origin = Vec3::new(tx as f32 * size, -1.0, tz as f32 * size);
-                        let mut tris = crate::world::terrain_patch(origin, size, cells, ground, None);
-                        crate::mesh::cluster_reorder(&mut tris);
-                        far_bounds.push((origin.x, origin.z, size));
-                        tiles.push(FloraGpu::upload(device, queue, "BLAS horizon", tris));
-                    }
-                }
-            }
+            let tiles: Vec<FloraGpu> = horizon::build_many(&horizon_specs, ground, forest.as_deref())
+                .into_iter()
+                .map(|(_, tris)| FloraGpu::upload(device, queue, "BLAS horizon", tris))
+                .collect();
             log::info!(
                 "horizon : {} tuiles, {} triangles",
                 tiles.len(),
@@ -769,6 +777,11 @@ impl RayTracer {
             scene_lights,
             far_terrain,
             far_bounds,
+            far_keys,
+            horizon_tile,
+            horizon_job: None,
+            horizon_ground: ground,
+            forest,
             far_bases: Vec::new(),
             tlas_flora_end: 0,
             chunk_regions: Vec::new(),
@@ -781,13 +794,14 @@ impl RayTracer {
             prev_triangles: Vec::new(),
             nodes: Vec::new(),
             order: Vec::new(),
-            sky_intensity: DAY_SKY_INTENSITY,
+            // GAP s'ouvre de NUIT (la place de fête : voir world::fete).
+            sky_intensity: if gap_night() { GAP_NIGHT_SKY } else { DAY_SKY_INTENSITY },
             traversal: Traversal::Hardware,
             samples_per_frame: 1,
             furnace: Furnace::Off,
             debug_view: DebugView::Off,
-            sun_enabled: true,
-            sky_day: true,
+            sun_enabled: !gap_night(),
+            sky_day: !gap_night(),
             restir_temporal: false,
             max_bounces: 8,
             ris_candidates: 6,
@@ -1034,3 +1048,15 @@ impl RayTracer {
         (self.width, self.height)
     }
 }
+
+/// Gap s'ouvre de nuit (demande d'Anthony, 2026-12-02) : ses guirlandes
+/// et lampadaires ne se voient qu'ainsi. Les autres mondes gardent le
+/// plein jour (les tests en dépendent).
+fn gap_night() -> bool {
+    crate::world::world_kind() == crate::world::WorldKind::Gap
+}
+
+/// Le ciel de la nuit de Gap : bien plus sombre que le crépuscule des
+/// tests (NIGHT_SKY_INTENSITY, 0,25) — la colline se devine, ce sont
+/// les lampes qui éclairent.
+const GAP_NIGHT_SKY: f32 = 0.06;
