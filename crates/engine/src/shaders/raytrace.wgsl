@@ -471,6 +471,7 @@ const DIRT_FAR_COLOR: vec3f = vec3f(0.251, 0.173, 0.107);
 // Rayon angulaire (élargi) du disque solaire : c'est LUI qui fait les
 // ombres douces — plus la lampe est grosse, plus la pénombre est large.
 const SUN_ANGULAR_RADIUS: f32 = 0.06;
+const SUN_ANGULAR_RADIUS_HOUR: f32 = 0.006;
 
 // Intensité des textures émissives (les rayures des personnages). Le
 // glTF ne donne qu'une couleur [0,1] — l'intensité est un choix de scène.
@@ -1030,7 +1031,12 @@ fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
     let to_sun = -light_dir();
     let t = make_tangent(to_sun);
     let b = cross(to_sun, t);
-    let r = SUN_ANGULAR_RADIUS * sqrt(rand(state));
+    // Le soleil réglé par l'heure (Gap) a presque sa vraie taille (le
+    // vrai : 0,0047 rad) : une fente de 25 cm y lâche une lame de lumière
+    // nette, pas une traînée. L'historique garde son disque large — les
+    // références des tests vivent dessous.
+    let custom = u.sun_x != 0.0 || u.sun_y != 0.0 || u.sun_z != 0.0;
+    let r = select(SUN_ANGULAR_RADIUS, SUN_ANGULAR_RADIUS_HOUR, custom) * sqrt(rand(state));
     let phi = 6.2831853 * rand(state);
     return normalize(to_sun + t * (r * cos(phi)) + b * (r * sin(phi)));
 }

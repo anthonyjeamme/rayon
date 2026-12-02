@@ -90,7 +90,7 @@ fn tree_at(i: i32, j: i32) -> Option<(f32, f32, f32, f32)> {
         return None;
     }
     // La vitrine du spawn reste dégagée.
-    if x.abs().max(z.abs()) < 25.0 {
+    if x.abs().max(z.abs()) < 25.0 || crate::world::hall_clearing(x, z) {
         return None;
     }
     // Ni falaises ni éboulis : la pente au pied.

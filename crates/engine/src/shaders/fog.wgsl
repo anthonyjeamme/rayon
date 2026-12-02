@@ -70,6 +70,12 @@ struct FogUniforms {
     pad1: f32,
     pad2: f32,
     pad3: f32,
+    // La POUSSIÈRE d'un volume clos (la salle aux rayons) : sa boîte, sa
+    // densité (1/m, 0 = aucune), sa diffusion.
+    dust_min: vec3f,
+    dust_density: f32,
+    dust_max: vec3f,
+    dust_g: f32,
 };
 
 @group(0) @binding(0) var<uniform> f: FogUniforms;
@@ -153,6 +159,11 @@ fn hg_phase(cos_t: f32, g: f32) -> f32 {
 
 // Le soleil atteint-il ce point ?
 fn sun_visible(p: vec3f) -> f32 {
+    return visible_along(p, f.to_sun, 4000.0);
+}
+
+// Rien ne coupe-t-il la demi-droite de p vers `dir` (sur `len` m) ?
+fn visible_along(p: vec3f, dir: vec3f, len: f32) -> f32 {
     var rq: ray_query;
     rayQueryInitialize(
         &rq,
@@ -161,9 +172,9 @@ fn sun_visible(p: vec3f) -> f32 {
             RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_TERMINATE_ON_FIRST_HIT,
             0xFFu,
             0.05,
-            4000.0,
+            len,
             p,
-            f.to_sun,
+            dir,
         ),
     );
     rayQueryProceed(&rq);
@@ -205,9 +216,24 @@ fn inject_main(@builtin(global_invocation_id) gid: vec3u) {
     let fog = select(0.0, density_at(p), f.density > 0.0);
     let air = f.air_density * exp(clamp(-(p.y - f.base) / AIR_SCALE, -60.0, 60.0));
     let ray = RAYLEIGH_RGB * f.rayleigh * exp(clamp(-(p.y - f.base) / RAYLEIGH_SCALE, -60.0, 60.0));
-    let sigma_t = fog + air + (ray.x + ray.y + ray.z) / 3.0;
-    // Le ciel (albédo 0,9 pour brume et aérosols)…
-    var s = f.sky * (0.9 * (fog + air) + ray);
+    // La poussière, dans sa boîte seulement.
+    let in_dust = f.dust_density > 0.0 && all(p >= f.dust_min) && all(p <= f.dust_max);
+    let dust = select(0.0, f.dust_density, in_dust);
+    let sigma_t = fog + air + dust + (ray.x + ray.y + ray.z) / 3.0;
+    // Le ciel (albédo 0,9 pour brume, aérosols et poussière)… Dans un
+    // volume clos, le ciel ne passe que par les ouvertures : un rayon
+    // vers une direction du ciel tirée au hasard (en cosinus), moyenné
+    // d'une image à l'autre — sans lui, la poussière luirait partout.
+    var sky_vis = 1.0;
+    if in_dust {
+        let h = hash3(vec3i(gid) + vec3i(i32(f.frame) * 7919, i32(f.frame) * 104729, 0));
+        let h2 = hash3(vec3i(gid) + vec3i(31, i32(f.frame) * 15485863, 17));
+        let r = sqrt(h);
+        let phi = 6.2831853 * h2;
+        let sdir = vec3f(r * cos(phi), sqrt(max(1.0 - h, 0.0)), r * sin(phi));
+        sky_vis = visible_along(p, sdir, 500.0);
+    }
+    var s = f.sky * sky_vis * (0.9 * (fog + air + dust) + ray);
     // … et le soleil, s'il atteint la case, filtré par la phase de
     // chaque couche (les aérosols renvoient surtout vers l'avant).
     if f.sun_on > 0.5 && sigma_t > 1e-9 {
@@ -215,6 +241,7 @@ fn inject_main(@builtin(global_invocation_id) gid: vec3u) {
         s += f.sun_energy * 3.14159265 * sun_visible(p) * (
             fog * 0.9 * hg_phase(cos_t, f.g)
                 + air * 0.9 * hg_phase(cos_t, f.air_g)
+                + dust * 0.9 * hg_phase(cos_t, f.dust_g)
                 + ray * rayleigh_phase(cos_t)
         );
     }

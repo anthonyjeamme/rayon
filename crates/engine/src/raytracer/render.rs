@@ -764,6 +764,11 @@ impl RayTracer {
             let sun_energy = glam::Vec3::new(1.9, 1.72, 1.42) * tint;
             // La lumière du ciel que reçoit la brume : l'horizon laiteux
             // du ciel de jour, ou un gris sombre la nuit.
+            // La poussière de la salle aux rayons : FORTE (pour les essais,
+            // la lame de lumière doit sauter aux yeux) — à 0,08/m, la
+            // salle garde 20 % de sa transparence sur sa longueur.
+            const DUST_DENSITY: f32 = 0.08;
+            let dust = crate::world::hall_dust();
             let sky = if self.sky_day {
                 glam::Vec3::new(0.72, 0.80, 0.93) * self.sky_intensity
             } else {
@@ -807,6 +812,10 @@ impl RayTracer {
                     pad1: 0.0,
                     pad2: 0.0,
                     pad3: 0.0,
+                    dust_min: dust.map_or([0.0; 3], |d| d.0),
+                    dust_density: if dust.is_some() { DUST_DENSITY } else { 0.0 },
+                    dust_max: dust.map_or([0.0; 3], |d| d.1),
+                    dust_g: 0.5,
                 },
             );
         }

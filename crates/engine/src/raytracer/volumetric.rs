@@ -56,6 +56,12 @@ pub(crate) struct FogUniforms {
     pub(crate) pad1: f32,
     pub(crate) pad2: f32,
     pub(crate) pad3: f32,
+    /// La POUSSIÈRE d'un volume clos (la salle aux rayons de Gap) : sa
+    /// boîte, sa densité (1/m, 0 = aucune) et sa diffusion.
+    pub(crate) dust_min: [f32; 3],
+    pub(crate) dust_density: f32,
+    pub(crate) dust_max: [f32; 3],
+    pub(crate) dust_g: f32,
 }
 
 pub(crate) struct FogGrid {

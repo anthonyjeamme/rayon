@@ -994,6 +994,7 @@ impl World {
             // Gap : la place de fête (guirlandes, lampadaires…) — voir fete.
             if world_kind() == WorldKind::Gap {
                 fete(cx, cz, &mut solid, &mut lights);
+                hall(cx, cz, &mut solid);
             }
             return Chunk {
                 solid,
@@ -1873,6 +1874,120 @@ fn showcase(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLi
             solid,
         );
     }
+}
+
+/// LA SALLE AUX RAYONS de Gap : une grande salle close (20 × 12 m, 7 m
+/// sous plafond) à l'est de la place, pour VOIR les rayons de soleil.
+/// Dehors, l'air clair est bien trop mince pour qu'un rayon se voie sur
+/// quelques mètres ; ici, une FENTE verticale dans le mur est (côté
+/// soleil du matin) lâche une lame de lumière dans une salle sombre et
+/// POUSSIÉREUSE (voir hall_dust). La porte est dans le mur ouest.
+const HALL_X: [f32; 2] = [36.0, 56.0];
+const HALL_Z: [f32; 2] = [-6.0, 6.0];
+const HALL_HEIGHT: f32 = 7.0;
+const HALL_WALL: f32 = 0.4;
+
+/// Le plancher de la salle (y monde) et le bas de ses fondations : au-
+/// dessus du point le plus haut du terrain sous elle, et sous le plus bas.
+fn hall_levels() -> (f32, f32) {
+    static LEVELS: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
+    *LEVELS.get_or_init(|| {
+        let (mut lo, mut hi) = (f32::MAX, f32::MIN);
+        for i in 0..=20 {
+            for j in 0..=12 {
+                let x = HALL_X[0] - HALL_WALL + (HALL_X[1] - HALL_X[0] + 2.0 * HALL_WALL) * i as f32 / 20.0;
+                let z = HALL_Z[0] - HALL_WALL + (HALL_Z[1] - HALL_Z[0] + 2.0 * HALL_WALL) * j as f32 / 12.0;
+                let g = -1.0 + terrain_height(x, z);
+                lo = lo.min(g);
+                hi = hi.max(g);
+            }
+        }
+        (hi + 0.1, lo - 0.6)
+    })
+}
+
+/// La POUSSIÈRE de la salle (Gap) : la boîte intérieure (min, max) où
+/// l'air est chargé — la grille de brume l'y ajoute.
+pub fn hall_dust() -> Option<([f32; 3], [f32; 3])> {
+    if world_kind() != WorldKind::Gap {
+        return None;
+    }
+    let (floor, _) = hall_levels();
+    Some((
+        [HALL_X[0], floor, HALL_Z[0]],
+        [HALL_X[1], floor + HALL_HEIGHT, HALL_Z[1]],
+    ))
+}
+
+/// Les arbres de Gap laissent la salle et son côté soleil dégagés (une
+/// couronne à l'est éteindrait la fente).
+pub fn hall_clearing(x: f32, z: f32) -> bool {
+    x > HALL_X[0] - 8.0 && x < HALL_X[1] + 45.0 && z > HALL_Z[0] - 20.0 && z < HALL_Z[1] + 30.0
+}
+
+fn hall(cx: i32, cz: i32, solid: &mut Vec<Triangle>) {
+    let mine = |x: f32, z: f32| ((x / CHUNK_SIZE).floor() as i32, (z / CHUNK_SIZE).floor() as i32) == (cx, cz);
+    let (cube_verts, cube_idx) = crate::mesh::cube();
+    let (floor, foot) = hall_levels();
+    let top = floor + HALL_HEIGHT;
+    let plaster = [0.55, 0.52, 0.47];
+    let wood = [0.36, 0.25, 0.16];
+    // Une boîte alignée de `a` à `b`, découpée en modules d'au plus 2 m
+    // (chacun dans le chunk de son centre) ; les modules débordent de
+    // 2 cm sur leurs voisins : pas de jour entre deux.
+    let mut block = |a: Vec3, b: Vec3, albedo: [f32; 3], out: &mut Vec<Triangle>| {
+        let n = |l: f32| (l / 2.0).ceil().max(1.0) as usize;
+        let (nx, nz) = (n(b.x - a.x), n(b.z - a.z));
+        for i in 0..nx {
+            for k in 0..nz {
+                let lo = Vec3::new(
+                    a.x + (b.x - a.x) * i as f32 / nx as f32,
+                    a.y,
+                    a.z + (b.z - a.z) * k as f32 / nz as f32,
+                );
+                let hi = Vec3::new(
+                    a.x + (b.x - a.x) * (i + 1) as f32 / nx as f32,
+                    b.y,
+                    a.z + (b.z - a.z) * (k + 1) as f32 / nz as f32,
+                );
+                let c = (lo + hi) * 0.5;
+                if !mine(c.x, c.z) {
+                    continue;
+                }
+                let half = (hi - lo) * 0.5 + Vec3::splat(0.02);
+                for tri in cube_idx.chunks(3) {
+                    let p = |j: u16| c + Vec3::from(cube_verts[j as usize].position) * half;
+                    out.push(Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), albedo, 0.04).with_roughness(0.9));
+                }
+            }
+        }
+    };
+    let (x0, x1, z0, z1, w) = (HALL_X[0], HALL_X[1], HALL_Z[0], HALL_Z[1], HALL_WALL);
+    // Le plancher (sur ses fondations) et le toit.
+    block(Vec3::new(x0, foot, z0), Vec3::new(x1, floor, z1), wood, solid);
+    block(Vec3::new(x0 - w, top, z0 - w), Vec3::new(x1 + w, top + 0.3, z1 + w), plaster, solid);
+    // Les murs nord et sud, pleins, coins compris.
+    for (za, zb) in [(z0 - w, z0), (z1, z1 + w)] {
+        block(Vec3::new(x0 - w, foot, za), Vec3::new(x1 + w, top, zb), plaster, solid);
+    }
+    // Un mur pignon (est ou ouest) percé d'une ouverture [oz0, oz1] ×
+    // [oy0, oy1] : de part et d'autre, dessous, dessus.
+    let mut gable = |xa: f32, xb: f32, oz: [f32; 2], oy: [f32; 2], out: &mut Vec<Triangle>| {
+        block(Vec3::new(xa, foot, z0), Vec3::new(xb, top, oz[0]), plaster, out);
+        block(Vec3::new(xa, foot, oz[1]), Vec3::new(xb, top, z1), plaster, out);
+        if oy[0] > foot {
+            block(Vec3::new(xa, foot, oz[0]), Vec3::new(xb, oy[0], oz[1]), plaster, out);
+        }
+        block(Vec3::new(xa, oy[1], oz[0]), Vec3::new(xb, top, oz[1]), plaster, out);
+    };
+    // La FENTE, côté soleil : 60 cm de large, de 0,8 m à 6,2 m de haut —
+    // le soleil arrive de biais (~22°) dans un mur de 40 cm : il en passe
+    // ~45 cm (à 25 cm, il n'en passait que 5).
+    gable(x1, x1 + w, [-0.3, 0.3], [floor + 0.8, floor + 6.2], solid);
+    // La PORTE, à l'ouest : 1,6 × 2,6 m, au ras du plancher.
+    gable(x0 - w, x0, [-0.8, 0.8], [foot, floor + 2.6], solid);
+    // Le seuil : une marche de bois devant la porte, jusqu'au terrain.
+    block(Vec3::new(x0 - w - 1.2, foot, -0.8), Vec3::new(x0 - w, floor, 0.8), wood, solid);
 }
 
 /// LA PLACE DE FÊTE de Gap, autour du point d'apparition — une scène de
