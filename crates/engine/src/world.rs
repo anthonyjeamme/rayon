@@ -67,7 +67,10 @@ pub const BUNKER_CENTER: [f32; 3] = [90.0, 1.0, 90.0];
 /// repart de la page blanche pour reposer de meilleurs assets) — voir
 /// son option `--demo` pour retrouver l'ancien.
 pub fn props_enabled() -> bool {
-    !matches!(world_kind(), WorldKind::Terrain | WorldKind::Displace)
+    !matches!(
+        world_kind(),
+        WorldKind::Terrain | WorldKind::Displace | WorldKind::Gap
+    )
 }
 
 /// Le profil du monde, lu une fois dans `RAYON_WORLD`.
@@ -81,6 +84,10 @@ pub enum WorldKind {
     /// qu'un seul objet soit à l'écran et qu'on puisse le juger. Une
     /// table d'expérience, pas un monde.
     Displace,
+    /// GAP : le relief RÉEL de la cuvette de Gap (Hautes-Alpes), lu dans
+    /// `assets/gap/` — 24 × 24 km, à l'échelle 1:1. Le terrain nu, mais
+    /// sur une vraie carte (voir gap_height).
+    Gap,
 }
 
 pub fn world_kind() -> WorldKind {
@@ -88,6 +95,7 @@ pub fn world_kind() -> WorldKind {
     *KIND.get_or_init(|| match std::env::var("RAYON_WORLD") {
         Ok(v) if v.trim() == "terrain" => WorldKind::Terrain,
         Ok(v) if v.trim() == "displace" => WorldKind::Displace,
+        Ok(v) if v.trim() == "gap" => WorldKind::Gap,
         _ => WorldKind::Demo,
     })
 }
@@ -583,6 +591,9 @@ fn terrain_height_full(x: f32, z: f32) -> f32 {
     if world_kind() == WorldKind::Displace {
         return 0.0;
     }
+    if world_kind() == WorldKind::Gap {
+        return gap_height(x, z);
+    }
     let r = x.abs().max(z.abs());
     // Les bosses douces, partout hors spawn.
     let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;
@@ -618,6 +629,74 @@ fn terrain_height_full(x: f32, z: f32) -> f32 {
     let ds = ((x - SCENE_POS[0]).powi(2) + (z - SCENE_POS[2]).powi(2)).sqrt();
     let w = 1.0 - ((ds - 78.0) / 40.0).clamp(0.0, 1.0);
     h * (1.0 - w) + (SCENE_POS[1] + 1.0) * w
+}
+
+/// La carte de GAP : heightmap 2049² en 16 bits (`assets/gap/`, tirée
+/// de `C:/workspace/gap-map` — relief AWS Terrain Tiles, voir son
+/// `metadata.json`). Les constantes ci-dessous en sont recopiées.
+pub const GAP_MAP: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/gap/heightmap_2049.r16");
+const GAP_SIZE: usize = 2049;
+/// Mètres par pixel : 24 km / 2048.
+const GAP_M_PER_PX: f32 = 11.718_75;
+const GAP_ELEV_MIN: f32 = 567.371;
+const GAP_ELEV_RANGE: f32 = 2103.509;
+/// Le centre de Gap, en pixels : c'est l'ORIGINE du monde (le spawn).
+const GAP_CENTER_PX: [f32; 2] = [1014.519, 745.192];
+
+/// Les altitudes de la carte, en mètres réels, chargées une fois.
+fn gap_meters() -> &'static [f32] {
+    static MAP: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let bytes = std::fs::read(GAP_MAP)
+            .unwrap_or_else(|e| panic!("RAYON_WORLD=gap : {GAP_MAP} illisible ({e})"));
+        assert_eq!(bytes.len(), GAP_SIZE * GAP_SIZE * 2, "{GAP_MAP} : taille inattendue");
+        bytes
+            .chunks_exact(2)
+            .map(|b| {
+                GAP_ELEV_MIN + u16::from_le_bytes([b[0], b[1]]) as f32 / 65535.0 * GAP_ELEV_RANGE
+            })
+            .collect()
+    })
+}
+
+/// L'altitude de la carte au pixel FRACTIONNAIRE (px, py), en
+/// Catmull-Rom : un pixel fait 11,7 m, une interpolation bilinéaire
+/// montrerait ses facettes et ses plis à chaque pixel — la bicubique
+/// garde des pentes continues. Hors carte : le bord, étiré.
+fn gap_sample(px: f32, py: f32) -> f32 {
+    let m = gap_meters();
+    let at = |i: i32, j: i32| {
+        let i = i.clamp(0, GAP_SIZE as i32 - 1) as usize;
+        let j = j.clamp(0, GAP_SIZE as i32 - 1) as usize;
+        m[j * GAP_SIZE + i]
+    };
+    let cr = |p0: f32, p1: f32, p2: f32, p3: f32, t: f32| {
+        p1 + 0.5
+            * t
+            * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)))
+    };
+    let (fx, fy) = (px.floor(), py.floor());
+    let (i, j) = (fx as i32, fy as i32);
+    let (tx, ty) = (px - fx, py - fy);
+    let row = |jj: i32| cr(at(i - 1, jj), at(i, jj), at(i + 1, jj), at(i + 2, jj), tx);
+    cr(row(j - 1), row(j), row(j + 1), row(j + 2), ty)
+}
+
+/// Le relief de GAP en coordonnées du monde : +x vers l'EST, +z vers le
+/// SUD (le sens des lignes de l'image), 1 m = 1 m. L'altitude est
+/// RELATIVE au centre de Gap (le spawn est à 0, comme dans les autres
+/// mondes : les 567 m de la carte ne servent à rien au rendu). Par-
+/// dessus, les bosses douces du terrain historique (~±0,4 m) : à 11,7 m
+/// le pixel, la carte seule serait lisse comme une nappe sous les pieds.
+fn gap_height(x: f32, z: f32) -> f32 {
+    static ORIGIN: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    let origin = *ORIGIN.get_or_init(|| gap_sample(GAP_CENTER_PX[0], GAP_CENTER_PX[1]));
+    let h = gap_sample(
+        GAP_CENTER_PX[0] + x / GAP_M_PER_PX,
+        GAP_CENTER_PX[1] + z / GAP_M_PER_PX,
+    ) - origin;
+    let gentle = (fbm(x * 0.11, z * 0.11, 900, 3) - 0.5) * 2.0;
+    h + gentle * 0.4
 }
 
 impl World {

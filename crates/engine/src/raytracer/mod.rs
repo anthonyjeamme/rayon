@@ -570,11 +570,16 @@ impl RayTracer {
             // recentrage, les 3×3 tuiles qu'il recouvre exactement
             // (update_residency). Le sol fin suit le joueur, le double
             // sol n'existe plus nulle part.
-            let shells: [(f32, usize, i32, i32); 3] = [
+            let mut shells: Vec<(f32, usize, i32, i32)> = vec![
                 (48.0, 24, 0, 8),  // ±384 m, cellules 2 m
                 (192.0, 24, 2, 8), // 384→1536 m, cellules 8 m
                 (768.0, 16, 2, 4), // 1536→3072 m, cellules 48 m
             ];
+            // GAP : la carte fait 24 km — une quatrième coquille porte la
+            // vue jusqu'à ±12 km, toute la carte (Céüse, la Durance).
+            if crate::world::world_kind() == crate::world::WorldKind::Gap {
+                shells.push((3072.0, 16, 1, 4)); // 3072→12288 m, cellules 192 m
+            }
             let mut tiles = Vec::new();
             for (size, cells, hole, outer) in shells {
                 for tz in -outer..outer {

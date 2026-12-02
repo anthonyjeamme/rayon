@@ -32,10 +32,11 @@ fn main() -> Result<()> {
 
     let args: Vec<String> = std::env::args().collect();
 
-    // CE QU'ON OUVRE. Trois mondes, un par lancement — le défaut est le
-    // TERRAIN NU (la page blanche : ni pylônes, ni herbe, ni arbres, ni
-    // murs), et chacun des deux autres se demande par son option :
-    //   (rien)     le terrain seul
+    // CE QU'ON OUVRE. Un monde par lancement — le défaut est GAP (le
+    // relief réel de la cuvette de Gap, assets/gap), les autres se
+    // demandent par leur option :
+    //   (rien)     Gap
+    //   --terrain  le terrain nu procédural (la page blanche d'avant)
     //   --demo     l'ancien monde de démo, celui des tests et des goldens
     //   --bistro   le terrain nu + la scène invitée (assets/bistro)
     //   --displace le BANC : sol plat, vide, et un cube de briques cuit
@@ -52,7 +53,17 @@ fn main() -> Result<()> {
             std::env::set_var("RAYON_SCENE", "displace");
         }
     } else if std::env::var("RAYON_WORLD").is_err() && !args.iter().any(|a| a == "--demo") {
-        std::env::set_var("RAYON_WORLD", "terrain");
+        // Gap, sauf --terrain ou --bistro (le Bistro se pose dans une
+        // clairière du terrain procédural) — et sauf carte absente.
+        let gap = !args.iter().any(|a| a == "--terrain" || a == "--bistro");
+        if gap && std::path::Path::new(engine::world::GAP_MAP).exists() {
+            std::env::set_var("RAYON_WORLD", "gap");
+        } else {
+            if gap {
+                log::warn!("{} absent — terrain procédural", engine::world::GAP_MAP);
+            }
+            std::env::set_var("RAYON_WORLD", "terrain");
+        }
     }
     if args.iter().any(|a| a == "--bistro") && std::env::var("RAYON_SCENE").is_err() {
         let bistro = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/bistro/bistro.gltf");
@@ -64,7 +75,12 @@ fn main() -> Result<()> {
     }
     log::info!(
         "monde : {} ; scène invitée : {}",
-        if engine::world::props_enabled() { "démo complète" } else { "terrain nu" },
+        match engine::world::world_kind() {
+            engine::world::WorldKind::Demo => "démo complète",
+            engine::world::WorldKind::Terrain => "terrain nu",
+            engine::world::WorldKind::Gap => "Gap",
+            engine::world::WorldKind::Displace => "banc de displacement",
+        },
         std::env::var("RAYON_SCENE").unwrap_or_else(|_| "aucune".into())
     );
     if let Some(pos) = args.iter().position(|a| a == "--bench") {
