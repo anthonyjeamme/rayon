@@ -43,8 +43,8 @@ pub const CPU_COUNT: usize = 6;
 /// Les tranches du temps CPU de `render`, dans l'ordre de
 /// [`RayTracer::cpu_timings`] : résidence des chunks, skinning,
 /// assemblage de la scène (poses d'hier, instances du TLAS), envois de
-/// buffers au GPU, encodage et soumission des BLAS/TLAS, encodage des
-/// passes (uniforms, DLSS compris).
+/// buffers au GPU, encodage et soumission des BLAS/TLAS, encodage et
+/// soumission des passes (uniforms, DLSS compris).
 pub const CPU_NAMES: [&str; CPU_COUNT] =
     ["résidence", "skinning", "assemblage", "envois", "blas/tlas", "passes"];
 
@@ -57,9 +57,9 @@ impl RayTracer {
         let t = self.timer.as_mut()?;
         let slice = t.staging.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::Wait).ok()?;
+        device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
         {
-            let data = slice.get_mapped_range();
+            let data = slice.get_mapped_range().ok()?;
             let ticks: &[u64] = bytemuck::cast_slice(&data);
             for p in 0..PASS_COUNT {
                 t.ms[p] = if t.written & (1 << p) != 0 {

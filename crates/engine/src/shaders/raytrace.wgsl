@@ -1,3 +1,7 @@
+// Les ray queries et les structures d'accélération sont une extension de
+// wgpu : elle se déclare avant tout le reste (obligatoire depuis wgpu 28).
+enable wgpu_ray_query;
+
 // Le path tracer — la lumière calculée pour de vrai.
 //
 // Différence avec le raytracer v0 : quand un rayon touche une surface, il

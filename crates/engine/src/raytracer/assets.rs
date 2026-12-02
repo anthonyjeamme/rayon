@@ -746,7 +746,7 @@ pub(crate) fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Assets {
         mag_filter: wgpu::FilterMode::Linear,
         min_filter: wgpu::FilterMode::Linear,
         // Trilinéaire : textureSampleLevel fond entre deux mips.
-        mipmap_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
 

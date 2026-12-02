@@ -150,13 +150,22 @@ impl RayTracer {
     pub fn render(
         &mut self,
         gpu: &crate::gpu::GpuContext,
-        encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         camera: &Camera,
         time_secs: f32,
         accumulate: bool,
     ) {
         let queue = &gpu.queue;
+        // La frame s'encode ET se soumet ici : depuis dlss_wgpu 3, DLSS rend
+        // ses commandes dans un buffer À PART, à soumettre juste après le
+        // nôtre — et ce qui suit DLSS (le blit) doit donc vivre dans un
+        // troisième. L'appelant n'a plus d'encodeur à fournir.
+        let mut main_encoder =
+            gpu.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame — passes du path tracer"),
+                });
+        let encoder = &mut main_encoder;
         // En pause (accumulation), DLSS est court-circuité : l'image qui
         // converge est l'étalon, elle reste pure.
         let dlss_this_frame = self.dlss.is_some() && !accumulate;
@@ -618,10 +627,14 @@ impl RayTracer {
         // doit connaître le décalage pour recombiner les images).
         let render_res = glam::UVec2::new(self.width, self.height);
         let jitter = if dlss_this_frame {
-            match &self.dlss.as_ref().unwrap().kind {
-                DlssKind::SuperResolution(c) => c.suggested_jitter(self.frame_index, render_res),
-                DlssKind::RayReconstruction(c) => c.suggested_jitter(self.frame_index, render_res),
-            }
+            glam::Vec2::from(match &self.dlss.as_ref().unwrap().kind {
+                DlssKind::SuperResolution(c) => {
+                    c.suggested_jitter(self.frame_index, render_res.to_array())
+                }
+                DlssKind::RayReconstruction(c) => {
+                    c.suggested_jitter(self.frame_index, render_res.to_array())
+                }
+            })
         } else {
             glam::Vec2::ZERO
         };
@@ -773,6 +786,8 @@ impl RayTracer {
         // basse résolution et écrit l'image pleine résolution — en Ray
         // Reconstruction, il DÉBRUITE en plus, guidé par le G-buffer.
         let mut blit_from_dlss = false;
+        // Le buffer de commandes de DLSS, à soumettre juste après le nôtre.
+        let mut dlss_commands: Option<wgpu::CommandBuffer> = None;
         if dlss_this_frame {
             // Le chrono DLSS : deux timestamps HORS passe (l'évaluation
             // n'est pas une passe à nous), si la carte sait faire.
@@ -794,8 +809,8 @@ impl RayTracer {
                             bias: None,
                             dlss_output: &dlss.output_view,
                             reset: dlss.reset_history,
-                            jitter_offset: jitter,
-                            partial_texture_size: Some(render_res),
+                            jitter_offset: jitter.to_array(),
+                            partial_texture_size: Some(render_res.to_array()),
                             motion_vector_scale: None,
                         };
                     context.render(params, encoder, &gpu.adapter)
@@ -818,24 +833,45 @@ impl RayTracer {
                                 dlss_wgpu::ray_reconstruction::DlssRayReconstructionSpecularGuide::SpecularMotionVectors(
                                     &self.size_dep.spec_mv_view,
                                 ),
+                            transparency_overlay: None,
+                            color_before_transparency: None,
                             screen_space_subsurface_scattering_guide: None,
-                            bias: None,
+                            depth_of_field_guide: None,
+                            responsivity_mask: None,
+                            alpha: None,
+                            dlss_output_alpha: None,
                             dlss_output: &dlss.output_view,
                             reset: dlss.reset_history,
-                            jitter_offset: jitter,
-                            partial_texture_size: Some(render_res),
+                            jitter_offset: jitter.to_array(),
+                            partial_texture_size: Some(render_res.to_array()),
                             motion_vector_scale: None,
                         };
                     context.render(params, encoder, &gpu.adapter)
                 }
             };
             match result {
-                Ok(()) => {
+                Ok(commands) => {
                     dlss.reset_history = false;
                     blit_from_dlss = true;
+                    dlss_commands = Some(commands);
                 }
                 Err(err) => log::error!("évaluation DLSS : {err}"),
             }
+        }
+        // Ce qui suit DLSS (fin de son chrono, blit, résolution des
+        // chronos) s'encode APRÈS lui : dans un encodeur à part quand DLSS
+        // a rendu, dans le nôtre sinon.
+        let mut post_encoder = blit_from_dlss.then(|| {
+            gpu.device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("frame — après DLSS"),
+                })
+        });
+        let encoder: &mut wgpu::CommandEncoder = match post_encoder.as_mut() {
+            Some(post) => post,
+            None => encoder,
+        };
+        if dlss_this_frame {
             if let Some(t) = &self.timer {
                 if t.inside_encoders {
                     encoder.write_timestamp(&t.query_set, 9);
@@ -859,6 +895,7 @@ impl RayTracer {
                     },
                 })],
                 depth_stencil_attachment: None,
+                multiview_mask: None,
                 timestamp_writes: self.timer.as_ref().map(|t| {
                     wgpu::RenderPassTimestampWrites {
                         query_set: &t.query_set,
@@ -910,6 +947,11 @@ impl RayTracer {
             encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.staging, 0, t.resolve.size());
             t.written = written;
         }
+        // La soumission, dans l'ordre : nos passes, DLSS, puis l'après-DLSS.
+        let mut buffers = vec![main_encoder.finish()];
+        buffers.extend(dlss_commands);
+        buffers.extend(post_encoder.map(|e| e.finish()));
+        queue.submit(buffers);
         lap(5);
         self.cpu_ms = cpu;
     }

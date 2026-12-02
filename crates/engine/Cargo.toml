@@ -14,10 +14,9 @@ uuid = "1"
 # Décodage des textures embarquées dans les .glb (base color).
 image = { workspace = true }
 flora = { path = "../flora" }
-# L'intégration DLSS <-> wgpu de l'équipe Bevy, vendorisée et patchée pour
-# le SDK 310.7.0 (la version crates.io compatible wgpu 26 visait le 310.4.0).
+# L'intégration DLSS <-> wgpu de l'équipe Bevy (wgpu 30, SDK DLSS 310.9.1).
 # Build : exige DLSS_SDK (voir .cargo/config.toml), VULKAN_SDK et libclang.
-dlss_wgpu = { path = "../dlss_wgpu" }
+dlss_wgpu = "6"
 
 [dev-dependencies]
 # Uniquement pour les tests de référence (golden tests).

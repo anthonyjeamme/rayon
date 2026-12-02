@@ -312,10 +312,50 @@ pub(crate) struct Pipelines {
 
 /// Compile les deux shaders et monte layouts et pipelines.
 pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Pipelines {
-    let compute_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("raytrace.wgsl"),
-        source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/raytrace.wgsl").into()),
-    });
+    // Les VÉRIFICATIONS que wgpu injecte dans le shader compilé. Elles
+    // protègent d'un shader hostile ; le nôtre ne l'est pas, et dans un
+    // megakernel chacune se paie à chaque rayon. Mesuré au banc sur Gap
+    // (2560×1417, DLSS Performance), noyau :
+    //  - tout (le défaut de wgpu 30)                    : 10,2 ms ;
+    //  - sans le suivi des ray queries (= wgpu 26)      :  5,5 ms ;
+    //  - sans le compteur glissé dans chaque boucle     :  4,6 ms ;
+    //  - sans les bornes des accès aux tableaux non plus :  4,5 ms.
+    // On garde les BORNES (un accès hors tableau reste inoffensif, pour
+    // 0,1 ms) et les divisions entières vérifiées ; on retire le suivi des
+    // ray queries et le compteur de boucles.
+    // `RAYON_SHADER_CHECKS` : `all` (tout), `loops` (comme wgpu 26),
+    // `none` (rien) — pour mesurer ; le banc a `--shader-checks`.
+    let checks = match std::env::var("RAYON_SHADER_CHECKS").as_deref() {
+        Ok("all") => wgpu::ShaderRuntimeChecks::checked(),
+        Ok("none") => wgpu::ShaderRuntimeChecks::unchecked(),
+        Ok("loops") => wgpu::ShaderRuntimeChecks {
+            ray_query_initialization_tracking: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        },
+        _ => wgpu::ShaderRuntimeChecks {
+            force_loop_bounding: false,
+            ray_query_initialization_tracking: false,
+            ..wgpu::ShaderRuntimeChecks::checked()
+        },
+    };
+    // SÛRETÉ : sans le suivi des ray queries, c'est à notre shader de
+    // respecter leur protocole — rayQueryInitialize avant rayQueryProceed,
+    // lecture de l'impact retenu seulement une fois la traversée finie.
+    // raytrace.wgsl le fait partout (un seul rayQueryProceed sur des
+    // rayons FORCE_OPAQUE, qui termine la traversée).
+    // Sans le compteur de boucles, aucune boucle ne doit pouvoir tourner
+    // sans fin : celles du shader sont des `for` bornés, les deux
+    // parcours de BVH logiciel (ils s'arrêtent quand leur pile est vide)
+    // et la boucle des segments de chemin (deux tours au plus).
+    let compute_shader = unsafe {
+        device.create_shader_module_trusted(
+            wgpu::ShaderModuleDescriptor {
+                label: Some("raytrace.wgsl"),
+                source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/raytrace.wgsl").into()),
+            },
+            checks,
+        )
+    };
     let blit_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("blit.wgsl"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/blit.wgsl").into()),
@@ -606,8 +646,8 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
     let compute_pipeline_layout =
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layout pipeline raytracer"),
-            bind_group_layouts: &[&compute_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&compute_layout)],
+            immediate_size: 0,
         });
     let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
         label: Some("pipeline raytracer"),
@@ -689,8 +729,8 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
     let blit_pipeline_layout =
         device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layout pipeline blit"),
-            bind_group_layouts: &[&blit_layout],
-            push_constant_ranges: &[],
+            bind_group_layouts: &[Some(&blit_layout)],
+            immediate_size: 0,
         });
     let blit_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("pipeline blit"),
@@ -714,7 +754,7 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
         }),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),
-        multiview: None,
+        multiview_mask: None,
         cache: None,
     });
     // Le même triangle plein écran, mais avec tone mapping (pour la
@@ -742,7 +782,7 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
             }),
             depth_stencil: None,
             multisample: wgpu::MultisampleState::default(),
-            multiview: None,
+            multiview_mask: None,
             cache: None,
         });
 

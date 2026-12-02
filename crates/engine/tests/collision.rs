@@ -39,12 +39,8 @@ fn monde_pret(gpu: &GpuContext) -> RayTracer {
         view_formats: &[],
     });
     let view = target.create_view(&Default::default());
-    let mut encoder = gpu
-        .device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
-    rt.render(gpu, &mut encoder, &view, &Camera::default_orbit(), 0.0, false);
-    gpu.queue.submit([encoder.finish()]);
-    let _ = gpu.device.poll(wgpu::PollType::Wait);
+    rt.render(gpu, &view, &Camera::default_orbit(), 0.0, false);
+    let _ = gpu.device.poll(wgpu::PollType::wait_indefinitely());
     rt
 }
 

@@ -115,6 +115,11 @@ fn main() -> Result<()> {
                 )
             })?,
         };
+        // Les vérifications injectées dans le shader (voir
+        // engine::raytracer::pipelines) : all, loops ou none.
+        if let Some(mode) = opt("--shader-checks") {
+            std::env::set_var("RAYON_SHADER_CHECKS", mode);
+        }
         // Sans validation Vulkan : le chiffre d'un build livré.
         if args.iter().any(|a| a == "--no-validation") {
             std::env::set_var("WGPU_VALIDATION", "0");
@@ -425,6 +430,7 @@ impl State {
             present_mode: wgpu::PresentMode::AutoNoVsync,
             alpha_mode: caps.alpha_modes[0],
             view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::default(),
             desired_maximum_frame_latency: 2,
         };
         surface.configure(&gpu.device, &config);
@@ -527,29 +533,22 @@ impl State {
     fn render(&mut self) {
         // On demande à la surface la texture de la prochaine image à l'écran.
         let frame = match self.surface.get_current_texture() {
-            Ok(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
             // Surface perdue ou périmée (redimensionnement, changement
             // d'écran…) : on la reconfigure et on retentera à l'image suivante.
-            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 self.surface.configure(&self.gpu.device, &self.config);
                 return;
             }
-            Err(err) => {
-                log::warn!("image sautée : {err}");
+            other => {
+                log::warn!("image sautée : {other:?}");
                 return;
             }
         };
 
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
 
-        // L'encodeur enregistre les commandes de dessin ; le GPU ne
-        // travaille qu'au `submit`.
-        let mut encoder = self
-            .gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("encodeur de frame"),
-            });
         let dt = self.last_frame.elapsed().as_secs_f32();
         self.last_frame = std::time::Instant::now();
         {
@@ -710,18 +709,17 @@ impl State {
             self.camera.eye = eye;
             self.camera.target = head;
         }
+        // (Le moteur encode et soumet la frame lui-même.)
         self.raytracer.render(
             &self.gpu,
-            &mut encoder,
             &view,
             &self.camera,
             self.anim_time,
             false, // pas d'accumulation : la scène vit en continu
         );
-        self.gpu.queue.submit([encoder.finish()]);
 
         self.window.pre_present_notify();
-        frame.present();
+        self.gpu.queue.present(frame);
 
         // Le thermomètre : temps moyen par image, rafraîchi 2× par seconde.
         self.frames += 1;

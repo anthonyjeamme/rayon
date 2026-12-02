@@ -2,7 +2,8 @@
 //!
 //! `cargo run -p viewer -- --bench 2560x1417 [--dlss off|sr|rr]
 //!     [--dlss-preset ultra|performance|balanced|quality|dlaa]
-//!     [--bounces N] [--ris N] [--no-validation] [--variants] [--presets]`
+//!     [--bounces N] [--ris N] [--no-validation] [--variants] [--presets]
+//!     [--shader-checks all|loops|none]`
 //!
 //! Rend un lot de frames comme le ferait la fenêtre (temps qui avance,
 //! donc skinning + rebuild BLAS/TLAS + upload à chaque frame), avec les
@@ -10,7 +11,7 @@
 //! radiance, DLSS Ray Reconstruction si la machine l'offre. Les chiffres :
 //! - le débit réel (ms/frame de bout en bout) ;
 //! - le temps CPU par tranche (skinning, envois, BLAS/TLAS, passes,
-//!   soumission) ;
+//!   soumission comprise) ;
 //! - le détail GPU par passe (dedup, cache, noyau, spatial, dlss, blas,
 //!   tlas, blit).
 //! `--variants` rejoue ensuite le banc en coupant UNE chose à la fois
@@ -58,8 +59,6 @@ struct Measure {
     frame_ms: f64,
     /// Temps CPU de `render`, par tranche.
     cpu: [f64; CPU_COUNT],
-    /// Temps CPU de la soumission de la frame au pilote.
-    submit_ms: f64,
     /// Temps GPU par passe (None : pas de TIMESTAMP_QUERY).
     gpu: Option<[f64; PASS_COUNT]>,
 }
@@ -122,12 +121,11 @@ pub fn run(opts: Options) -> Result<()> {
         base.frame_ms,
         1000.0 / base.frame_ms
     );
-    let cpu_total: f64 = base.cpu.iter().sum::<f64>() + base.submit_ms;
+    let cpu_total: f64 = base.cpu.iter().sum::<f64>();
     println!("  CPU par frame : {cpu_total:.2} ms");
     for (name, ms) in CPU_NAMES.iter().zip(base.cpu) {
         println!("    CPU {name:<11}: {ms:.2} ms");
     }
-    println!("    CPU {:<11}: {:.2} ms", "soumission", base.submit_ms);
     match base.gpu {
         None => println!("  chronos GPU indisponibles (pas de TIMESTAMP_QUERY)"),
         Some(g) => {
@@ -276,18 +274,13 @@ fn measure(
     camera: &Camera,
     clock: &mut u32,
 ) -> Result<Measure> {
-    let mut frame = |raytracer: &mut RayTracer, cpu: Option<(&mut [f64; CPU_COUNT], &mut f64)>| {
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut frame = |raytracer: &mut RayTracer, cpu: Option<&mut [f64; CPU_COUNT]>| {
         // Le temps avance : la scène est re-skinnée et les BLAS/TLAS
-        // reconstruits à chaque frame, comme dans la fenêtre.
-        raytracer.render(gpu, &mut encoder, view, camera, *clock as f32 / 60.0, false);
+        // reconstruits à chaque frame, comme dans la fenêtre. Le moteur
+        // soumet la frame lui-même (la tranche « passes » le compte).
+        raytracer.render(gpu, view, camera, *clock as f32 / 60.0, false);
         *clock += 1;
-        let t0 = std::time::Instant::now();
-        gpu.queue.submit([encoder.finish()]);
-        if let Some((cpu, submit)) = cpu {
-            *submit += t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(cpu) = cpu {
             for (acc, ms) in cpu.iter_mut().zip(raytracer.cpu_timings()) {
                 *acc += ms as f64;
             }
@@ -297,21 +290,19 @@ fn measure(
     for _ in 0..WARMUP_FRAMES {
         frame(raytracer, None);
     }
-    gpu.device.poll(wgpu::PollType::Wait)?;
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
 
     let mut cpu = [0.0f64; CPU_COUNT];
-    let mut submit_ms = 0.0f64;
     let start = std::time::Instant::now();
     for _ in 0..MEASURE_FRAMES {
-        frame(raytracer, Some((&mut cpu, &mut submit_ms)));
+        frame(raytracer, Some(&mut cpu));
     }
-    gpu.device.poll(wgpu::PollType::Wait)?;
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
     let n = MEASURE_FRAMES as f64;
     let frame_ms = start.elapsed().as_secs_f64() * 1000.0 / n;
     for c in &mut cpu {
         *c /= n;
     }
-    submit_ms /= n;
 
     let mut sum = [0.0f64; PASS_COUNT];
     let mut read = 0u32;
@@ -328,7 +319,6 @@ fn measure(
     Ok(Measure {
         frame_ms,
         cpu,
-        submit_ms,
         gpu: gpu_ms,
     })
 }

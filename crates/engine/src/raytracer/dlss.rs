@@ -155,19 +155,21 @@ impl RayTracer {
             return DlssMode::Off;
         };
 
-        let display = glam::UVec2::new(self.display_width, self.display_height);
+        let display = [self.display_width, self.display_height];
         // Couleur HDR linéaire, motion vectors à la résolution de rendu,
         // exposition gérée par DLSS.
+        // L'exposition automatique ne vaut que pour la Super Resolution :
+        // la Ray Reconstruction la refuse (dlss_wgpu 6) et prend la
+        // couleur telle quelle.
         let flags = dlss_wgpu::DlssFeatureFlags::HighDynamicRange
-            | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors
-            | dlss_wgpu::DlssFeatureFlags::AutoExposure;
+            | dlss_wgpu::DlssFeatureFlags::LowResolutionMotionVectors;
 
         let (kind, render_res) = match mode {
             DlssMode::SuperResolution if runtime.super_resolution_supported => {
                 match dlss_wgpu::super_resolution::DlssSuperResolution::new(
                     display,
                     dlss_wgpu::DlssPerfQualityMode::Auto,
-                    flags,
+                    flags | dlss_wgpu::DlssFeatureFlags::AutoExposure,
                     std::sync::Arc::clone(&runtime.sdk),
                     device,
                     queue,
@@ -216,10 +218,10 @@ impl RayTracer {
         };
         log::info!(
             "DLSS {mode:?} actif : rendu {}x{} → affichage {}x{}",
-            render_res.x,
-            render_res.y,
-            display.x,
-            display.y
+            render_res[0],
+            render_res[1],
+            display[0],
+            display[1]
         );
 
         // La sortie de DLSS : pleine résolution, écrite par DLSS
@@ -228,8 +230,8 @@ impl RayTracer {
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("sortie DLSS"),
                 size: wgpu::Extent3d {
-                    width: display.x,
-                    height: display.y,
+                    width: display[0],
+                    height: display[1],
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -260,8 +262,8 @@ impl RayTracer {
         });
 
         // Le path tracer passe en basse résolution.
-        self.width = render_res.x;
-        self.height = render_res.y;
+        self.width = render_res[0];
+        self.height = render_res[1];
         self.rebuild_size_dependent(device);
         self.dlss = Some(DlssState {
             kind,

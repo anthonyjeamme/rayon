@@ -3,14 +3,14 @@
 # `viewer` est la petite application qui ouvre une fenêtre et affiche le rendu.
 [workspace]
 resolver = "2"
-members = ["crates/dlss_wgpu", "crates/engine", "crates/flora", "crates/ngx", "crates/viewer"]
+members = ["crates/engine", "crates/flora", "crates/ngx", "crates/viewer"]
 
 # Les versions des dépendances sont déclarées une seule fois ici,
 # et chaque crate y fait référence avec `workspace = true`.
 [workspace.dependencies]
 # l'accès portable au GPU. La feature "vulkan" ouvre l'interop bas niveau
 # (wgpu::hal) dont on a besoin pour partager notre device Vulkan avec DLSS.
-wgpu = { version = "26", features = ["vulkan"] }
+wgpu = { version = "30", features = ["vulkan"] }
 winit = "0.30"     # la gestion des fenêtres et des entrées clavier/souris
 pollster = "0.4"   # pour exécuter les fonctions async de wgpu sans framework
 anyhow = "1"       # gestion d'erreurs confortable

@@ -44,23 +44,19 @@ fn measure(
     clock: &mut u32,
 ) -> Mesure {
     let mut frame = |rt: &mut RayTracer| {
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         // Le temps avance : skinning et BLAS/TLAS à chaque image.
-        rt.render(gpu, &mut encoder, view, camera, *clock as f32 / 60.0, false);
+        rt.render(gpu, view, camera, *clock as f32 / 60.0, false);
         *clock += 1;
-        gpu.queue.submit([encoder.finish()]);
     };
     for _ in 0..WARMUP {
         frame(rt);
     }
-    gpu.device.poll(wgpu::PollType::Wait).unwrap();
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let start = std::time::Instant::now();
     for _ in 0..FRAMES {
         frame(rt);
     }
-    gpu.device.poll(wgpu::PollType::Wait).unwrap();
+    gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
     let frame_ms = start.elapsed().as_secs_f64() * 1000.0 / FRAMES as f64;
     // Le détail GPU : une lecture bloquante par image, dans une boucle à
     // part qui ne fausse pas le débit.

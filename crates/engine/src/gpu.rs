@@ -66,7 +66,7 @@ impl GpuContext {
             &wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
                 flags: instance_flags(),
-                ..Default::default()
+                ..wgpu::InstanceDescriptor::new_without_display_handle()
             },
             &mut support,
         )
@@ -77,6 +77,7 @@ impl GpuContext {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .context("aucun GPU Vulkan trouvé")?;
@@ -90,14 +91,20 @@ impl GpuContext {
                 // Le raytracing MATÉRIEL (expérimental dans wgpu) : les
                 // structures d'accélération du pilote + les ray queries
                 // dans les shaders — les cœurs RT de la carte.
+                // (Depuis wgpu 27 : une seule feature pour les structures
+                // d'accélération et les ray queries, et un jeton explicite
+                // pour accepter l'expérimental.)
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
                     | timestamp_features(&adapter),
+                // SÛRETÉ : on accepte que l'API de raytracing de wgpu, encore
+                // expérimentale, puisse changer ou avoir des trous.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
                 required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,
             },
             &mut support,
+            Some(device_limits(&adapter)),
         )
         .map_err(|e| anyhow::anyhow!("request_device DLSS : {e}"))?;
 
@@ -131,15 +138,16 @@ impl GpuContext {
 
     /// La voie simple : wgpu choisit et crée tout lui-même. Pas de DLSS.
     async fn new_plain() -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             flags: instance_flags(),
-            ..Default::default()
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: None,
                 force_fallback_adapter: false,
+                apply_limit_buckets: false,
             })
             .await
             .context("aucun GPU compatible trouvé")?;
@@ -150,9 +158,14 @@ impl GpuContext {
                 // Le raytracing MATÉRIEL (expérimental dans wgpu) : les
                 // structures d'accélération du pilote + les ray queries
                 // dans les shaders — les cœurs RT de la carte.
+                // (Depuis wgpu 27 : une seule feature pour les structures
+                // d'accélération et les ray queries, et un jeton explicite
+                // pour accepter l'expérimental.)
                 required_features: wgpu::Features::EXPERIMENTAL_RAY_QUERY
-                    | wgpu::Features::EXPERIMENTAL_RAY_TRACING_ACCELERATION_STRUCTURE
                     | timestamp_features(&adapter),
+                // SÛRETÉ : on accepte que l'API de raytracing de wgpu, encore
+                // expérimentale, puisse changer ou avoir des trous.
+                experimental_features: unsafe { wgpu::ExperimentalFeatures::enabled() },
                 required_limits: device_limits(&adapter),
                 memory_hints: wgpu::MemoryHints::Performance,
                 trace: wgpu::Trace::Off,

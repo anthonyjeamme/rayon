@@ -73,3 +73,20 @@ fait) et de buffers supplémentaires (motion vectors — à venir).
 Le SDK est sous licence NVIDIA (`third_party/dlss/LICENSE.txt`) : usage et
 redistribution du runtime avec l'application autorisés, pas de reverse
 engineering des DLL. Rien de bloquant pour nous.
+
+## Versions (décembre 2026)
+
+wgpu 30, `dlss_wgpu` 6 (la crate officielle, plus de copie dans le dépôt) et le SDK
+DLSS 310.9.1, que `scripts/setup-dlss.ps1` installe à cette version précise. Les trois
+vont ensemble : voir le tableau de versions de `dlss_wgpu` avant d'en bouger un.
+
+Ce qui a changé à la montée depuis wgpu 26 :
+
+- DLSS rend ses commandes dans un buffer à part, à soumettre juste après le nôtre :
+  `RayTracer::render` encode et soumet donc la frame lui-même ;
+- la Ray Reconstruction refuse l'exposition automatique ; elle prend la couleur
+  telle quelle (qualité mesurée équivalente sur le miroir et le verre) ;
+- wgpu injecte de nouvelles vérifications dans les shaders, dont un suivi des ray
+  queries qui coûtait 4,7 ms de noyau : le choix est dans `raytracer/pipelines.rs` ;
+- `bindgen` et `gpu-allocator` ne compilent qu'avec `syn` 2 et `windows` 0.62 :
+  `Cargo.lock` les y épingle à la main. Un `cargo update` peut défaire ça.

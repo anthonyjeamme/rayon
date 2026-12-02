@@ -287,13 +287,7 @@ pub fn render_to_rgba_configured(
             let warmup = config.restir_frames.max(config.warmup_frames);
             let mut frame = 0u32;
             for _ in 1..warmup {
-                let mut warm = gpu.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor {
-                        label: Some("chauffe"),
-                    },
-                );
-                raytracer.render(gpu, &mut warm, &view, &cam_at(frame), time_secs, false);
-                gpu.queue.submit([warm.finish()]);
+                raytracer.render(gpu, &view, &cam_at(frame), time_secs, false);
                 frame += 1;
             }
             // La moyenne : la première frame remet l'accumulateur à zéro,
@@ -301,16 +295,10 @@ pub fn render_to_rgba_configured(
             // l'encodeur de la relecture.
             let avg = config.average_frames.max(1);
             for i in 0..avg - 1 {
-                let mut pass = gpu.device.create_command_encoder(
-                    &wgpu::CommandEncoderDescriptor {
-                        label: Some("frame moyennée"),
-                    },
-                );
-                raytracer.render(gpu, &mut pass, &view, &cam_at(frame), time_secs, i > 0);
-                gpu.queue.submit([pass.finish()]);
+                raytracer.render(gpu, &view, &cam_at(frame), time_secs, i > 0);
                 frame += 1;
             }
-            raytracer.render(gpu, &mut encoder, &view, &cam_at(frame), time_secs, avg > 1);
+            raytracer.render(gpu, &view, &cam_at(frame), time_secs, avg > 1);
             // Les chronos lus ici viennent de la DERNIÈRE frame déjà
             // soumise (celle de la boucle) — la frame finale, encore
             // dans l'encodeur, est identique.
@@ -356,10 +344,12 @@ pub fn render_to_rgba_configured(
         result.expect("mapping du buffer de relecture échoué");
     });
     gpu.device
-        .poll(wgpu::PollType::Wait)
+        .poll(wgpu::PollType::wait_indefinitely())
         .context("attente du GPU échouée")?;
 
-    let data = slice.get_mapped_range();
+    let data = slice
+        .get_mapped_range()
+        .context("lecture du buffer de relecture impossible")?;
     let mut pixels = Vec::with_capacity((unpadded_bytes_per_row * height) as usize);
     for row in data.chunks(padded_bytes_per_row as usize) {
         pixels.extend_from_slice(&row[..unpadded_bytes_per_row as usize]);

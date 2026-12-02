@@ -10,5 +10,6 @@ if (Test-Path (Join-Path $dest "include\nvsdk_ngx_vk.h")) {
     exit 0
 }
 
-git clone --depth 1 https://github.com/NVIDIA/DLSS.git $dest
+# La version que vise dlss_wgpu 6 (voir son tableau de versions).
+git clone --depth 1 --branch v310.9.1 https://github.com/NVIDIA/DLSS.git $dest
 Write-Host "SDK DLSS installé dans $dest"
