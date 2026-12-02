@@ -258,7 +258,12 @@ pub struct RayTracer {
     /// une vitre (l'ancien comportement) ; bit 9 : l'ancien guide de
     /// mouvement des reflets (l'objet au lieu de son image) ; bit 10 :
     /// les miroirs décrits au débruiteur par leur propre surface, sans
-    /// remplacement par ce qu'ils montrent.
+    /// remplacement par ce qu'ils montrent ; bit 11 : le verre tire au
+    /// sort reflet OU transparence au rayon primaire au lieu de tracer
+    /// les deux ; bit 12 : dans l'épaisseur du verre, tirage équilibré
+    /// (au moins 25 % par branche) au lieu du taux de Fresnel ; bit 13 :
+    /// le verre décrit au débruiteur par sa propre surface, sans
+    /// remplacement par ce qu'on voit à travers.
     pub probe: u32,
     /// Le profil DLSS de la Ray Reconstruction — voir set_dlss_preset.
     dlss_preset: DlssPreset,

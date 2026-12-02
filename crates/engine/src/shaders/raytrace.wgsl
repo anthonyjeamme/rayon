@@ -1884,8 +1884,12 @@ fn trace_path(
                 // l'espérance est EXACTE, seule la répartition du bruit
                 // change — les deux couches existent à chaque angle,
                 // c'est ce que l'œil attend de l'eau.
-                if hit.transmission > 1.5 && bounce == 0u {
-                    // L'EAU au rayon primaire : le SPLIT (voir la
+                // (u.probe bit 11 : le verre tire à pile ou face au
+                // rayon primaire, l'ancien comportement, pour l'A/B.)
+                let split_here = bounce == 0u
+                    && (hit.transmission > 1.5 || (u.probe & 2048u) == 0u);
+                if split_here {
+                    // L'EAU et le VERRE au rayon primaire : le SPLIT (voir la
                     // déclaration en tête de fonction). La branche
                     // reflet part avec le poids F — sa contribution
                     // visible (le ciel, la lumière directe du premier
@@ -1899,7 +1903,18 @@ fn trace_path(
                     ro = p - n * SHADOW_BIAS; // on passe DE L'AUTRE côté
                     throughput *= hit.albedo * (1.0 - f);
                 } else {
-                    let q = clamp(f, 0.25, 0.75);
+                    var q = clamp(f, 0.25, 0.75);
+                    // Dans l'ÉPAISSEUR du verre (la face de sortie d'un
+                    // bloc, les rebonds internes), plus d'équilibrage :
+                    // ce n'est plus une couche que l'œil doit voir à
+                    // chaque image mais du bruit pur — un quart des
+                    // chemins partait en rebond interne quand la physique
+                    // en demande 4 %. Le tirage suit le Fresnel (borné
+                    // pour que le poids reste fini).
+                    // (u.probe bit 12 : l'ancien tirage équilibré.)
+                    if hit.transmission < 1.5 && (u.probe & 4096u) == 0u {
+                        q = clamp(f, 0.02, 0.98);
+                    }
                     if rand(state) < q {
                         rd = reflect(rd, n);
                         ro = p + n * SHADOW_BIAS;
@@ -2759,6 +2774,77 @@ fn surface_guides(h: Hit, n: vec3f, rd: vec3f) -> Guides {
     return g;
 }
 
+// Ce qu'on voit À TRAVERS un verre : le trajet du rayon réfracté, suivi
+// d'interface en interface (entrée, sortie, verre suivant…) jusqu'à la
+// première surface qui n'est pas du verre — ou le ciel.
+struct Through {
+    // Le dernier impact (ok = false : le ciel), le rayon qui y mène.
+    hit: Hit,
+    ro: vec3f,
+    rd: vec3f,
+    // La longueur du trajet AVANT ce dernier segment, depuis l'œil.
+    len: f32,
+    // La teinte prise en traversant.
+    tint: vec3f,
+}
+
+fn glass_through(prim: Hit, rd0: vec3f) -> Through {
+    var t: Through;
+    t.hit = prim;
+    t.ro = u.eye;
+    t.rd = rd0;
+    t.len = 0.0;
+    t.tint = vec3f(1.0);
+    // 6 interfaces : un bloc en compte 2, deux blocs alignés 4 ; au-delà
+    // le dernier verre touché tient lieu de surface.
+    for (var k = 0; k < 6; k++) {
+        let p = t.ro + t.rd * t.hit.t;
+        t.len += t.hit.t;
+        var n = t.hit.normal;
+        let entering = dot(t.rd, n) < 0.0;
+        if !entering {
+            n = -n;
+        }
+        let refr = refract(t.rd, n, select(1.5, 1.0 / 1.5, entering));
+        if dot(refr, refr) < 1e-8 {
+            // Réflexion totale interne : le rayon reste dans le verre.
+            t.rd = reflect(t.rd, n);
+            t.ro = p + n * SHADOW_BIAS;
+        } else {
+            t.rd = normalize(refr);
+            t.ro = p - n * SHADOW_BIAS;
+            t.tint *= t.hit.albedo;
+        }
+        t.hit = intersect_scene_alpha(t.ro, t.rd);
+        if !t.hit.ok || t.hit.transmission < 0.5 {
+            break;
+        }
+    }
+    return t;
+}
+
+// Le mouvement à l'écran de ce qu'on voit à travers un verre, en pixels,
+// de la frame précédente vers celle-ci. L'image de l'objet est prise sur
+// le rayon caméra, à la longueur du trajet réfracté (un verre plan décale
+// l'image de moins que son épaisseur) ; si l'objet a bougé, son image
+// bouge d'autant.
+fn through_motion(t: Through, rd0: vec3f) -> vec2f {
+    var total = t.len + 1e5; // le ciel : un point à l'infini
+    var moved = vec3f(0.0);
+    if t.hit.ok {
+        total = t.len + t.hit.t;
+        let seen = t.ro + t.rd * t.hit.t;
+        moved = select(seen, t.hit.prev_pos, t.hit.prev_valid) - seen;
+    }
+    let image = u.eye + rd0 * total;
+    return screen_pos_prev(image + moved) - screen_pos(image);
+}
+
+// Le VERRE (pas l'eau, qui garde son traitement) : transmission = 1.
+fn is_glass(h: Hit) -> bool {
+    return h.transmission > 0.5 && h.transmission < 1.5;
+}
+
 // La rugosité en dessous de laquelle un métal est un MIROIR pour le
 // débruiteur (voir le remplacement de surface dans main) : le chrome
 // poli (0,02) et le miroir (0) y sont, le cuivre (0,12) non.
@@ -2859,6 +2945,23 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         // = x et y en pixels (÷ 64, centrés sur 0,5), bleu = 1 là où le
         // reflet est net, donc là où ce guide part vraiment vers DLSS.
         case 9u: {
+            // Un verre vu assez de face : c'est ce qu'on voit À TRAVERS
+            // que le débruiteur suit (voir main).
+            if is_glass(hit) && fresnel_schlick(vec3f(0.04), max(dot(-rd, n), 0.0)).x <= 0.5 {
+                let t = glass_through(hit, rd);
+                let m = through_motion(t, rd);
+                // Bleu seulement là où le rayon ressort PARALLÈLE à son
+                // entrée (il a traversé deux faces opposées). Près d'une
+                // arête il sort par une face voisine : le bloc y fait
+                // prisme, l'image y est tordue et son mouvement n'a pas
+                // de formule simple — le guide y reste une approximation,
+                // que les tests ne jugent pas.
+                let straight = dot(t.rd, rd) > 0.995;
+                return vec3f(
+                    clamp(m / 64.0 + 0.5, vec2f(0.0), vec2f(1.0)),
+                    select(0.0, 1.0, straight),
+                );
+            }
             let spec = mix(vec3f(hit.reflectivity), hit.albedo, hit.metallic);
             let lamp = hit.emission.r + hit.emission.g + hit.emission.b > 0.0;
             if lamp || hit.transmission > 0.5
@@ -2876,9 +2979,18 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         // vérifier que le guide recolle bien le reflet d'une image sur la
         // suivante (tests/mirror.rs).
         case 10u: {
-            let origin = ro_dbg(hit, rd) + n * SHADOW_BIAS;
-            let refl = reflect(rd, n);
-            let h2 = intersect_scene_alpha(origin, refl);
+            var origin = ro_dbg(hit, rd) + n * SHADOW_BIAS;
+            var refl = reflect(rd, n);
+            var h2: Hit;
+            if is_glass(hit) {
+                // Le verre : le damier de ce qu'on voit à travers.
+                let t = glass_through(hit, rd);
+                origin = t.ro;
+                refl = t.rd;
+                h2 = t.hit;
+            } else {
+                h2 = intersect_scene_alpha(origin, refl);
+            }
             if !h2.ok {
                 return vec3f(0.5);
             }
@@ -3075,6 +3187,59 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
                 textureStore(out_diffuse, px, vec4f(m_g.diffuse, 1.0));
                 textureStore(out_specular, px, vec4f(m_g.specular, 1.0));
             }
+        }
+        // Le REMPLACEMENT DE SURFACE du verre, même idée que pour le
+        // miroir : décrite par sa propre surface, une vitre est pour le
+        // débruiteur une plaque unie dont le contenu change sans raison
+        // dès que la caméra bouge — il jette son historique et met une
+        // seconde à se reposer (la « transparence lente à se stabiliser »
+        // d'Anthony). Un pixel de verre montre DEUX choses, et le
+        // débruiteur n'accepte qu'UNE description : celle de la couche
+        // qui domine. Vu assez de face (Fresnel ≤ 0,5), c'est ce qu'on
+        // voit À TRAVERS — albédos de la surface derrière, teintés par le
+        // verre, sa normale, la profondeur et le mouvement de son image ;
+        // le reflet garde son propre guide de mouvement. En rasant, le
+        // reflet domine : la description est celle du miroir.
+        // (u.probe bit 13 : la vitre décrite par sa surface, pour l'A/B.)
+        if u.depth_linear == 1u && prim.ok && is_glass(prim) && (u.probe & 8192u) == 0u {
+            let f_w = fresnel_schlick(vec3f(0.04), max(dot(-rd0, n), 0.0)).x;
+            let hit_r = reflection_hit(prim, rd0, n);
+            spec_mv = reflection_motion(prim, rd0, n, hit_r);
+            var g_n = vec3f(0.0);
+            var g_m = Guides(vec3f(0.0), vec3f(0.0), roughness);
+            var g_z = u.far;
+            var g_mv = spec_mv;
+            if f_w <= 0.5 {
+                let t = glass_through(prim, rd0);
+                g_mv = through_motion(t, rd0);
+                g_m.specular = vec3f(f_w);
+                if t.hit.ok {
+                    var n2 = t.hit.normal;
+                    if dot(n2, t.rd) > 0.0 {
+                        n2 = -n2;
+                    }
+                    let g2 = surface_guides(t.hit, n2, t.rd);
+                    let kept = t.tint * (1.0 - f_w);
+                    g_m = Guides(g2.diffuse * kept, g2.specular * kept + f_w, g2.roughness);
+                    g_n = n2;
+                    g_z = clamp((t.len + t.hit.t) * dot(rd0, u.forward), u.near, u.far);
+                }
+            } else if hit_r.ok {
+                let refl = reflect(rd0, n);
+                var n2 = hit_r.normal;
+                if dot(n2, refl) > 0.0 {
+                    n2 = -n2;
+                }
+                let g2 = surface_guides(hit_r, n2, refl);
+                g_m = Guides(g2.diffuse * f_w, g2.specular * f_w, g2.roughness);
+                g_n = n2 - 2.0 * dot(n2, n) * n;
+                g_z = clamp((prim.t + hit_r.t) * dot(rd0, u.forward), u.near, u.far);
+            }
+            textureStore(out_depth, px, vec4f(g_z, 0.0, 0.0, 0.0));
+            textureStore(out_mv, px, vec4f(g_mv, 0.0, 0.0));
+            textureStore(out_normal_rough, px, vec4f(g_n, g_m.roughness));
+            textureStore(out_diffuse, px, vec4f(g_m.diffuse, 1.0));
+            textureStore(out_specular, px, vec4f(g_m.specular, 1.0));
         }
         textureStore(out_spec_mv, px, vec4f(spec_mv, 0.0, 0.0));
 
