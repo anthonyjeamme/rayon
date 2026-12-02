@@ -256,7 +256,9 @@ pub struct RayTracer {
     /// p_spec < 0,5 (l'ancien critère, sans la rugosité) ; bit 8 : le
     /// cache termine aussi ce qu'on voit dans un miroir ou à travers
     /// une vitre (l'ancien comportement) ; bit 9 : l'ancien guide de
-    /// mouvement des reflets (l'objet au lieu de son image).
+    /// mouvement des reflets (l'objet au lieu de son image) ; bit 10 :
+    /// les miroirs décrits au débruiteur par leur propre surface, sans
+    /// remplacement par ce qu'ils montrent.
     pub probe: u32,
     /// Le profil DLSS de la Ray Reconstruction — voir set_dlss_preset.
     dlss_preset: DlssPreset,

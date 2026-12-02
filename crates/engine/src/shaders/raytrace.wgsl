@@ -2670,12 +2670,11 @@ fn ro_dbg(hit: Hit, rd: vec3f) -> vec3f {
 // Le mouvement à l'écran de ce qu'un reflet NET montre (le guide
 // « specular motion vectors » de DLSS Ray Reconstruction), en pixels,
 // de la frame précédente vers celle-ci. `n` : la normale tournée vers
-// l'œil.
-fn reflection_motion(prim: Hit, rd0: vec3f, n: vec3f) -> vec2f {
+// l'œil ; `hit2` : ce que touche le rayon réfléchi (reflection_hit).
+fn reflection_motion(prim: Hit, rd0: vec3f, n: vec3f, hit2: Hit) -> vec2f {
     let surf = u.eye + rd0 * prim.t;
     let origin = surf + n * SHADOW_BIAS;
     let refl = reflect(rd0, n);
-    let hit2 = intersect_scene_alpha(origin, refl);
     // Ce que le reflet touche, aujourd'hui et hier. Le ciel est un point
     // à l'infini dans la direction réfléchie ; sol et décor n'ont pas de
     // position d'hier, ils sont immobiles.
@@ -2708,6 +2707,62 @@ fn reflection_motion(prim: Hit, rd0: vec3f, n: vec3f) -> vec2f {
     let image_prev = was - 2.0 * dot(was - surf_prev, n) * n;
     return screen_pos_prev(image_prev) - screen_pos(image);
 }
+
+// Ce que touche le rayon réfléchi au point `prim` vu selon `rd0`.
+fn reflection_hit(prim: Hit, rd0: vec3f, n: vec3f) -> Hit {
+    return intersect_scene_alpha(u.eye + rd0 * prim.t + n * SHADOW_BIAS, reflect(rd0, n));
+}
+
+// Les guides MATIÈRE d'un impact pour le débruiteur : albédo diffus,
+// albédo spéculaire, rugosité. `n` : la normale tournée vers d'où vient
+// le rayon `rd`.
+struct Guides {
+    diffuse: vec3f,
+    specular: vec3f,
+    roughness: f32,
+}
+
+fn surface_guides(h: Hit, n: vec3f, rd: vec3f) -> Guides {
+    var g: Guides;
+    // Un métal n'a pas d'albédo diffus : sa couleur est celle de son
+    // reflet. Le débruiteur doit le savoir, sinon il traite le reflet
+    // comme du bruit sur une surface colorée.
+    g.diffuse = h.albedo * (1.0 - h.metallic) * (1.0 - h.reflectivity);
+    g.specular = mix(vec3f(h.reflectivity), h.albedo, h.metallic);
+    // Une surface TRANSMISSIVE (verre, eau) : ce que le pixel montre est
+    // un mélange reflet/derrière. Depuis le split de l'eau, ce mélange
+    // est STABLE et ses proportions sont connues — le Fresnel exact de
+    // l'incidence : F de reflet (spéculaire), (1 − F) de derrière teinté
+    // (diffus). Le débruiteur reçoit les vraies parts au lieu d'un « tout
+    // spéculaire » forfaitaire qui écrasait la couche minoritaire.
+    if h.transmission > 0.5 {
+        let f_w = fresnel_schlick(vec3f(0.04), max(dot(-rd, n), 0.0)).x;
+        g.specular = vec3f(f_w);
+        g.diffuse = h.albedo * (1.0 - f_w);
+    }
+    // Clampée : les triangles de LAMPE transportent leur aire dans ce
+    // champ (pour le MIS) — le débruiteur n'a pas à la voir.
+    g.roughness = clamp(h.roughness, 0.0, 1.0);
+    // Une LAMPE : ses champs matière transportent l'INDEX (reflectivity)
+    // et l'AIRE (roughness) pour le MIS — pas des albédos. Sans ce
+    // garde-fou, le débruiteur recevait « albédo spéculaire = index »,
+    // « rugosité = aire » : des guides absurdes sur chaque lanterne — et
+    // des traînées de lumières au moindre mouvement (le saut d'Anthony).
+    // Une lampe est de l'émission pure : sa CHROMATICITÉ en albédo diffus
+    // (la démodulation reste stable), zéro spéculaire, rugosité pleine.
+    if h.emission.r + h.emission.g + h.emission.b > 0.0 {
+        let peak = max(h.emission.r, max(h.emission.g, h.emission.b));
+        g.diffuse = h.emission / max(peak, 1e-4);
+        g.specular = vec3f(0.0);
+        g.roughness = 1.0;
+    }
+    return g;
+}
+
+// La rugosité en dessous de laquelle un métal est un MIROIR pour le
+// débruiteur (voir le remplacement de surface dans main) : le chrome
+// poli (0,02) et le miroir (0) y sont, le cuivre (0,12) non.
+const MIRROR_ROUGH_MAX: f32 = 0.05;
 
 // Le reflet de ce point est-il assez NET pour avoir un mouvement propre
 // (surface peu rugueuse et bien réfléchissante) ? Le seuil couvre le
@@ -2797,7 +2852,7 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         // c'est vert alors que le motion vector de la surface est nul :
         // toute la raison d'être de ce second jeu de vecteurs.
         case 8u: {
-            let m = reflection_motion(hit, rd, n);
+            let m = reflection_motion(hit, rd, n, reflection_hit(hit, rd, n));
             return vec3f(min(abs(m.x) * 0.1, 1.0), min(length(m) * 0.1, 1.0), 0.0);
         }
         // 9 — le même mouvement, en CLAIR pour les tests : rouge et vert
@@ -2810,7 +2865,7 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
                 || !reflection_is_sharp(clamp(hit.roughness, 0.0, 1.0), spec) {
                 return vec3f(0.5, 0.5, 0.0);
             }
-            let m = reflection_motion(hit, rd, n);
+            let m = reflection_motion(hit, rd, n, reflection_hit(hit, rd, n));
             return vec3f(clamp(m / 64.0 + 0.5, vec2f(0.0), vec2f(1.0)), 1.0);
         }
         // 10 — CE QUE le reflet montre, peint d'un DAMIER 3D : chaque
@@ -2956,41 +3011,10 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             if dot(n, rd0) > 0.0 {
                 n = -n;
             }
-            // Un métal n'a pas d'albédo diffus : sa couleur est celle de
-            // son reflet. Le débruiteur doit le savoir, sinon il traite
-            // le reflet comme du bruit sur une surface colorée.
-            diffuse = prim.albedo * (1.0 - prim.metallic) * (1.0 - prim.reflectivity);
-            specular = mix(vec3f(prim.reflectivity), prim.albedo, prim.metallic);
-            // Une surface TRANSMISSIVE (verre, eau) : ce que le pixel
-            // montre est un mélange reflet/derrière. Depuis le split de
-            // l'eau, ce mélange est STABLE et ses proportions sont
-            // connues — le Fresnel exact de l'incidence : F de reflet
-            // (spéculaire), (1 − F) de derrière teinté (diffus). Le
-            // débruiteur reçoit les vraies parts au lieu d'un « tout
-            // spéculaire » forfaitaire qui écrasait la couche minoritaire.
-            if prim.transmission > 0.5 {
-                let f_w = fresnel_schlick(vec3f(0.04), max(dot(-rd0, n), 0.0)).x;
-                specular = vec3f(f_w);
-                diffuse = prim.albedo * (1.0 - f_w);
-            }
-            // Clampée : les triangles de LAMPE transportent leur aire
-            // dans ce champ (pour le MIS) — le débruiteur n'a pas à la voir.
-            roughness = clamp(prim.roughness, 0.0, 1.0);
-            // Une LAMPE : ses champs matière transportent l'INDEX
-            // (reflectivity) et l'AIRE (roughness) pour le MIS — pas des
-            // albédos. Sans ce garde-fou, le débruiteur recevait
-            // « albédo spéculaire = index », « rugosité = aire » : des
-            // guides absurdes sur chaque lanterne — et des traînées de
-            // lumières au moindre mouvement (le saut d'Anthony). Une
-            // lampe est de l'émission pure : sa CHROMATICITÉ en albédo
-            // diffus (la démodulation reste stable), zéro spéculaire,
-            // rugosité pleine.
-            if prim.emission.r + prim.emission.g + prim.emission.b > 0.0 {
-                let peak = max(prim.emission.r, max(prim.emission.g, prim.emission.b));
-                diffuse = prim.emission / max(peak, 1e-4);
-                specular = vec3f(0.0);
-                roughness = 1.0;
-            }
+            let g = surface_guides(prim, n, rd0);
+            diffuse = g.diffuse;
+            specular = g.specular;
+            roughness = g.roughness;
         }
         textureStore(out_normal_rough, px, vec4f(n, roughness));
         textureStore(out_diffuse, px, vec4f(diffuse, 1.0));
@@ -3012,7 +3036,45 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // banc ou en capture, c'était un rayon par pixel jeté au vent.
         var spec_mv = mv;
         if u.depth_linear == 1u && prim.ok && reflection_is_sharp(roughness, specular) {
-            spec_mv = reflection_motion(prim, rd0, n);
+            let hit2 = reflection_hit(prim, rd0, n);
+            spec_mv = reflection_motion(prim, rd0, n, hit2);
+
+            // Le REMPLACEMENT DE SURFACE des miroirs. Pour le débruiteur,
+            // un miroir décrit par sa propre surface est une plaque
+            // lisse et unie couverte d'un signal bruité : rien ne lui dit
+            // où sont les bords, les textures, les objets du reflet — il
+            // lisse tout (le reflet « flouté » d'Anthony, même caméra
+            // posée). On lui décrit donc ce que le miroir MONTRE, comme
+            // si la plaque était une fenêtre sur le monde reflété :
+            // albédos et rugosité de l'objet reflété (teintés par le
+            // miroir), sa normale retournée par le plan du miroir, la
+            // profondeur de son image (trajet caméra → miroir → objet),
+            // et le mouvement de cette image. Réservé aux métaux
+            // quasi parfaits : dès que le reflet s'étale, la surface
+            // elle-même redevient la bonne description.
+            // (u.probe bit 10 : sans remplacement, pour l'A/B.)
+            if prim.metallic > 0.5 && roughness <= MIRROR_ROUGH_MAX && (u.probe & 1024u) == 0u {
+                let tint = specular;
+                var m_n = vec3f(0.0);
+                var m_g = Guides(vec3f(0.0), vec3f(0.0), 1.0);
+                var m_z = u.far;
+                if hit2.ok {
+                    let refl = reflect(rd0, n);
+                    var n2 = hit2.normal;
+                    if dot(n2, refl) > 0.0 {
+                        n2 = -n2;
+                    }
+                    let g2 = surface_guides(hit2, n2, refl);
+                    m_g = Guides(g2.diffuse * tint, g2.specular * tint, g2.roughness);
+                    m_n = n2 - 2.0 * dot(n2, n) * n;
+                    m_z = clamp((prim.t + hit2.t) * dot(rd0, u.forward), u.near, u.far);
+                }
+                textureStore(out_depth, px, vec4f(m_z, 0.0, 0.0, 0.0));
+                textureStore(out_mv, px, vec4f(spec_mv, 0.0, 0.0));
+                textureStore(out_normal_rough, px, vec4f(m_n, m_g.roughness));
+                textureStore(out_diffuse, px, vec4f(m_g.diffuse, 1.0));
+                textureStore(out_specular, px, vec4f(m_g.specular, 1.0));
+            }
         }
         textureStore(out_spec_mv, px, vec4f(spec_mv, 0.0, 0.0));
 
