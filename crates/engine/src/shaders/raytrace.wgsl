@@ -1719,6 +1719,15 @@ fn trace_path(
     // tout compté). > 0 : rebond spéculaire, pdf = p_spec × pdf_vndf.
     var prev_pdf = -1.0;
 
+    // Le chemin n'a-t-il fait jusqu'ici que des rebonds NETS (miroir,
+    // verre, eau) ? Alors ce qu'il touche est VU tel quel par le pixel :
+    // un personnage dans un miroir est une image, pas de l'éclairage
+    // indirect. Le cache de radiance n'a pas le droit de le terminer —
+    // ses cellules de 50 cm s'y lisaient en aplats (le reflet « aux
+    // couleurs aplaties » d'Anthony, et le sol en bandes sur le chrome).
+    // Le premier rebond diffus ou flou lève le drapeau.
+    var sharp_chain = true;
+
     // Le chemin s'est-il ÉCHAPPÉ au ciel ? Le ciel est alors déjà compté
     // dans la boucle — la clôture du four spéculaire ne doit pas le
     // recompter. (Bug dormant depuis la naissance du four : dans la pièce
@@ -2032,7 +2041,10 @@ fn trace_path(
         // (u.probe bit 7 : l'ancien critère, pour l'A/B du banc.)
         let cache_diffuse = p_spec < 0.5
             || (hit.roughness >= CACHE_ROUGH_MIN && (u.probe & 128u) == 0u);
-        if cache_ok && cache_diffuse && bounce >= 1u {
+        // (u.probe bit 8 : le cache lit aussi derrière les miroirs,
+        // l'ancien comportement, pour l'A/B du banc.)
+        let cache_seen = !sharp_chain || (u.probe & 256u) != 0u;
+        if cache_ok && cache_diffuse && cache_seen && bounce >= 1u {
             // Le sommet s'inscrit au carnet AVANT toute terminaison :
             // un chemin qui se termine dépose la valeur lue (la cellule
             // s'auto-entretient — sans ça, une cellule mûre ne recevait
@@ -2499,6 +2511,11 @@ fn trace_path(
             // si ce rayon en touche une.
             prev_pdf = p_spec * ggx_vndf_pdf(vl, ll, alpha);
             rd = normalize(to_local * ll);
+            // Un reflet flou étale le chemin ; un reflet net (le même
+            // seuil que le guide de mouvement des reflets) le garde vu.
+            if hit.roughness > 0.4 {
+                sharp_chain = false;
+            }
         } else {
             // Couche diffuse. La pondération de couche (1 − F) et la
             // probabilité de tirage (1 − p_spec) s'annulent quand la
@@ -2506,6 +2523,7 @@ fn trace_path(
             throughput *= albedo * ((vec3f(1.0) - fresnel) / max(1.0 - p_spec, 1e-4));
             prev_pdf = -2.0; // diffus : l'impact direct d'une lampe vaudra 0
             rd = cosine_hemisphere(n, state);
+            sharp_chain = false;
         }
         ro = p + n * SHADOW_BIAS;
 
@@ -2566,6 +2584,7 @@ fn trace_path(
     ro = split_ro;
     rd = split_rd;
     throughput = split_thr;
+    sharp_chain = true; // le reflet de l'eau est une image, lui aussi
     prev_pdf = -1.0; // rebond delta : un impact direct de lampe compte plein
     escaped = false;
     seg_start = 1u;
