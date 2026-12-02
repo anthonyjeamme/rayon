@@ -76,7 +76,13 @@ pub(crate) struct RtUniforms {
     fog_g: f32,
     /// 1 : la brume du rayon caméra part à DLSS-RR (entrée transparence).
     fog_overlay: u32,
-    fog_pad: [u32; 3],
+    /// La grille de brume volumétrique (1 = active), ses tranches.
+    fog_grid: u32,
+    fog_grid_near: f32,
+    fog_grid_far: f32,
+    /// La direction vers la lumière (−vers le soleil) ; 0 = l'historique.
+    sun: [f32; 3],
+    sun_pad: f32,
 }
 
 impl RayTracer {
@@ -649,6 +655,13 @@ impl RayTracer {
         let depth_linear =
             matches!(&self.dlss, Some(s) if matches!(s.kind, DlssKind::RayReconstruction(_)));
 
+        // La GRILLE de brume volumétrique : Gap, brume non nulle, voie
+        // matérielle (ses rayons d'ombre passent par le TLAS) et monde
+        // ouvert — jamais dans les tests.
+        let fog_grid_on = self.fog_volumetric
+            && self.fog.density > 0.0
+            && self.resident_radius < 0
+            && matches!(self.traversal, Traversal::Hardware);
         let uniforms = RtUniforms {
             eye: camera.eye.to_array(),
             time: time_secs,
@@ -715,9 +728,75 @@ impl RayTracer {
             fog_base: self.fog.base,
             fog_g: self.fog.g,
             fog_overlay: (depth_linear && dlss_this_frame && self.fog_via_dlss) as u32,
-            fog_pad: [0; 3],
+            fog_grid: fog_grid_on as u32,
+            fog_grid_near: super::volumetric::NEAR,
+            fog_grid_far: super::volumetric::FAR,
+            sun: match self.sun_hour {
+                Some(h) => (-super::volumetric::sun_towards(h)).to_array(),
+                None => [0.0; 3],
+            },
+            sun_pad: 0.0,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+
+        // La BRUME VOLUMÉTRIQUE (voir volumetric.rs) : injection puis
+        // cumul, avant le noyau qui lit le cumul.
+        if fog_grid_on {
+            let to_sun = match self.sun_hour {
+                Some(h) => super::volumetric::sun_towards(h),
+                None => -glam::Vec3::new(-0.45, -1.0, -0.25).normalize(),
+            };
+            // La même teinte que sun_energy() du noyau.
+            let k = {
+                let t = ((to_sun.y - 0.02) / (0.5 - 0.02)).clamp(0.0, 1.0);
+                t * t * (3.0 - 2.0 * t)
+            };
+            let tint = glam::Vec3::new(1.0, 0.55, 0.28).lerp(glam::Vec3::ONE, k);
+            let sun_energy = glam::Vec3::new(1.9, 1.72, 1.42) * tint;
+            // La lumière du ciel que reçoit la brume : l'horizon laiteux
+            // du ciel de jour, ou un gris sombre la nuit.
+            let sky = if self.sky_day {
+                glam::Vec3::new(0.72, 0.80, 0.93) * self.sky_intensity
+            } else {
+                glam::Vec3::new(0.30, 0.28, 0.34) * self.sky_intensity
+            };
+            self.fog_grid.dispatch(
+                queue,
+                encoder,
+                super::volumetric::FogUniforms {
+                    eye: camera.eye.to_array(),
+                    time: time_secs,
+                    right: right.to_array(),
+                    half_w,
+                    up: up.to_array(),
+                    half_h,
+                    forward: forward.to_array(),
+                    frame: self.frame_index,
+                    prev_eye: prev_cam.0.to_array(),
+                    prev_half_w: prev_cam.4,
+                    prev_right: prev_cam.1.to_array(),
+                    prev_half_h: prev_cam.5,
+                    prev_up: prev_cam.2.to_array(),
+                    history: 0.0,
+                    prev_forward: prev_cam.3.to_array(),
+                    sun_on: if self.sun_enabled { 1.0 } else { 0.0 },
+                    to_sun: to_sun.to_array(),
+                    g: self.fog.g,
+                    sun_energy: sun_energy.to_array(),
+                    density: self.fog.density,
+                    sky: sky.to_array(),
+                    height: self.fog.height,
+                    wind: self.fog_wind.to_array(),
+                    base: self.fog.base,
+                    near: 0.0,
+                    far: 0.0,
+                    patchiness: self.fog_patchiness,
+                    pad0: 0.0,
+                    dims: [0; 3],
+                    pad1: 0,
+                },
+            );
+        }
 
         // Passe 0 (tap spatial actif) : la carte de duplication — elle
         // lit la page d'hier des réservoirs, que la passe 1 lira aussi,

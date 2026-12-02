@@ -110,9 +110,19 @@ struct RtUniforms {
     // 1 : la brume du rayon caméra part à DLSS-RR par son entrée
     // « transparence » (out_fog) au lieu d'être mélangée à la couleur.
     fog_overlay: u32,
-    fog_pad0: u32,
-    fog_pad1: u32,
-    fog_pad2: u32,
+    // La GRILLE de brume volumétrique (étape 2, voir fog.wgsl) : 1 = le
+    // rayon caméra lit sa brume dans le cumul de la grille (ombres du
+    // soleil, bancs qui dérivent) jusqu'à fog_grid_far, la brume lisse
+    // prenant le relais au-delà.
+    fog_grid: u32,
+    fog_grid_near: f32,
+    fog_grid_far: f32,
+    // La direction VERS LA LUMIÈRE (= -vers le soleil) réglée par
+    // l'heure (Gap) ; (0, 0, 0) = le soleil historique, au bit près.
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    sun_pad: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -364,6 +374,10 @@ struct BvhNode {
 // (déjà multipliée par l'opacité), a = opacité (1 − transmittance).
 // DLSS la pose PAR-DESSUS les surfaces débruitées, sans la débruiter.
 @group(0) @binding(27) var out_fog: texture_storage_2d<rgba16float, write>;
+// Le CUMUL de la grille de brume (rgb = lumière renvoyée jusqu'à la
+// tranche, a = transmittance), et son échantillonneur linéaire.
+@group(0) @binding(28) var fog_grid_tex: texture_3d<f32>;
+@group(0) @binding(29) var fog_grid_sampler: sampler;
 
 // Les lampes rectangulaires, pour l'échantillonnage direct des sources.
 struct QuadLight {
@@ -550,7 +564,22 @@ fn ground_mask(wp: vec2f) -> f32 {
 }
 
 fn light_dir() -> vec3f {
+    // Le soleil réglé par l'heure (Gap) ; sinon l'historique — les
+    // références des tests vivent dessous.
+    if u.sun_x != 0.0 || u.sun_y != 0.0 || u.sun_z != 0.0 {
+        return normalize(vec3f(u.sun_x, u.sun_y, u.sun_z));
+    }
     return normalize(vec3f(-0.45, -1.0, -0.25));
+}
+
+// L'éclairement du soleil, TEINTÉ par sa hauteur : un soleil bas
+// traverse plus d'air, il rougit (le bleu se diffuse en route). Au-
+// dessus de ~30°, la teinte vaut exactement 1 (le soleil historique, à
+// 62°, n'en voit rien).
+fn sun_energy() -> vec3f {
+    let el = -light_dir().y;
+    let k = smoothstep(0.02, 0.5, el);
+    return SUN_ENERGY * mix(vec3f(1.0, 0.55, 0.28), vec3f(1.0), k);
 }
 
 fn sky_radiance(rd: vec3f) -> vec3f {
@@ -644,7 +673,7 @@ fn fog_colour(rd: vec3f) -> vec3f {
         // Le soleil : son éclairement (SUN_ENERGY·π, comme les surfaces)
         // × la phase, × l'albédo de la brume (0,9 : des gouttelettes).
         let cos_t = dot(rd, -light_dir());
-        c += SUN_ENERGY * 3.14159265 * hg_phase(cos_t, u.fog_g) * 0.9;
+        c += sun_energy() * 3.14159265 * hg_phase(cos_t, u.fog_g) * 0.9;
     }
     return c;
 }
@@ -2280,7 +2309,7 @@ fn trace_path(
                         * ms_compensation(f_sun, vl.z, hit.roughness);
                     let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
                     radiance += throughput * (f_d + f_s) * n_dot_l
-                        * SUN_ENERGY * 3.14159265;
+                        * sun_energy() * 3.14159265;
                 } else if hit.foliage && n_dot_l < 0.0
                     && !occluded_within(p - n * SHADOW_BIAS, sun_dir, 1e30) {
                     // FEUILLE À CONTRE-JOUR : une part du soleil traverse
@@ -2290,7 +2319,7 @@ fn trace_path(
                     // ombres, s'éclipserait elle-même depuis la face.
                     let f_d = (vec3f(1.0) - fresnel) * albedo / 3.14159265;
                     radiance += throughput * f_d * LEAF_TRANSLUCENCY * (-n_dot_l)
-                        * SUN_ENERGY * 3.14159265;
+                        * sun_energy() * 3.14159265;
                 }
             }
 
@@ -3469,7 +3498,32 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     // par-dessus. Sinon, on la mélange ici. (L'accumulateur garde la
     // surface seule : la brume est déterministe, rien à moyenner.)
     {
-        let fs = fog_segment(u.eye, rd0, select(1e30, prim.t, prim.ok));
+        var fs = fog_segment(u.eye, rd0, select(1e30, prim.t, prim.ok));
+        if u.fog_grid == 1u {
+            // La GRILLE : la brume jusqu'à la surface (ou jusqu'au bout de
+            // la grille), lue dans le cumul à la profondeur du pixel. Au-
+            // delà de la grille, la brume lisse de l'étape 1.
+            let t = select(1e30, prim.t, prim.ok);
+            let tg = min(t, u.fog_grid_far);
+            let dims = vec3f(textureDimensions(fog_grid_tex));
+            let sl = dims.z * log(max(tg, u.fog_grid_near) / u.fog_grid_near)
+                / log(u.fog_grid_far / u.fog_grid_near);
+            let uvw = vec3f(
+                (f32(gid.x) + 0.5) / f32(u.size.x),
+                (f32(gid.y) + 0.5) / f32(u.size.y),
+                clamp((sl - 0.5) / dims.z, 0.0, 1.0),
+            );
+            let g = textureSampleLevel(fog_grid_tex, fog_grid_sampler, uvw, 0.0);
+            var inscatter = g.rgb;
+            var trans = clamp(g.a, 0.0, 1.0);
+            if t > u.fog_grid_far {
+                let rest = fog_segment(u.eye + rd0 * u.fog_grid_far, rd0, t - u.fog_grid_far);
+                inscatter += trans * rest.inscatter;
+                trans *= rest.transmittance;
+            }
+            fs.inscatter = inscatter;
+            fs.transmittance = trans;
+        }
         let alpha = 1.0 - fs.transmittance;
         if u.fog_overlay == 1u {
             textureStore(out_fog, vec2i(i32(gid.x), i32(gid.y)), vec4f(fs.inscatter, alpha));

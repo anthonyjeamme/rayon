@@ -371,6 +371,17 @@ impl ApplicationHandler for App {
                         };
                         log::info!("{label}");
                     }
+                    // Page précédente / suivante : l'HEURE du soleil, par
+                    // demi-heure (Gap) — un soleil bas donne les rayons
+                    // de lumière dans la brume.
+                    Key::Named(NamedKey::PageUp) | Key::Named(NamedKey::PageDown) => {
+                        let up = matches!(&event.logical_key, Key::Named(NamedKey::PageUp));
+                        let rt = &mut state.raytracer;
+                        let h = (rt.sun_hour.unwrap_or(12.0) + if up { 0.5 } else { -0.5 })
+                            .clamp(5.5, 18.5);
+                        rt.sun_hour = Some(h);
+                        log::info!("soleil : {}h{:02}", h.floor(), ((h.fract()) * 60.0).round());
+                    }
                     // R : ReSTIR temporel on/off — l'A/B du grain, en direct.
                     Key::Character(c) if c == "r" || c == "R" => {
                         state.raytracer.restir_temporal = !state.raytracer.restir_temporal;

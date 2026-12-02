@@ -45,6 +45,7 @@ impl RayTracer {
         base_sampler: &wgpu::Sampler,
         sampler: &wgpu::Sampler,
         cache_buffer: &wgpu::Buffer,
+        fog_grid: &super::volumetric::FogGrid,
         width: u32,
         height: u32,
     ) -> SizeDependent {
@@ -202,6 +203,14 @@ impl RayTracer {
                     resource: wgpu::BindingResource::TextureView(&fog_view),
                 },
                 wgpu::BindGroupEntry {
+                    binding: 28,
+                    resource: wgpu::BindingResource::TextureView(&fog_grid.integrated_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 29,
+                    resource: wgpu::BindingResource::Sampler(&fog_grid.sampler),
+                },
+                wgpu::BindGroupEntry {
                     binding: 21,
                     resource: wgpu::BindingResource::TextureView(energy_lut_view),
                 },
@@ -300,6 +309,7 @@ impl RayTracer {
             &self.base_sampler,
             &self.sampler,
             &self.cache_buffer,
+            &self.fog_grid,
             self.width,
             self.height,
         );
@@ -520,6 +530,24 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
                     format: wgpu::TextureFormat::Rg32Float,
                     view_dimension: wgpu::TextureViewDimension::D2,
                 },
+                count: None,
+            },
+            // 28 : le cumul de la grille de brume volumétrique, et 29 son
+            // échantillonneur (linéaire, bords serrés).
+            wgpu::BindGroupLayoutEntry {
+                binding: 28,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D3,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 29,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
             // 27 : la brume du rayon caméra (entrée transparence DLSS-RR).
