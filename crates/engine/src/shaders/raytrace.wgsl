@@ -807,6 +807,48 @@ fn light_total_weight(p: vec3f) -> f32 {
     return total;
 }
 
+// Au-delà de ce nombre de lampes dans la liste locale, la sélection ne
+// PARCOURT plus la liste : deux passes sur ~270 ampoules à chaque impact
+// (somme des poids, puis marche de CDF) faisaient l'essentiel du noyau
+// sur la place de fête de Gap. Elle tire quelques lampes au hasard et
+// en élit une au poids (un RIS de présélection, voir trace_path) — coût
+// constant, quel que soit le nombre de lampes. En deçà, l'ancienne
+// sélection exacte, au bit près.
+// (u.probe bit 14 : la sélection exacte partout, pour l'A/B du banc.)
+const LIGHT_EXACT_MAX: u32 = 16u;
+// Les tirages de la présélection : par candidat au premier impact (×
+// ris_candidates), puis pour le candidat unique des rebonds suivants.
+const LIGHT_PRESELECT_FIRST: u32 = 4u;
+const LIGHT_PRESELECT_NEXT: u32 = 8u;
+
+fn light_exact(count: u32) -> bool {
+    return count <= LIGHT_EXACT_MAX || (u.probe & 16384u) != 0u;
+}
+
+// La NORME de sélection au point p : la somme des poids (≥ 0) quand la
+// liste se parcourt, sinon −N (N lampes dans la liste, signe négatif =
+// « pas de somme »). Voir light_sel.
+fn light_sel_norm(p: vec3f) -> f32 {
+    let l = light_list(p);
+    if light_exact(l.y) {
+        return light_total_weight(p);
+    }
+    return -f32(l.y);
+}
+
+// La probabilité de sélection d'une lampe QUE LE MIS COMPARE au lobe
+// GGX, aux deux sites jumeaux (viser la lampe / la toucher par rebond).
+// Liste parcourue : la vraie, poids/somme. Sinon 1/N — une approximation
+// assumée : les poids MIS restent une partition de l'unité tant que les
+// deux sites évaluent LA MÊME fonction de (point, lampe), donc sans
+// biais ; seul le partage entre les deux stratégies est moins fin.
+fn light_sel(p: vec3f, li: u32, norm: f32) -> f32 {
+    if norm < 0.0 {
+        return -1.0 / norm;
+    }
+    return light_weight(p, li) / max(norm, 1e-8);
+}
+
 // Une direction tirée dans le disque solaire (ombres douces).
 fn sample_sun_dir(state: ptr<function, u32>) -> vec3f {
     let to_sun = -light_dir();
@@ -1626,7 +1668,7 @@ fn eval_light_sample(sp: ShadePoint, li: u32, lu: f32, lv: f32) -> LightSample {
     // direct d'une lampe après rebond), pour que les deux poids d'un
     // même point somment exactement à 1. Le diffus garde le poids 1.
     let geom = dist * dist / max(cos_light * area, 1e-6);
-    let sel_w = light_weight(sp.p, li) / max(sp.total_w, 1e-8);
+    let sel_w = light_sel(sp.p, li, sp.total_w);
     let pdf_light = sel_w * geom;
     let pdf_spec = sp.p_spec * ggx_vndf_pdf(sp.vl, ll, sp.alpha);
     let w_s = pdf_light * pdf_light
@@ -1817,7 +1859,7 @@ fn trace_path(
                 // index voyage dans `reflectivity`, son aire dans
                 // `roughness` — deux champs qu'une lampe n'utilise pas.
                 let li = u32(hit.reflectivity + 0.5);
-                let p_sel = light_weight(ro, li) / max(light_total_weight(ro), 1e-8);
+                let p_sel = light_sel(ro, li, light_sel_norm(ro));
                 let pdf_light = p_sel * hit.t * hit.t
                     / (cos_l * max(hit.roughness, 1e-4));
                 // Power heuristic (β = 2) : écrase le poids de la
@@ -2153,11 +2195,17 @@ fn trace_path(
             //    — réutiliser les réservoirs des voisins et de la frame
             //    d'avant — se branchera ici.
             let llist = light_list(p);
-            var total_w = 0.0;
-            for (var k = 0u; k < llist.y; k++) {
-                total_w += light_weight(p, light_at(llist, k));
+            // La norme de sélection (voir light_sel_norm) : la somme des
+            // poids si la liste est courte, sinon −N sans rien parcourir.
+            let exact = light_exact(llist.y);
+            var total_w = -f32(llist.y);
+            if exact {
+                total_w = 0.0;
+                for (var k = 0u; k < llist.y; k++) {
+                    total_w += light_weight(p, light_at(llist, k));
+                }
             }
-            if u.light_count > 0u && total_w > 1e-8 {
+            if u.light_count > 0u && llist.y > 0u && (total_w > 1e-8 || !exact) {
                 let m_candidates = select(1u, u.ris_candidates, bounce == 0u);
                 // DEUX familles de candidats, mariées par MIS-RIS :
                 //  - le candidat 0 vient de la sélection PONDÉRÉE (une
@@ -2189,7 +2237,34 @@ fn trace_path(
                 var w_sum = 0.0;
                 for (var c = 0u; c < m_candidates; c++) {
                     var li = 0u;
-                    if c == 0u {
+                    // L'inverse de la probabilité de sélection quand la
+                    // liste ne se parcourt pas (poids de contribution
+                    // sans biais de la présélection).
+                    var w_pre = 0.0;
+                    if !exact {
+                        // La PRÉSÉLECTION : K lampes tirées uniformément
+                        // dans la liste, UNE élue au poids lum·aire/d²
+                        // (réservoir en flux). Son poids de contribution
+                        // W = N·Σw / (K·w_élue) tient lieu de 1/pdf : le
+                        // RIS enchaîné reste sans biais sans jamais
+                        // connaître la somme sur toute la liste.
+                        let k_pre = select(LIGHT_PRESELECT_NEXT, LIGHT_PRESELECT_FIRST, bounce == 0u);
+                        var sum_pre = 0.0;
+                        var w_li = 0.0;
+                        for (var j = 0u; j < k_pre; j++) {
+                            let cand = light_at(llist, min(u32(rand(state) * n_lights), llist.y - 1u));
+                            let wj = light_weight(p, cand);
+                            sum_pre += wj;
+                            if rand(state) * sum_pre < wj {
+                                li = cand;
+                                w_li = wj;
+                            }
+                        }
+                        if w_li <= 0.0 {
+                            continue; // aucune lampe tirée ne porte jusqu'ici
+                        }
+                        w_pre = n_lights * sum_pre / (f32(k_pre) * w_li);
+                    } else if c == 0u {
                         // La marche de CDF pondérée, sur la liste locale.
                         var pick = rand(state) * total_w;
                         li = light_at(llist, llist.y - 1u);
@@ -2216,7 +2291,13 @@ fn trace_path(
                     // Avec M = 1 le mélange se réduit à la pondérée seule
                     // et tout l'estimateur redevient l'ancien, exactement.
                     let q_mix = (s.sel_w + f32(m_candidates - 1u) / n_lights) * s.geom;
-                    let w_ris = s.p_hat / max(q_mix, 1e-8);
+                    var w_ris = s.p_hat / max(q_mix, 1e-8);
+                    if !exact {
+                        // Les M candidats sortent tous de la présélection :
+                        // une seule stratégie, 1/pdf = W / géométrie, et
+                        // le « ÷ M » du mélange.
+                        w_ris = s.p_hat * w_pre / (max(s.geom, 1e-8) * f32(m_candidates));
+                    }
                     w_sum += w_ris;
                     // Le réservoir garde ce candidat avec la probabilité
                     // w/somme — un seul survivant, sans stocker les autres.
