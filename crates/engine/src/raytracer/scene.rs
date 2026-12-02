@@ -334,10 +334,17 @@ pub enum DebugView {
     /// une scène animée doit y apparaître vert, alors que son propre
     /// motion vector est nul.
     SpecularMotion = 8,
+    /// Le même mouvement, encodé en clair pour les tests (rouge/vert =
+    /// x/y en pixels ÷ 64 autour de 0,5 ; bleu = reflet net).
+    SpecularMotionRaw = 9,
+    /// Ce que le reflet montre, peint d'un damier 3D (une couleur par
+    /// cube de 50 cm du monde) : l'image sans bruit des tests de
+    /// reprojection.
+    SpecularContent = 10,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 9] = [
+    pub const ALL: [DebugView; 11] = [
         DebugView::Off,
         DebugView::Wireframe,
         DebugView::Density,
@@ -347,6 +354,8 @@ impl DebugView {
         DebugView::Albedo,
         DebugView::Roughness,
         DebugView::SpecularMotion,
+        DebugView::SpecularMotionRaw,
+        DebugView::SpecularContent,
     ];
 
     pub fn label(self) -> &'static str {
@@ -360,6 +369,8 @@ impl DebugView {
             DebugView::Albedo => "albédo",
             DebugView::Roughness => "rugosité",
             DebugView::SpecularMotion => "reflets",
+            DebugView::SpecularMotionRaw => "reflets-brut",
+            DebugView::SpecularContent => "reflets-damier",
         }
     }
 

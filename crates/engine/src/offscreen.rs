@@ -99,6 +99,9 @@ pub struct OffscreenConfig {
     /// DLSS — n'a rien à voir avec la caméra posée, et c'est en marchant
     /// que le grain se montre. [0,0,0] = statique.
     pub drift: [f32; 3],
+    /// Les bits de SONDE du moteur (RayTracer::probe) : les A/B des
+    /// instruments. 0 = le rendu normal.
+    pub probe: u32,
     /// Imprimer les CHRONOS GPU par passe (dernière frame soumise) sur
     /// stderr — le profil du rendu. Exige TIMESTAMP_QUERY (silencieux
     /// sinon), et au moins une frame de chauffe ou de moyenne.
@@ -270,6 +273,7 @@ pub fn render_to_rgba_configured(
             raytracer.restir_spatial = config.restir_spatial;
             raytracer.restir_drop_history = config.restir_drop_history;
             raytracer.radiance_cache = config.radiance_cache;
+            raytracer.probe = config.probe;
             raytracer.resident_radius = config
                 .resident_radius
                 .unwrap_or(-1); // défaut : le monde de démo entier

@@ -2667,6 +2667,55 @@ fn ro_dbg(hit: Hit, rd: vec3f) -> vec3f {
     return u.eye + rd * hit.t;
 }
 
+// Le mouvement à l'écran de ce qu'un reflet NET montre (le guide
+// « specular motion vectors » de DLSS Ray Reconstruction), en pixels,
+// de la frame précédente vers celle-ci. `n` : la normale tournée vers
+// l'œil.
+fn reflection_motion(prim: Hit, rd0: vec3f, n: vec3f) -> vec2f {
+    let surf = u.eye + rd0 * prim.t;
+    let origin = surf + n * SHADOW_BIAS;
+    let refl = reflect(rd0, n);
+    let hit2 = intersect_scene_alpha(origin, refl);
+    // Ce que le reflet touche, aujourd'hui et hier. Le ciel est un point
+    // à l'infini dans la direction réfléchie ; sol et décor n'ont pas de
+    // position d'hier, ils sont immobiles.
+    var seen = origin + refl * 1e5;
+    var was = seen;
+    if hit2.ok {
+        seen = origin + refl * hit2.t;
+        was = select(seen, hit2.prev_pos, hit2.prev_valid);
+    }
+    // Ce que le pixel montre n'est PAS l'objet mais son IMAGE dans le
+    // miroir : le point symétrique de l'objet par rapport au plan de la
+    // surface (pour un miroir plan, c'est le point sur le rayon caméra
+    // prolongé de la longueur du reflet). C'est cette image-là que DLSS
+    // doit suivre — son guide demande le mouvement des « géométries
+    // virtuellement réfléchies ». Projeter l'objet lui-même (la version
+    // d'avant) donnait le mouvement de l'objet vu en direct : faux dès que
+    // la caméra bouge, le reflet nageait (mesuré par tests/mirror.rs :
+    // pire que pas de guide du tout). Le plan d'hier passe par la position
+    // d'hier de la surface ; sa rotation éventuelle est négligée.
+    let surf_prev = select(surf, prim.prev_pos, prim.prev_valid);
+    // (u.probe bit 9 : l'ancien calcul, pour l'A/B à travers DLSS —
+    // l'objet lui-même, et le mouvement de la surface pour le ciel.)
+    if (u.probe & 512u) != 0u {
+        if !hit2.ok {
+            return screen_pos_prev(surf_prev) - screen_pos(surf);
+        }
+        return screen_pos_prev(was) - screen_pos(seen);
+    }
+    let image = seen - 2.0 * dot(seen - surf, n) * n;
+    let image_prev = was - 2.0 * dot(was - surf_prev, n) * n;
+    return screen_pos_prev(image_prev) - screen_pos(image);
+}
+
+// Le reflet de ce point est-il assez NET pour avoir un mouvement propre
+// (surface peu rugueuse et bien réfléchissante) ? Le seuil couvre le
+// cube d'or (rugosité 0,35).
+fn reflection_is_sharp(roughness: f32, specular: vec3f) -> bool {
+    return roughness <= 0.4 && luminance(specular) > 0.1;
+}
+
 fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
     if !hit.ok {
         return vec3f(0.02);
@@ -2748,16 +2797,41 @@ fn debug_color(hit: Hit, rd: vec3f) -> vec3f {
         // c'est vert alors que le motion vector de la surface est nul :
         // toute la raison d'être de ce second jeu de vecteurs.
         case 8u: {
-            let refl = reflect(rd, n);
+            let m = reflection_motion(hit, rd, n);
+            return vec3f(min(abs(m.x) * 0.1, 1.0), min(length(m) * 0.1, 1.0), 0.0);
+        }
+        // 9 — le même mouvement, en CLAIR pour les tests : rouge et vert
+        // = x et y en pixels (÷ 64, centrés sur 0,5), bleu = 1 là où le
+        // reflet est net, donc là où ce guide part vraiment vers DLSS.
+        case 9u: {
+            let spec = mix(vec3f(hit.reflectivity), hit.albedo, hit.metallic);
+            let lamp = hit.emission.r + hit.emission.g + hit.emission.b > 0.0;
+            if lamp || hit.transmission > 0.5
+                || !reflection_is_sharp(clamp(hit.roughness, 0.0, 1.0), spec) {
+                return vec3f(0.5, 0.5, 0.0);
+            }
+            let m = reflection_motion(hit, rd, n);
+            return vec3f(clamp(m / 64.0 + 0.5, vec2f(0.0), vec2f(1.0)), 1.0);
+        }
+        // 10 — CE QUE le reflet montre, peint d'un DAMIER 3D : chaque
+        // cube de 50 cm du monde reçoit une couleur tranchée, et le pixel
+        // prend celle du cube que touche le rayon réfléchi (gris uni = le
+        // ciel). Déterministe, sans bruit, et contrasté PARTOUT — même sur
+        // le sable, où l'albédo ne dirait rien : avec la vue 9, de quoi
+        // vérifier que le guide recolle bien le reflet d'une image sur la
+        // suivante (tests/mirror.rs).
+        case 10u: {
             let origin = ro_dbg(hit, rd) + n * SHADOW_BIAS;
+            let refl = reflect(rd, n);
             let h2 = intersect_scene_alpha(origin, refl);
             if !h2.ok {
-                return vec3f(0.05); // rien à refléter (le ciel)
+                return vec3f(0.5);
             }
-            let seen = origin + refl * h2.t;
-            let was = select(seen, h2.prev_pos, h2.prev_valid);
-            let m = screen_pos_prev(was) - screen_pos(seen);
-            return vec3f(min(abs(m.x) * 0.1, 1.0), min(length(m) * 0.1, 1.0), 0.0);
+            let cell = vec3i(floor((origin + refl * h2.t) / 0.5));
+            let id = bitcast<u32>(cell.x) * 0x8da6b343u
+                ^ bitcast<u32>(cell.y) * 0xd8163841u
+                ^ bitcast<u32>(cell.z) * 0xcb1ab31fu;
+            return hash_color(id);
         }
         default: { return vec3f(0.0); }
     }
@@ -2937,21 +3011,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         // (depth_linear est son marqueur exact) : en SR, sans DLSS, au
         // banc ou en capture, c'était un rayon par pixel jeté au vent.
         var spec_mv = mv;
-        if u.depth_linear == 1u && prim.ok && roughness <= 0.4 && luminance(specular) > 0.1 {
-            let refl = reflect(rd0, n);
-            let origin = u.eye + rd0 * prim.t + n * SHADOW_BIAS;
-            let hit2 = intersect_scene_alpha(origin, refl);
-            if hit2.ok {
-                // Où l'objet reflété se projetait hier, où il se projette
-                // aujourd'hui : la différence est le mouvement apparent
-                // du contenu de ce pixel.
-                let seen = origin + refl * hit2.t;
-                // Sol et ciel n'ont pas de position d'hier : ils sont
-                // immobiles, leur « hier » est leur « aujourd'hui ». Le
-                // mouvement apparent ne vient alors que de la caméra.
-                let was = select(seen, hit2.prev_pos, hit2.prev_valid);
-                spec_mv = screen_pos_prev(was) - screen_pos(seen);
-            }
+        if u.depth_linear == 1u && prim.ok && reflection_is_sharp(roughness, specular) {
+            spec_mv = reflection_motion(prim, rd0, n);
         }
         textureStore(out_spec_mv, px, vec4f(spec_mv, 0.0, 0.0));
 

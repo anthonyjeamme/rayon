@@ -255,7 +255,8 @@ pub struct RayTracer {
     /// termine jamais) ; bit 7 : le cache ne termine que les sommets à
     /// p_spec < 0,5 (l'ancien critère, sans la rugosité) ; bit 8 : le
     /// cache termine aussi ce qu'on voit dans un miroir ou à travers
-    /// une vitre (l'ancien comportement).
+    /// une vitre (l'ancien comportement) ; bit 9 : l'ancien guide de
+    /// mouvement des reflets (l'objet au lieu de son image).
     pub probe: u32,
     /// Le profil DLSS de la Ray Reconstruction — voir set_dlss_preset.
     dlss_preset: DlssPreset,
