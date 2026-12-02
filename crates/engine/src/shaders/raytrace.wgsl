@@ -1910,7 +1910,10 @@ fn trace_path(
             if !entering {
                 n = -n;
             }
-            let eta = select(1.5, 1.0 / 1.5, entering);
+            // L'indice : 1,5 pour le verre, 1,33 pour l'EAU (elle plie
+            // moins — avec 1,5 un bassin paraissait trop peu profond).
+            let ior = select(1.5, 1.33, hit.transmission > 1.5);
+            let eta = select(ior, 1.0 / ior, entering);
             let cos_i = max(dot(-rd, n), 0.0);
             let f = fresnel_schlick(vec3f(0.04), cos_i).x;
             let refr = refract(rd, n, eta);

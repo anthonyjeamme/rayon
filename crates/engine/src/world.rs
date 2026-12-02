@@ -2019,6 +2019,90 @@ fn fete(cx: i32, cz: i32, solid: &mut Vec<Triangle>, lights: &mut Vec<QuadLight>
         }
     }
 
+    // Le BASSIN : une cuve de pierre hors sol (on ne creuse pas le relief),
+    // 3,4 m de côté, 52 cm d'EAU sur un fond en damier. Tout y est posé
+    // pour que la RÉFRACTION se lise d'un coup d'œil : le damier se
+    // déforme sous les ridules, trois perches plantées de biais se
+    // « cassent » à la surface, et une lampe immergée éclaire la cuve
+    // par dessous (la nuit, c'est elle qui montre le fond).
+    let (px, pz) = (2.8, -4.2);
+    if mine(px, pz) {
+        let g = ground(px, pz);
+        const INNER: f32 = 1.7;
+        const WALL: f32 = 0.16;
+        let stone = [0.34, 0.33, 0.32];
+        let mut slab = |c: Vec3, half: Vec3, out: &mut Vec<Triangle>| {
+            for tri in cube_idx.chunks(3) {
+                let p = |i: u16| c + Vec3::from(cube_verts[i as usize].position) * half;
+                out.push(Triangle::flat(p(tri[0]), p(tri[1]), p(tri[2]), stone, 0.04).with_roughness(0.85));
+            }
+        };
+        // Les margelles, 70 cm au-dessus du sol, enfoncées de 50 cm.
+        let (y0, y1) = (g - 0.5, g + 0.70);
+        let (yc, yh) = ((y0 + y1) * 0.5, (y1 - y0) * 0.5);
+        let o = INNER + WALL * 0.5;
+        slab(Vec3::new(px + o, yc, pz), Vec3::new(WALL * 0.5, yh, INNER + WALL), solid);
+        slab(Vec3::new(px - o, yc, pz), Vec3::new(WALL * 0.5, yh, INNER + WALL), solid);
+        slab(Vec3::new(px, yc, pz + o), Vec3::new(INNER, yh, WALL * 0.5), solid);
+        slab(Vec3::new(px, yc, pz - o), Vec3::new(INNER, yh, WALL * 0.5), solid);
+        // Le fond : un damier de 8 × 8 carreaux, 6 cm au-dessus du sol.
+        let floor = g + 0.06;
+        let tile = 2.0 * INNER / 8.0;
+        for i in 0..8 {
+            for j in 0..8 {
+                let (x0, z0) = (px - INNER + i as f32 * tile, pz - INNER + j as f32 * tile);
+                let colour = if (i + j) % 2 == 0 { [0.86, 0.90, 0.92] } else { [0.06, 0.30, 0.58] };
+                let (a, b, c, d) = (
+                    Vec3::new(x0, floor, z0),
+                    Vec3::new(x0 + tile, floor, z0),
+                    Vec3::new(x0 + tile, floor, z0 + tile),
+                    Vec3::new(x0, floor, z0 + tile),
+                );
+                // Normale vers le HAUT (a, c, b).
+                solid.push(Triangle::flat(a, c, b, colour, 0.04).with_roughness(0.6));
+                solid.push(Triangle::flat(a, d, c, colour, 0.04).with_roughness(0.6));
+            }
+        }
+        // La nappe, 12 cm sous la margelle, normale vers le haut : c'est
+        // elle qui dit au shader de quel côté de l'eau se trouve le rayon.
+        // Elle mord de 8 cm dans les margelles (pas de couture).
+        let surface = g + 0.58;
+        let r = INNER + WALL * 0.5;
+        let water = [0.70, 0.90, 0.92];
+        let (a, b, c, d) = (
+            Vec3::new(px - r, surface, pz - r),
+            Vec3::new(px + r, surface, pz - r),
+            Vec3::new(px + r, surface, pz + r),
+            Vec3::new(px - r, surface, pz + r),
+        );
+        solid.push(Triangle::flat(a, c, b, water, 0.02).water());
+        solid.push(Triangle::flat(a, d, c, water, 0.02).water());
+        // Les PERCHES : plantées de biais, moitié dans l'eau — le bâton
+        // qui se casse à la surface.
+        for (fx, fz, tx, tz, colour) in [
+            (-0.9f32, 0.6f32, -0.2f32, 1.1f32, [0.90f32, 0.10, 0.08]),
+            (0.5, 0.9, 1.1, 0.3, [0.95, 0.80, 0.10]),
+            (0.9, -0.7, 0.2, -1.2, [0.92, 0.92, 0.92]),
+        ] {
+            beam(
+                Vec3::new(px + fx, floor, pz + fz),
+                Vec3::new(px + tx, surface + 0.9, pz + tz),
+                0.04,
+                colour,
+                false,
+                solid,
+            );
+        }
+        // La lampe immergée : un panneau de 40 cm posé au fond.
+        let s = 0.4;
+        lights.push(QuadLight::new(
+            Vec3::new(px - s * 0.5, floor + 0.04, pz - s * 0.5),
+            Vec3::new(0.0, 0.0, s),
+            Vec3::new(s, 0.0, 0.0),
+            [5.0, 11.0, 13.0],
+        ));
+    }
+
     // Les ENSEIGNES : un panneau sombre de 3 × 1 m sur deux pieds, et sa
     // bande de néon (2,4 × 0,14 m) tournée vers la place.
     for (a, colour) in [(2.0f32, [1.0f32, 0.15, 0.8]), (4.4, [0.1, 0.9, 1.0])] {

@@ -165,3 +165,40 @@ fn dump_lampes() {
         eprintln!("{line} (écart à la vérité /255)");
     }
 }
+
+/// Le BASSIN de la place de fête (world::fete), vu de près à travers DLSS
+/// après 60 images : ce que la fenêtre montre de la réfraction.
+/// Écrit target/golden-failures/bassin.png.
+/// `cargo test --release -p engine --test lights -- --ignored dump_bassin --nocapture`
+#[test]
+#[ignore]
+fn dump_bassin() {
+    std::env::set_var("RAYON_WORLD", "gap");
+    let gpu = pollster::block_on(GpuContext::new(true)).expect("connexion GPU");
+    let (px, pz) = (2.8f32, -4.2f32);
+    let g = -1.0 + engine::world::terrain_height_render(px, pz);
+    let camera = Camera {
+        eye: Vec3::new(px - 1.2, g + 2.1, pz + 4.6),
+        target: Vec3::new(px, g + 0.5, pz),
+        ..Camera::default_orbit()
+    };
+    let img = render(
+        &gpu,
+        &camera,
+        1,
+        OffscreenConfig {
+            restir_frames: 60,
+            restir_spatial: true,
+            radiance_cache: true,
+            dlss: true,
+            ..Default::default()
+        },
+    );
+    let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target/golden-failures");
+    std::fs::create_dir_all(&dir).unwrap();
+    image::RgbaImage::from_raw(W, H, img)
+        .unwrap()
+        .save(dir.join("bassin.png"))
+        .unwrap();
+}
