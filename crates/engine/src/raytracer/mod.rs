@@ -16,7 +16,8 @@
 //! 6. DLSS (Ray Reconstruction ou Super Resolution), puis tone mapping
 //!    et recopie vers la cible ([`shaders/blit.wgsl`]).
 //!
-//! Les passes 2 à 6 sont chronométrées sur le GPU (`timing.rs`).
+//! Les passes 2 à 6 et les constructions BLAS/TLAS sont chronométrées
+//! sur le GPU, et l'étape CPU découpée par tranche (`timing.rs`).
 
 
 use crate::collide;
@@ -39,9 +40,9 @@ use dlss::{DlssKind, DlssState};
 use pipelines::SizeDependent;
 use timing::GpuTimer;
 
-pub use dlss::DlssMode;
+pub use dlss::{DlssMode, DlssPreset};
 pub use scene::*;
-pub use timing::PASS_NAMES;
+pub use timing::{CPU_COUNT, CPU_NAMES, PASS_COUNT, PASS_NAMES};
 
 /// Capacité de départ des buffers d'oracle (positions chaudes, BVH,
 /// ordre) : un bouchon. La validation wgpu exige qu'un binding couvre au
@@ -236,6 +237,25 @@ pub struct RayTracer {
     /// déterministes) ; le viewer et le banc l'allument. Ne s'applique
     /// qu'à 1 échantillon/frame, hors accumulation.
     pub restir_temporal: bool,
+    /// Le plafond de REBONDS d'un chemin (défaut 8). La roulette russe
+    /// termine presque tous les chemins avant ; le baisser coupe de la
+    /// lumière indirecte (biais sombre) contre des millisecondes.
+    pub max_bounces: u32,
+    /// Le nombre de CANDIDATS RIS de la lumière directe au premier
+    /// impact (défaut 6) : une évaluation de BRDF chacun, aucun rayon.
+    pub ris_candidates: u32,
+    /// INSTRUMENT du banc, 0 en temps normal — l'image est FAUSSE dès
+    /// qu'un bit est levé. Bit 0 : rayons de rebond bornés à 50 m ;
+    /// bit 1 : le chemin s'arrête juste après le rayon de rebond ;
+    /// bit 2 : rayons d'ombre du soleil bornés à 50 m ; bit 3 : pas de
+    /// dépôt au cache quand le chemin s'y termine ; bit 4 : arrêt au
+    /// rebond juste avant la lecture du cache ; bit 5 : toute lecture
+    /// du cache termine le chemin, cellule mûre ou non ; bit 6 : arrêt
+    /// au rebond sur les surfaces surtout spéculaires (que le cache ne
+    /// termine jamais).
+    pub probe: u32,
+    /// Le profil DLSS de la Ray Reconstruction — voir set_dlss_preset.
+    dlss_preset: DlssPreset,
     /// Numéro d'image : la graine du hasard (déterministe).
     frame_index: u32,
     /// Dernier temps de scène préparé : évite de re-skinner et de
@@ -276,6 +296,9 @@ pub struct RayTracer {
     dlss: Option<DlssState>,
     /// Les chronos GPU par passe (None : carte sans TIMESTAMP_QUERY).
     timer: Option<GpuTimer>,
+    /// Le temps CPU de la dernière frame dans `render`, par tranche
+    /// (voir timing::CPU_NAMES).
+    cpu_ms: [f32; timing::CPU_COUNT],
 }
 
 /// La hauteur du tronc pris pour la collision : au-delà, le personnage
@@ -750,6 +773,10 @@ impl RayTracer {
             sun_enabled: true,
             sky_day: true,
             restir_temporal: false,
+            max_bounces: 8,
+            ris_candidates: 6,
+            probe: 0,
+            dlss_preset: DlssPreset::Performance,
             restir_spatial: false,
             restir_drop_history: false,
             radiance_cache: false,
@@ -778,6 +805,7 @@ impl RayTracer {
             display_height: height,
             dlss: None,
             timer,
+            cpu_ms: [0.0; timing::CPU_COUNT],
         }
     }
 

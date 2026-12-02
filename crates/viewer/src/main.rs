@@ -22,7 +22,7 @@ use winit::window::{Window, WindowId};
 use engine::camera::Camera;
 use engine::gpu::GpuContext;
 use engine::offscreen::OffscreenMode;
-use engine::raytracer::{DebugView, DlssMode, Gait, RayTracer};
+use engine::raytracer::{DebugView, DlssMode, DlssPreset, Gait, RayTracer};
 
 fn main() -> Result<()> {
     // Les logs du moteur et de wgpu. `RUST_LOG=info` pour voir, par exemple,
@@ -84,7 +84,37 @@ fn main() -> Result<()> {
             Some("sr") => DlssMode::SuperResolution,
             _ => DlssMode::RayReconstruction,
         };
-        return bench::run(w, h, dlss);
+        // `--key valeur` → la valeur, si elle est là.
+        let opt = |key: &str| {
+            args.iter()
+                .position(|a| a == key)
+                .and_then(|p| args.get(p + 1))
+                .map(String::as_str)
+        };
+        let preset = match opt("--dlss-preset") {
+            None => DlssPreset::Performance,
+            Some(s) => DlssPreset::parse(s).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--dlss-preset {s} : attendu ultra, performance, balanced, quality ou dlaa"
+                )
+            })?,
+        };
+        // Sans validation Vulkan : le chiffre d'un build livré.
+        if args.iter().any(|a| a == "--no-validation") {
+            std::env::set_var("WGPU_VALIDATION", "0");
+            std::env::set_var("WGPU_DEBUG", "0");
+        }
+        return bench::run(bench::Options {
+            width: w,
+            height: h,
+            dlss,
+            preset,
+            max_bounces: opt("--bounces").and_then(|s| s.parse().ok()),
+            ris_candidates: opt("--ris").and_then(|s| s.parse().ok()),
+            variants: args.iter().any(|a| a == "--variants"),
+            presets: args.iter().any(|a| a == "--presets"),
+            ab_probe: opt("--ab-probe").and_then(|s| s.parse().ok()),
+        });
     }
     if let Some(pos) = args.iter().position(|a| a == "--screenshot") {
         let path = args
@@ -315,6 +345,18 @@ impl ApplicationHandler for App {
                             state.gpu.dlss.as_ref(),
                             next,
                         );
+                    }
+                    // F2 : cycle du profil DLSS (Ultra Performance →
+                    // Performance → Balanced → Quality → DLAA).
+                    Key::Named(NamedKey::F2) => {
+                        let next = state.raytracer.dlss_preset().next();
+                        state.raytracer.set_dlss_preset(
+                            &state.gpu.device,
+                            &state.gpu.queue,
+                            state.gpu.dlss.as_ref(),
+                            next,
+                        );
+                        log::info!("profil DLSS : {}", next.label());
                     }
                     _ => {}
                 }
@@ -689,8 +731,14 @@ impl State {
                         DlssMode::SuperResolution => "SR",
                         _ => "RR (débruitage)",
                     };
+                    let preset = match mode {
+                        DlssMode::RayReconstruction => {
+                            format!(" {}", self.raytracer.dlss_preset().label())
+                        }
+                        _ => String::new(),
+                    };
                     format!(
-                        " — DLSS {name} {rw}x{rh}→{}x{}",
+                        " — DLSS {name}{preset} {rw}x{rh}→{}x{}",
                         self.config.width, self.config.height
                     )
                 }

@@ -66,9 +66,9 @@ pub(crate) struct RtUniforms {
     mip_bias: f32,
     /// Les flaques du sol : 1 = elles vivent, 0 = sol sec (monde nu).
     puddles: f32,
-    _pad9a: f32,
-    _pad9b: f32,
-    _pad9c: f32,
+    max_bounces: u32,
+    ris_candidates: u32,
+    probe: u32,
 }
 
 impl RayTracer {
@@ -160,6 +160,17 @@ impl RayTracer {
         // En pause (accumulation), DLSS est court-circuité : l'image qui
         // converge est l'étalon, elle reste pure.
         let dlss_this_frame = self.dlss.is_some() && !accumulate;
+        // Le chrono CPU par tranche (timing::CPU_NAMES) : `lap` verse
+        // le temps écoulé depuis le dernier appel dans une tranche.
+        let mut cpu = [0.0f32; timing::CPU_COUNT];
+        let mut mark = std::time::Instant::now();
+        let mut lap = |slot: usize| {
+            let now = std::time::Instant::now();
+            cpu[slot] += (now - mark).as_secs_f32() * 1000.0;
+            mark = now;
+        };
+        // Les BLAS/TLAS reconstruits cette frame sont-ils chronométrés ?
+        let mut accel_timed = false;
         // --- L'animation du personnage ----------------------------------
         // 1. Poser le squelette au temps t et skinner les sommets (CPU) ;
         // 2. Reconstruire le BVH sur la scène complète ;
@@ -174,6 +185,7 @@ impl RayTracer {
             // L'assemblage statique a changé : sa copie GPU est périmée.
             self.hw_static_valid = false;
         }
+        lap(0);
         let time_changed = self.last_scene_time != Some(time_secs);
         let mode_changed = self.last_scene_traversal != Some(self.traversal);
         if time_changed || mode_changed {
@@ -191,6 +203,7 @@ impl RayTracer {
                     }
                 }
             }
+            lap(1);
 
             if self.traversal == Traversal::Hardware {
                 // Voie matérielle : géométrie GROUPÉE [statique | espèces
@@ -263,6 +276,7 @@ impl RayTracer {
                 // création) ; le jour où des espèces arrivent en streaming,
                 // c'est ici qu'elles trouveront de la place.
                 self.ensure_scene_capacity(&gpu.device, total, false);
+                lap(2);
                 if !self.hw_static_valid {
                     // Le statique : UNE traversée du bus, puis la page
                     // « d'hier » se recopie GPU→GPU (immobile, sa
@@ -338,6 +352,15 @@ impl RayTracer {
                         slot.local.iter().flat_map(|t| [t.v0, t.v1, t.v2]).collect();
                     queue.write_buffer(&slot.blas_vertex_buffer, 0, bytemuck::cast_slice(&flat));
                 }
+                lap(3);
+                // Les chronos GPU des constructions : deux timestamps
+                // hors passe autour de chacune, si la carte sait faire.
+                let accel_queries = self
+                    .timer
+                    .as_ref()
+                    .filter(|t| t.inside_encoders)
+                    .map(|t| &t.query_set);
+                accel_timed = accel_queries.is_some();
                 let mut blas_encoder =
                     gpu.device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -355,16 +378,29 @@ impl RayTracer {
                         )
                     })
                     .collect();
+                if let Some(q) = accel_queries {
+                    blas_encoder.write_timestamp(q, timing::PAIR_BLAS * 2);
+                }
                 blas_encoder.build_acceleration_structures(entries.iter(), std::iter::empty());
+                if let Some(q) = accel_queries {
+                    blas_encoder.write_timestamp(q, timing::PAIR_BLAS * 2 + 1);
+                }
                 queue.submit([blas_encoder.finish()]);
                 let mut tlas_encoder =
                     gpu.device
                         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                             label: Some("construction TLAS"),
                         });
+                if let Some(q) = accel_queries {
+                    tlas_encoder.write_timestamp(q, timing::PAIR_TLAS * 2);
+                }
                 tlas_encoder
                     .build_acceleration_structures(std::iter::empty(), std::iter::once(&self.tlas));
+                if let Some(q) = accel_queries {
+                    tlas_encoder.write_timestamp(q, timing::PAIR_TLAS * 2 + 1);
+                }
                 queue.submit([tlas_encoder.finish()]);
+                lap(4);
             } else {
                 // Voies logicielles (les oracles) : la scène est CUITE —
                 // chaque instance dupliquée en espace monde. Lourd, mais
@@ -560,6 +596,8 @@ impl RayTracer {
             if time_changed {
                 self.instances_prev.clone_from(&self.instances);
             }
+            // (Voies logicielles : toute la cuisson tombe ici.)
+            lap(2);
         }
         self.frame_index = self.frame_index.wrapping_add(1);
 
@@ -648,9 +686,9 @@ impl RayTracer {
                 .log2()
                 .min(0.0),
             puddles: if crate::world::props_enabled() { 1.0 } else { 0.0 },
-            _pad9a: 0.0,
-            _pad9b: 0.0,
-            _pad9c: 0.0,
+            max_bounces: self.max_bounces.max(1),
+            ris_candidates: self.ris_candidates.max(1),
+            probe: self.probe,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -821,7 +859,13 @@ impl RayTracer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: self.timer.as_ref().map(|t| {
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: &t.query_set,
+                        beginning_of_pass_write_index: Some(timing::PAIR_BLIT * 2),
+                        end_of_pass_write_index: Some(timing::PAIR_BLIT * 2 + 1),
+                    }
+                }),
                 occlusion_query_set: None,
             });
             if blit_from_dlss {
@@ -839,7 +883,11 @@ impl RayTracer {
         // buffer de lecture. Les conditions reproduisent celles des
         // passes — résoudre une query jamais écrite est interdit.
         if let Some(t) = &mut self.timer {
-            let mut written = 0b100u32; // le noyau tourne toujours
+            // Le noyau et le blit tournent toujours.
+            let mut written = 0b100u32 | (1 << timing::PAIR_BLIT);
+            if accel_timed {
+                written |= (1 << timing::PAIR_BLAS) | (1 << timing::PAIR_TLAS);
+            }
             if (uniforms.restir & 4) != 0 {
                 written |= 0b1001; // duplication + spatiale
             }
@@ -849,7 +897,7 @@ impl RayTracer {
             if dlss_this_frame && t.inside_encoders {
                 written |= 0b10000;
             }
-            for p in 0..5u32 {
+            for p in 0..timing::PASS_COUNT as u32 {
                 if written & (1 << p) != 0 {
                     encoder.resolve_query_set(
                         &t.query_set,
@@ -862,5 +910,7 @@ impl RayTracer {
             encoder.copy_buffer_to_buffer(&t.resolve, 0, &t.staging, 0, t.resolve.size());
             t.written = written;
         }
+        lap(5);
+        self.cpu_ms = cpu;
     }
 }

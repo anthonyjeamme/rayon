@@ -89,9 +89,13 @@ struct RtUniforms {
     puddles: f32,
     // Trois f32 de bourrage, pas un vec3 : l'alignement d'un vec3 est
     // 16 côté WGSL et 4 côté Rust — le miroir se désaccorderait.
-    _pad9a: f32,
-    _pad9b: f32,
-    _pad9c: f32,
+    // Le plafond de rebonds d'un chemin, et le nombre de candidats RIS
+    // au premier impact — des réglages (RayTracer::max_bounces,
+    // ris_candidates).
+    max_bounces: u32,
+    ris_candidates: u32,
+    // INSTRUMENT du banc (0 en temps normal) — voir RayTracer::probe.
+    probe: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -736,7 +740,7 @@ fn sample_ggx_vndf(ve: vec3f, alpha: f32, u1: f32, u2: f32) -> vec3f {
 // Le nombre de candidats RIS au premier impact (voir la lumière directe
 // dans trace_path) : chacun coûte une évaluation de BRDF mais AUCUN
 // rayon — seul le survivant du réservoir paie son rayon d'ombre.
-const MAX_RIS_CANDIDATES: u32 = 6u;
+// Le nombre lui-même est un réglage : u.ris_candidates (6 par défaut).
 
 // La fenêtre de PORTÉE d'une lampe : au-delà, sélection ET cible
 // tombent à zéro en dégradé. Là où plus AUCUNE lampe ne porte (la
@@ -994,10 +998,14 @@ fn masked_transparent(index: u32, bu: f32, bv: f32) -> bool {
     return a < ALPHA_CUTOFF;
 }
 
+// La portée des rayons de intersect_scene. Infinie, sauf quand
+// l'instrument du banc la raccourcit (u.probe).
+var<private> g_t_max: f32 = 1e30;
+
 fn intersect_scene(ro: vec3f, rd: vec3f) -> Hit {
     var best: Hit;
     best.ok = false;
-    best.t = 1e30;
+    best.t = g_t_max;
     best.tri = -1;
     best.prim_id = -1;
     best.metallic = 0.0;
@@ -1661,7 +1669,7 @@ fn trace_path(
     // repart-il autant qu'il arrive ? ». Enchaîner les rebonds dans une
     // pièce fermée composerait la perte de chacun et n'accuserait plus
     // le lobe mais la longueur du chemin.
-    var max_bounces = select(8u, 64u, u.furnace == 1u);
+    var max_bounces = select(u.max_bounces, 64u, u.furnace == 1u);
     if u.furnace == 2u {
         max_bounces = 1u;
     }
@@ -1739,11 +1747,19 @@ fn trace_path(
         if bounce == 0u && first_valid {
             hit = first;
         } else {
+            if (u.probe & 1u) != 0u {
+                g_t_max = 50.0;
+            }
             hit = intersect_scene_alpha(ro, rd);
+            g_t_max = 1e30;
         }
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
             escaped = true;
+            break;
+        }
+        if (u.probe & 2u) != 0u && bounce >= 1u {
+            radiance += throughput * hit.albedo * 1e-6;
             break;
         }
         // Une CAMÉRA DANS LA MATIÈRE (le rayon primaire émerge d'un dos
@@ -1994,6 +2010,14 @@ fn trace_path(
         //    tout ce que le chemin ajoute après lui. Le 1ᵉʳ rebond ne
         //    lit jamais (le direct + ReSTIR y font le travail propre),
         //    mais il dépose.
+        if (u.probe & 64u) != 0u && bounce >= 1u && p_spec >= 0.5 {
+            radiance += throughput * albedo * 1e-6;
+            break;
+        }
+        if (u.probe & 16u) != 0u && bounce >= 1u {
+            radiance += throughput * albedo * 1e-6;
+            break;
+        }
         if cache_ok && p_spec < 0.5 && bounce >= 1u {
             // Le sommet s'inscrit au carnet AVANT toute terminaison :
             // un chemin qui se termine dépose la valeur lue (la cellule
@@ -2018,8 +2042,11 @@ fn trace_path(
             // réel quand les lumières changent).
             if rand(state) >= 0.05 {
                 let cached = cache_lookup(p, n);
-                if cached.w > 0.0 {
+                if cached.w > 0.0 || (u.probe & 32u) != 0u {
                     radiance += throughput * cached.rgb;
+                    if (u.probe & 8u) != 0u {
+                        cv_count = 0u;
+                    }
                     break;
                 }
             }
@@ -2041,7 +2068,8 @@ fn trace_path(
             if u.sun_enabled == 1u {
                 let sun_dir = sample_sun_dir(state);
                 let n_dot_l = dot(n, sun_dir);
-                if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, 1e30) {
+                let sun_reach = select(1e30, 50.0, (u.probe & 4u) != 0u);
+                if n_dot_l > 0.0 && !occluded_within(p + n * SHADOW_BIAS, sun_dir, sun_reach) {
                     let sl = vec3f(dot(sun_dir, tang), dot(sun_dir, bitan), n_dot_l);
                     let sh = normalize(vl + sl);
                     let f_sun = fresnel_schlick(f0, max(dot(vl, sh), 0.0));
@@ -2085,7 +2113,7 @@ fn trace_path(
                 total_w += light_weight(p, light_at(llist, k));
             }
             if u.light_count > 0u && total_w > 1e-8 {
-                let m_candidates = select(1u, MAX_RIS_CANDIDATES, bounce == 0u);
+                let m_candidates = select(1u, u.ris_candidates, bounce == 0u);
                 // DEUX familles de candidats, mariées par MIS-RIS :
                 //  - le candidat 0 vient de la sélection PONDÉRÉE (une
                 //    marche de CDF — le filet de sécurité : la lampe
@@ -2292,7 +2320,7 @@ fn trace_path(
                         let dscore = select(0.0, dup_map[flat2], (u.restir & 4u) != 0u);
                         let base_cap = select(20.0, 5.0, (u.restir & 4u) != 0u);
                         let cap = mix(base_cap, 1.0, pow(dscore, 0.1));
-                        let p_m = min(prev.d0.z, cap * f32(MAX_RIS_CANDIDATES));
+                        let p_m = min(prev.d0.z, cap * f32(u.ris_candidates));
                         let p_li = u32(prev.d0.w + 0.5);
                         if p_m <= 0.0 || p_w <= 0.0 || p_li >= u.light_count {
                             continue;
@@ -3090,7 +3118,7 @@ fn spatial_main(@builtin(global_invocation_id) gid: vec3u) {
     let uv_a = unpack2x16unorm(bitcast<u32>(ra.d0.x));
     let uv_b = unpack2x16unorm(bitcast<u32>(rb.d0.x));
     // Confiances bornées comme au temporel (plafond 20 frames).
-    let cap = 20.0 * f32(MAX_RIS_CANDIDATES);
+    let cap = 20.0 * f32(u.ris_candidates);
     let ma = min(ra.d0.z, cap);
     let mb = min(rb.d0.z, cap);
     // Les quatre évaluations croisées de la cible géométrique.

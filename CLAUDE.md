@@ -51,6 +51,10 @@ changement fait seulement pour faire marcher une machine.
 - ZQSD (ou WASD) pour marcher, Maj pour courir, Espace pour sauter.
 - Clic droit maintenu pour tourner la caméra, molette pour la distance.
 - D : DLSS (NVIDIA). Échap : quitter.
+- F2 : profil DLSS (Ultra Performance → Performance → Balanced → Quality →
+  DLAA). Plus le profil est fin, plus l'image coûte.
+- `cargo run -p viewer -- --bench 2560x1417 --no-validation` : le banc de
+  mesure (options en tête de `crates/viewer/src/bench.rs`).
 - `cargo run -p viewer -- --demo` : l'ancien monde de démo (celui des tests).
 - `cargo run -p viewer -- --screenshot captures/x.png` : une image sans
   fenêtre.

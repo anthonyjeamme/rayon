@@ -65,6 +65,7 @@ impl GpuContext {
             DLSS_PROJECT_ID,
             &wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::VULKAN,
+                flags: instance_flags(),
                 ..Default::default()
             },
             &mut support,
@@ -130,7 +131,10 @@ impl GpuContext {
 
     /// La voie simple : wgpu choisit et crée tout lui-même. Pas de DLSS.
     async fn new_plain() -> Result<Self> {
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            flags: instance_flags(),
+            ..Default::default()
+        });
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -163,6 +167,13 @@ impl GpuContext {
             queue,
         })
     }
+}
+
+/// Les drapeaux de l'instance : ceux du build (validation Vulkan et
+/// debug en dev), que l'environnement peut corriger — `WGPU_VALIDATION=0`
+/// et `WGPU_DEBUG=0` les coupent (le banc le fait avec `--no-validation`).
+fn instance_flags() -> wgpu::InstanceFlags {
+    wgpu::InstanceFlags::from_build_config().with_env()
 }
 
 /// Les limites du device : la base WebGPU, plus ce que nos besoins réels
