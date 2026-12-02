@@ -252,7 +252,8 @@ pub struct RayTracer {
     /// rebond juste avant la lecture du cache ; bit 5 : toute lecture
     /// du cache termine le chemin, cellule mûre ou non ; bit 6 : arrêt
     /// au rebond sur les surfaces surtout spéculaires (que le cache ne
-    /// termine jamais).
+    /// termine jamais) ; bit 7 : le cache ne termine que les sommets à
+    /// p_spec < 0,5 (l'ancien critère, sans la rugosité).
     pub probe: u32,
     /// Le profil DLSS de la Ray Reconstruction — voir set_dlss_preset.
     dlss_preset: DlssPreset,

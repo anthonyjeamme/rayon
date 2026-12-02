@@ -250,6 +250,7 @@ pub fn run(opts: Options) -> Result<()> {
             ("sonde : sans dépôt d'entretien", 8),
             ("sonde : cache toujours mûr", 32),
             ("sonde : arrêt si spéculaire", 64),
+            ("cache sans critère de rugosité", 128),
             ("sonde : mûr + arrêt spéculaire", 96),
         ] {
             variant(name, &mut raytracer, &|r| r.probe = bits, &|r| r.probe = 0)?;

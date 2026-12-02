@@ -180,6 +180,9 @@ const CACHE_CELL_SIZE: f32 = 0.5;
 // dessous, la cellule apprend encore et les chemins continuent de
 // tracer (et de la nourrir).
 const CACHE_MIN_CONFIDENCE: f32 = 32.0;
+// La rugosité à partir de laquelle un sommet compte comme diffus pour
+// le cache, quel que soit son Fresnel (voir trace_path).
+const CACHE_ROUGH_MIN: f32 = 0.5;
 
 // L'index et l'empreinte d'un point du monde. Deux mélanges différents
 // des mêmes coordonnées de cellule ; l'empreinte est forcée non nulle
@@ -2018,7 +2021,18 @@ fn trace_path(
             radiance += throughput * albedo * 1e-6;
             break;
         }
-        if cache_ok && p_spec < 0.5 && bounce >= 1u {
+        //
+        // « Diffus » se juge aussi à la RUGOSITÉ : en incidence rasante
+        // le Fresnel fait passer p_spec au-dessus de 0,5 même sur de la
+        // terre, et ces sommets échappaient au cache — or presque tous
+        // les rebonds sol → sol sont rasants. Ils traçaient leur rebond
+        // complet (ombre du soleil, lampes, suite) : ~2,5 ms de noyau
+        // en 1280×709, mesuré au banc. Sur une surface rugueuse le lobe
+        // spéculaire est large, la valeur du cache en tient lieu.
+        // (u.probe bit 7 : l'ancien critère, pour l'A/B du banc.)
+        let cache_diffuse = p_spec < 0.5
+            || (hit.roughness >= CACHE_ROUGH_MIN && (u.probe & 128u) == 0u);
+        if cache_ok && cache_diffuse && bounce >= 1u {
             // Le sommet s'inscrit au carnet AVANT toute terminaison :
             // un chemin qui se termine dépose la valeur lue (la cellule
             // s'auto-entretient — sans ça, une cellule mûre ne recevait
