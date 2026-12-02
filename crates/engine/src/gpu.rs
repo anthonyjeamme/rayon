@@ -195,7 +195,12 @@ fn instance_flags() -> wgpu::InstanceFlags {
 fn device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
     let adapter_limits = adapter.limits();
     wgpu::Limits {
-        max_storage_textures_per_shader_stage: 8,
+        // 9 textures de storage : la 9ᵉ, la brume du rayon caméra
+        // (entrée transparence de DLSS-RR). La base WebGPU s'arrête à 4,
+        // une RTX en offre bien plus — on prend ce qu'elle offre.
+        max_storage_textures_per_shader_stage: adapter_limits
+            .max_storage_textures_per_shader_stage
+            .max(9),
         // 9 buffers de storage (le 9ᵉ : la carte de duplication ReSTIR) —
         // la base WebGPU s'arrête à 8.
         max_storage_buffers_per_shader_stage: adapter_limits.max_storage_buffers_per_shader_stage,

@@ -100,6 +100,19 @@ struct RtUniforms {
     ris_candidates: u32,
     // INSTRUMENT du banc (0 en temps normal) — voir RayTracer::probe.
     probe: u32,
+    // La BRUME de hauteur (voir fog_segment) : densité au niveau de base
+    // (1/m, 0 = pas de brume), épaisseur de la couche (m), altitude de
+    // base (y monde), asymétrie de la phase vers le soleil.
+    fog_density: f32,
+    fog_height: f32,
+    fog_base: f32,
+    fog_g: f32,
+    // 1 : la brume du rayon caméra part à DLSS-RR par son entrée
+    // « transparence » (out_fog) au lieu d'être mélangée à la couleur.
+    fog_overlay: u32,
+    fog_pad0: u32,
+    fog_pad1: u32,
+    fog_pad2: u32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -346,6 +359,11 @@ struct BvhNode {
 // d'or ne bouge pas — son motion vector est nul — donc DLSS croit le
 // pixel stable, alors que ce qui s'y reflète, lui, danse.
 @group(0) @binding(20) var out_spec_mv: texture_storage_2d<rg32float, write>;
+// La BRUME du rayon caméra pour DLSS-RR (entrée « transparency
+// overlay », § 3.4.10 du guide) : rgb = lumière renvoyée par la brume
+// (déjà multipliée par l'opacité), a = opacité (1 − transmittance).
+// DLSS la pose PAR-DESSUS les surfaces débruitées, sans la débruiter.
+@group(0) @binding(27) var out_fog: texture_storage_2d<rgba16float, write>;
 
 // Les lampes rectangulaires, pour l'échantillonnage direct des sources.
 struct QuadLight {
@@ -564,6 +582,91 @@ fn sky_radiance(rd: vec3f) -> vec3f {
         return u.sky_intensity * mix(horizon, zenith, pow(t, 0.55));
     }
     return u.sky_intensity * mix(horizon, ground, clamp(-t * 3.0, 0.0, 1.0));
+}
+
+// ---------------------------------------------------------------- brume ----
+
+// La BRUME (étape 1) : une brume de HAUTEUR, analytique. Sa densité
+// décroît en exponentielle au-dessus d'une altitude de base —
+// ρ(y) = fog_density · exp(−(y − fog_base) / fog_height) — : épaisse au
+// fond de la cuvette, elle s'efface sur les crêtes. Le long d'un rayon
+// l'épaisseur optique s'intègre exactement, sans marche.
+//
+// Ce que la brume RENVOIE vers l'œil (diffusion simple, sans ombres —
+// les rayons de soleil viendront avec la grille de l'étape 2) : le ciel
+// de l'horizon dans cette direction (la brume se fond dans l'horizon),
+// et le soleil, filtré par une fonction de phase avant (Henyey-
+// Greenstein) — la brume s'illumine du côté du soleil.
+//
+// fog_density = 0 : aucune brume, et rien ne change au bit près (la
+// démo et ses références n'en ont pas).
+
+// L'épaisseur optique le long de ro + s·rd, s ∈ [0, t].
+fn fog_optical_depth(ro: vec3f, rd: vec3f, t: f32) -> f32 {
+    let h = max(u.fog_height, 1.0);
+    let d0 = u.fog_density * exp(clamp(-(ro.y - u.fog_base) / h, -60.0, 60.0));
+    let tt = min(t, 2e5);
+    let k = rd.y / h;
+    if abs(k * tt) < 1e-4 {
+        return d0 * tt;
+    }
+    return d0 * (1.0 - exp(clamp(-k * tt, -60.0, 60.0))) / k;
+}
+
+// La phase de Henyey-Greenstein (normalisée sur la sphère).
+fn hg_phase(cos_t: f32, g: f32) -> f32 {
+    let d = 1.0 + g * g - 2.0 * g * cos_t;
+    return (1.0 - g * g) / (12.566371 * pow(max(d, 1e-4), 1.5));
+}
+
+// La couleur de ce que la brume renvoie, par unité d'opacité.
+fn fog_colour(rd: vec3f) -> vec3f {
+    // Le ciel à l'horizon de cette direction : la brume lointaine se
+    // fond dans l'horizon, sans liseré.
+    var c: vec3f;
+    if u.sky_textured == 1u {
+        // Le ciel en IMAGE (la nuit, le couchant) porte des nuages et des
+        // silhouettes près de l'horizon : le lire dans la direction du
+        // rayon striait la brume de colonnes (capture de nuit,
+        // 2026-12-02). On prend sa MOYENNE sur huit directions à 20° de
+        // hauteur — une brume d'une seule teinte.
+        c = vec3f(0.0);
+        for (var k = 0u; k < 8u; k++) {
+            let a = f32(k) * 0.785398;
+            c += sky_radiance(normalize(vec3f(cos(a), 0.36, sin(a))));
+        }
+        c *= 0.125;
+    } else {
+        let flat = normalize(vec3f(rd.x, 0.12, rd.z) + vec3f(0.0, 1e-4, 0.0));
+        c = sky_radiance(flat);
+    }
+    if u.sun_enabled == 1u {
+        // Le soleil : son éclairement (SUN_ENERGY·π, comme les surfaces)
+        // × la phase, × l'albédo de la brume (0,9 : des gouttelettes).
+        let cos_t = dot(rd, -light_dir());
+        c += SUN_ENERGY * 3.14159265 * hg_phase(cos_t, u.fog_g) * 0.9;
+    }
+    return c;
+}
+
+// Le segment ro → ro + t·rd à travers la brume : (lumière renvoyée,
+// transmittance). t = 1e30 : un rayon qui part au ciel.
+struct FogSeg {
+    inscatter: vec3f,
+    transmittance: f32,
+};
+
+fn fog_segment(ro: vec3f, rd: vec3f, t: f32) -> FogSeg {
+    var f: FogSeg;
+    f.inscatter = vec3f(0.0);
+    f.transmittance = 1.0;
+    if u.fog_density <= 0.0 || u.furnace != 0u {
+        return f;
+    }
+    let tr = exp(-fog_optical_depth(ro, rd, t));
+    f.transmittance = tr;
+    f.inscatter = fog_colour(rd) * (1.0 - tr);
+    return f;
 }
 
 // ------------------------------------------------------------- hasard ----
@@ -1810,6 +1913,14 @@ fn trace_path(
             }
             hit = intersect_scene_alpha(ro, rd);
             g_t_max = 1e30;
+        }
+        // La BRUME du segment (sauf celui de la caméra, traité à part
+        // dans main) : ce qu'elle renvoie s'ajoute, ce qu'elle cache
+        // s'atténue — reflets, rebonds et rayons qui partent au ciel.
+        if bounce > 0u && u.fog_density > 0.0 {
+            let fs = fog_segment(ro, rd, select(1e30, hit.t, hit.ok));
+            radiance += throughput * fs.inscatter;
+            throughput *= fs.transmittance;
         }
         if !hit.ok {
             radiance += throughput * sky_radiance(rd);
@@ -3351,7 +3462,21 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     }
     accum[pixel_index] = total;
 
-    let mean = total.rgb / max(total.a, 1.0);
+    var mean = total.rgb / max(total.a, 1.0);
+    // La BRUME du rayon caméra : jusqu'à la première surface (ou à
+    // l'infini pour le ciel). Avec DLSS-RR, elle part par l'entrée
+    // transparence — DLSS débruite les surfaces SANS elle, puis la pose
+    // par-dessus. Sinon, on la mélange ici. (L'accumulateur garde la
+    // surface seule : la brume est déterministe, rien à moyenner.)
+    {
+        let fs = fog_segment(u.eye, rd0, select(1e30, prim.t, prim.ok));
+        let alpha = 1.0 - fs.transmittance;
+        if u.fog_overlay == 1u {
+            textureStore(out_fog, vec2i(i32(gid.x), i32(gid.y)), vec4f(fs.inscatter, alpha));
+        } else {
+            mean = mean * fs.transmittance + fs.inscatter;
+        }
+    }
     // La version linéaire HDR (pré-tone mapping) : c'est elle que DLSS
     // veut. ÉCRÊTÉE à 12 : une lampe non bornée (émission jusqu'à 28)
     // laisse des COMÈTES dans l'historique du débruiteur dès que la

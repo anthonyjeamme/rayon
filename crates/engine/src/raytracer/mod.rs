@@ -245,6 +245,13 @@ pub struct RayTracer {
     /// équirectangulaire (un couchant) — qui reste disponible en
     /// repassant à false pour l'ambiance crépuscule.
     pub sky_day: bool,
+    /// La BRUME de hauteur (voir fog_segment dans le shader) — nulle
+    /// hors Gap.
+    pub fog: Fog,
+    /// Avec DLSS-RR : la brume du rayon caméra passe par son entrée
+    /// « transparence » (vrai, le défaut) ou se mélange à la couleur
+    /// qu'il débruite (faux) — l'A/B de la touche B du viewer.
+    pub fog_via_dlss: bool,
     /// ReSTIR : la réutilisation TEMPORELLE des réservoirs de lumière
     /// directe. Éteinte par défaut (tests et captures restent purs et
     /// déterministes) ; le viewer et le banc l'allument. Ne s'applique
@@ -802,6 +809,12 @@ impl RayTracer {
             debug_view: DebugView::Off,
             sun_enabled: !gap_night(),
             sky_day: !gap_night(),
+            fog_via_dlss: true,
+            fog: if crate::world::world_kind() == crate::world::WorldKind::Gap {
+                Fog::GAP_MORNING
+            } else {
+                Fog::NONE
+            },
             restir_temporal: false,
             max_bounces: 8,
             ris_candidates: 6,
@@ -1051,9 +1064,33 @@ impl RayTracer {
 
 /// Gap s'ouvre de nuit (demande d'Anthony, 2026-12-02) : ses guirlandes
 /// et lampadaires ne se voient qu'ainsi. Les autres mondes gardent le
-/// plein jour (les tests en dépendent).
+/// plein jour (les tests en dépendent). `RAYON_JOUR` (option `--jour`
+/// du viewer) ouvre Gap en plein jour.
 fn gap_night() -> bool {
-    crate::world::world_kind() == crate::world::WorldKind::Gap
+    crate::world::world_kind() == crate::world::WorldKind::Gap && std::env::var_os("RAYON_JOUR").is_none()
+}
+
+/// La BRUME de hauteur : densité au niveau de base (1/m ; la visibilité
+/// y vaut ~3/densité), épaisseur de la couche (m), altitude de base
+/// (y monde), asymétrie de la diffusion vers le soleil (0 = égale dans
+/// toutes les directions, → 1 = tout vers l'avant).
+#[derive(Clone, Copy, Debug)]
+pub struct Fog {
+    pub density: f32,
+    pub height: f32,
+    pub base: f32,
+    pub g: f32,
+}
+
+impl Fog {
+    /// Pas de brume : le rendu ne change pas d'un bit.
+    pub const NONE: Fog = Fog { density: 0.0, height: 150.0, base: 0.0, g: 0.6 };
+    /// La brume de matin de la cuvette de Gap (choix d'Anthony,
+    /// 2026-12-02) : ~2 km de visibilité au niveau de la ville, plus
+    /// épaisse au fond des vallées (la Durance, ~130 m plus bas : ×2,4),
+    /// presque rien sur les crêtes (+1 000 m : ÷800). (0,002 — 1,5 km —
+    /// blanchissait tout dès 300 m en capture.)
+    pub const GAP_MORNING: Fog = Fog { density: 0.0014, height: 150.0, base: -1.0, g: 0.6 };
 }
 
 /// Le ciel de la nuit de Gap : bien plus sombre que le crépuscule des

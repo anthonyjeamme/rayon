@@ -69,6 +69,14 @@ pub(crate) struct RtUniforms {
     max_bounces: u32,
     ris_candidates: u32,
     probe: u32,
+    /// La brume de hauteur (voir fog_segment dans le shader).
+    fog_density: f32,
+    fog_height: f32,
+    fog_base: f32,
+    fog_g: f32,
+    /// 1 : la brume du rayon caméra part à DLSS-RR (entrée transparence).
+    fog_overlay: u32,
+    fog_pad: [u32; 3],
 }
 
 impl RayTracer {
@@ -702,6 +710,12 @@ impl RayTracer {
             max_bounces: self.max_bounces.max(1),
             ris_candidates: self.ris_candidates.max(1),
             probe: self.probe,
+            fog_density: self.fog.density,
+            fog_height: self.fog.height,
+            fog_base: self.fog.base,
+            fog_g: self.fog.g,
+            fog_overlay: (depth_linear && dlss_this_frame && self.fog_via_dlss) as u32,
+            fog_pad: [0; 3],
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -833,7 +847,13 @@ impl RayTracer {
                                 dlss_wgpu::ray_reconstruction::DlssRayReconstructionSpecularGuide::SpecularMotionVectors(
                                     &self.size_dep.spec_mv_view,
                                 ),
-                            transparency_overlay: None,
+                            // La brume du rayon caméra, posée par-dessus
+                            // sans débruitage (opacité nulle sans brume).
+                            transparency_overlay: self.fog_via_dlss.then_some(
+                                dlss_wgpu::ray_reconstruction::DlssRayReconstructionTransparencyOverlay::Premultiplied(
+                                    &self.size_dep.fog_view,
+                                ),
+                            ),
                             color_before_transparency: None,
                             screen_space_subsurface_scattering_guide: None,
                             depth_of_field_guide: None,

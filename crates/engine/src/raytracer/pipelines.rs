@@ -17,6 +17,8 @@ pub(crate) struct SizeDependent {
     /// Distance entre le point vu et ce que son reflet touche : le guide
     /// qui empêche DLSS de traîner les reflets.
     pub(crate) spec_mv_view: wgpu::TextureView,
+    /// La brume du rayon caméra (rgb prémultiplié, a = opacité).
+    pub(crate) fog_view: wgpu::TextureView,
 }
 
 impl RayTracer {
@@ -130,6 +132,10 @@ impl RayTracer {
             "motion vectors des reflets (entrée DLSS-RR)",
             wgpu::TextureFormat::Rg32Float,
         );
+        let fog_view = aux(
+            "brume du rayon caméra (entrée transparence DLSS-RR)",
+            wgpu::TextureFormat::Rgba16Float,
+        );
 
         let compute_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("bind group raytracer"),
@@ -190,6 +196,10 @@ impl RayTracer {
                 wgpu::BindGroupEntry {
                     binding: 20,
                     resource: wgpu::BindingResource::TextureView(&spec_mv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 27,
+                    resource: wgpu::BindingResource::TextureView(&fog_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 21,
@@ -265,6 +275,7 @@ impl RayTracer {
             diffuse_view,
             specular_view,
             spec_mv_view,
+            fog_view,
         }
     }
 
@@ -507,6 +518,17 @@ pub(crate) fn build(device: &wgpu::Device, target_format: wgpu::TextureFormat) -
                 ty: wgpu::BindingType::StorageTexture {
                     access: wgpu::StorageTextureAccess::WriteOnly,
                     format: wgpu::TextureFormat::Rg32Float,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                },
+                count: None,
+            },
+            // 27 : la brume du rayon caméra (entrée transparence DLSS-RR).
+            wgpu::BindGroupLayoutEntry {
+                binding: 27,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::StorageTexture {
+                    access: wgpu::StorageTextureAccess::WriteOnly,
+                    format: wgpu::TextureFormat::Rgba16Float,
                     view_dimension: wgpu::TextureViewDimension::D2,
                 },
                 count: None,

@@ -65,6 +65,10 @@ fn main() -> Result<()> {
             std::env::set_var("RAYON_WORLD", "terrain");
         }
     }
+    // --jour : Gap en plein jour (il s'ouvre de nuit ; touche N en jeu).
+    if args.iter().any(|a| a == "--jour") {
+        std::env::set_var("RAYON_JOUR", "1");
+    }
     if args.iter().any(|a| a == "--bistro") && std::env::var("RAYON_SCENE").is_err() {
         let bistro = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/bistro/bistro.gltf");
         if std::path::Path::new(bistro).exists() {
@@ -335,6 +339,37 @@ impl ApplicationHandler for App {
                     Key::Named(NamedKey::Tab) => {
                         state.raytracer.debug_view = state.raytracer.debug_view.next();
                         log::info!("vue : {}", state.raytracer.debug_view.label());
+                    }
+                    // N : jour ↔ nuit (Gap s'ouvre de nuit ; les rayons de
+                    // soleil dans la brume ne se voient que de jour).
+                    Key::Character(c) if c == "n" || c == "N" => {
+                        let rt = &mut state.raytracer;
+                        rt.sky_day = !rt.sky_day;
+                        rt.sun_enabled = rt.sky_day;
+                        rt.sky_intensity = if rt.sky_day {
+                            engine::raytracer::DAY_SKY_INTENSITY
+                        } else {
+                            0.06
+                        };
+                        log::info!("{}", if rt.sky_day { "jour" } else { "nuit" });
+                    }
+                    // B : la brume — par l'entrée transparence de DLSS →
+                    // mélangée à la couleur → éteinte → … (l'A/B de la
+                    // brume avec DLSS-RR, en direct).
+                    Key::Character(c) if c == "b" || c == "B" => {
+                        let rt = &mut state.raytracer;
+                        let label = if rt.fog.density <= 0.0 {
+                            rt.fog = engine::raytracer::Fog::GAP_MORNING;
+                            rt.fog_via_dlss = true;
+                            "brume : par DLSS (transparence)"
+                        } else if rt.fog_via_dlss {
+                            rt.fog_via_dlss = false;
+                            "brume : mélangée à la couleur"
+                        } else {
+                            rt.fog = engine::raytracer::Fog::NONE;
+                            "brume : éteinte"
+                        };
+                        log::info!("{label}");
                     }
                     // R : ReSTIR temporel on/off — l'A/B du grain, en direct.
                     Key::Character(c) if c == "r" || c == "R" => {
