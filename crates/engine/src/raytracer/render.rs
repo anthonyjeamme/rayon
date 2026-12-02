@@ -88,6 +88,15 @@ pub(crate) struct RtUniforms {
     air_g: f32,
     rayleigh: f32,
     air_pad: f32,
+    /// Le vent et le contraste des bancs de brume (la marche par pixel
+    /// recalcule la brume comme la grille).
+    fog_wind: [f32; 3],
+    fog_patchiness: f32,
+    /// La poussière d'un volume clos (voir volumetric::FogUniforms).
+    dust_min: [f32; 3],
+    dust_density: f32,
+    dust_max: [f32; 3],
+    dust_g: f32,
 }
 
 impl RayTracer {
@@ -667,6 +676,12 @@ impl RayTracer {
             && (self.fog.density > 0.0 || self.air.density > 0.0 || self.air.rayleigh > 0.0)
             && self.resident_radius < 0
             && matches!(self.traversal, Traversal::Hardware);
+        // La poussière de la salle aux rayons : FORTE (pour les essais,
+        // la lame de lumière doit sauter aux yeux) — à 0,12/m, la salle
+        // garde 10 % de sa transparence sur sa longueur.
+        const DUST_DENSITY: f32 = 0.12;
+        const DUST_G: f32 = 0.55;
+        let dust = crate::world::hall_dust();
         let uniforms = RtUniforms {
             eye: camera.eye.to_array(),
             time: time_secs,
@@ -745,6 +760,12 @@ impl RayTracer {
             air_g: self.air.g,
             rayleigh: self.air.rayleigh,
             air_pad: 0.0,
+            fog_wind: self.fog_wind.to_array(),
+            fog_patchiness: self.fog_patchiness,
+            dust_min: dust.map_or([0.0; 3], |d| d.0),
+            dust_density: if dust.is_some() { DUST_DENSITY } else { 0.0 },
+            dust_max: dust.map_or([0.0; 3], |d| d.1),
+            dust_g: DUST_G,
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -764,11 +785,6 @@ impl RayTracer {
             let sun_energy = glam::Vec3::new(1.9, 1.72, 1.42) * tint;
             // La lumière du ciel que reçoit la brume : l'horizon laiteux
             // du ciel de jour, ou un gris sombre la nuit.
-            // La poussière de la salle aux rayons : FORTE (pour les essais,
-            // la lame de lumière doit sauter aux yeux) — à 0,08/m, la
-            // salle garde 20 % de sa transparence sur sa longueur.
-            const DUST_DENSITY: f32 = 0.08;
-            let dust = crate::world::hall_dust();
             let sky = if self.sky_day {
                 glam::Vec3::new(0.72, 0.80, 0.93) * self.sky_intensity
             } else {
@@ -815,7 +831,7 @@ impl RayTracer {
                     dust_min: dust.map_or([0.0; 3], |d| d.0),
                     dust_density: if dust.is_some() { DUST_DENSITY } else { 0.0 },
                     dust_max: dust.map_or([0.0; 3], |d| d.1),
-                    dust_g: 0.5,
+                    dust_g: DUST_G,
                 },
             );
         }

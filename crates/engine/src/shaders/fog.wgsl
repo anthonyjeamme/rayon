@@ -144,6 +144,10 @@ fn density_at(p: vec3f) -> f32 {
     return layer * m;
 }
 
+// Jusqu'où le noyau principal marche le soleil dans l'air pixel par
+// pixel (même valeur que raytrace.wgsl).
+const MARCH_FAR: f32 = 30.0;
+
 const RAYLEIGH_RGB: vec3f = vec3f(5.8e-6, 13.5e-6, 33.1e-6);
 const AIR_SCALE: f32 = 1200.0;
 const RAYLEIGH_SCALE: f32 = 8000.0;
@@ -235,8 +239,10 @@ fn inject_main(@builtin(global_invocation_id) gid: vec3u) {
     }
     var s = f.sky * sky_vis * (0.9 * (fog + air + dust) + ray);
     // … et le soleil, s'il atteint la case, filtré par la phase de
-    // chaque couche (les aérosols renvoient surtout vers l'avant).
-    if f.sun_on > 0.5 && sigma_t > 1e-9 {
+    // chaque couche (les aérosols renvoient surtout vers l'avant). Sauf
+    // dans les MARCH_FAR premiers mètres : là, le noyau principal le
+    // calcule pixel par pixel (des lames nettes, pas des cases).
+    if f.sun_on > 0.5 && sigma_t > 1e-9 && d >= MARCH_FAR {
         let cos_t = dot(dir, f.to_sun);
         s += f.sun_energy * 3.14159265 * sun_visible(p) * (
             fog * 0.9 * hg_phase(cos_t, f.g)

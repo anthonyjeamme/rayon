@@ -131,6 +131,16 @@ struct RtUniforms {
     air_g: f32,
     rayleigh: f32,
     air_pad: f32,
+    // Le vent et le contraste des bancs (la marche par pixel recalcule la
+    // brume comme la grille, voir fog.wgsl).
+    fog_wind: vec3f,
+    fog_patchiness: f32,
+    // La POUSSIÈRE d'un volume clos (la salle aux rayons de Gap) : sa
+    // boîte, sa densité (1/m, 0 = aucune), sa diffusion.
+    dust_min: vec3f,
+    dust_density: f32,
+    dust_max: vec3f,
+    dust_g: f32,
 };
 @group(0) @binding(0) var<uniform> u: RtUniforms;
 
@@ -676,6 +686,103 @@ fn hg_phase(cos_t: f32, g: f32) -> f32 {
 // La phase de Rayleigh (molécules).
 fn rayleigh_phase(cos_t: f32) -> f32 {
     return 0.0596831 * (1.0 + cos_t * cos_t);
+}
+
+// ------------------------------------------- le soleil dans l'air, net ----
+//
+// La grille de brume découpe l'écran en cases de ~14 pixels : une lame de
+// lumière de 45 cm y devient une traînée floue. Sur les MARCH_FAR premiers
+// mètres, on calcule donc le SOLEIL renvoyé par l'air pixel par pixel :
+// NEAR_STEPS points le long du rayon caméra (décalés au hasard, DLSS lisse
+// le grain), un rayon d'ombre vers le soleil pour chacun. La grille garde
+// le reste (le ciel, l'extinction, le soleil au-delà).
+const MARCH_FAR: f32 = 30.0;
+const NEAR_STEPS: u32 = 16u;
+
+fn fog_hash3(p: vec3i) -> f32 {
+    var h = u32(p.x) * 0x8da6b343u ^ u32(p.y) * 0xd8163841u ^ u32(p.z) * 0xcb1ab31fu;
+    h = (h ^ (h >> 15u)) * 0x2c1b3c6du;
+    h = (h ^ (h >> 12u)) * 0x297a2d39u;
+    h = h ^ (h >> 15u);
+    return f32(h) * (1.0 / 4294967296.0);
+}
+
+fn fog_vnoise3(p: vec3f) -> f32 {
+    let i = vec3i(floor(p));
+    let t = fract(p);
+    let s = t * t * (3.0 - 2.0 * t);
+    let a = mix(fog_hash3(i), fog_hash3(i + vec3i(1, 0, 0)), s.x);
+    let b = mix(fog_hash3(i + vec3i(0, 1, 0)), fog_hash3(i + vec3i(1, 1, 0)), s.x);
+    let c = mix(fog_hash3(i + vec3i(0, 0, 1)), fog_hash3(i + vec3i(1, 0, 1)), s.x);
+    let d = mix(fog_hash3(i + vec3i(0, 1, 1)), fog_hash3(i + vec3i(1, 1, 1)), s.x);
+    return mix(mix(a, b, s.y), mix(c, d, s.y), s.z);
+}
+
+// La densité de la brume en un point — la jumelle de density_at
+// (fog.wgsl) : mêmes bancs, même vent.
+fn fog_density_at(p: vec3f) -> f32 {
+    if u.fog_density <= 0.0 {
+        return 0.0;
+    }
+    let w = u.fog_wind * u.time;
+    var n = 0.55 * fog_vnoise3((p - w) * 0.012);
+    n += 0.30 * fog_vnoise3((p - w * 1.4 + vec3f(31.0, 7.0, 13.0)) * 0.031);
+    n += 0.15 * fog_vnoise3((p - w * 2.1 + vec3f(5.0, 17.0, 41.0)) * 0.083);
+    let h = max(u.fog_height, 1.0);
+    let layer = u.fog_density * exp(clamp(-(p.y - u.fog_base) / h, -60.0, 60.0));
+    let b = smoothstep(0.32, 0.72, n);
+    return layer * mix(1.0, 0.12 + 2.4 * b, u.fog_patchiness);
+}
+
+// Le cumul de la grille à la profondeur d, le long du rayon du pixel :
+// rgb = lumière renvoyée de 0 à d, a = transmittance de 0 à d.
+fn fog_grid_at(gid: vec3u, d: f32) -> vec4f {
+    let dims = vec3f(textureDimensions(fog_grid_tex));
+    let sl = dims.z * log(max(d, u.fog_grid_near) / u.fog_grid_near)
+        / log(u.fog_grid_far / u.fog_grid_near);
+    let uvw = vec3f(
+        (f32(gid.x) + 0.5) / f32(u.size.x),
+        (f32(gid.y) + 0.5) / f32(u.size.y),
+        clamp((sl - 0.5) / dims.z, 0.0, 1.0),
+    );
+    return textureSampleLevel(fog_grid_tex, fog_grid_sampler, uvw, 0.0);
+}
+
+// Le soleil renvoyé vers l'œil par l'air, la brume et la poussière entre
+// 0 et min(t, MARCH_FAR), atténué jusqu'à chaque point.
+fn near_sun(gid: vec3u, rd: vec3f, t: f32, state: ptr<function, u32>) -> vec3f {
+    // (u.probe bit 20 : la marche coupée, pour l'A/B de son coût.)
+    if u.fog_grid != 1u || u.sun_enabled != 1u || u.furnace != 0u || (u.probe & 1048576u) != 0u {
+        return vec3f(0.0);
+    }
+    let tf = min(t, MARCH_FAR);
+    let dt = tf / f32(NEAR_STEPS);
+    let cos_t = dot(rd, -light_dir());
+    let pf = 0.9 * hg_phase(cos_t, u.fog_g);
+    let pa = 0.9 * hg_phase(cos_t, u.air_g);
+    let pd = 0.9 * hg_phase(cos_t, u.dust_g);
+    let pr = RAYLEIGH_RGB * rayleigh_phase(cos_t);
+    let j = rand(state);
+    var acc = vec3f(0.0);
+    for (var k = 0u; k < NEAR_STEPS; k++) {
+        let s = (f32(k) + j) * dt;
+        let p = u.eye + rd * s;
+        let air = u.air_density * exp(clamp(-(p.y - u.fog_base) / AIR_SCALE, -60.0, 60.0));
+        let ray = u.rayleigh * exp(clamp(-(p.y - u.fog_base) / RAYLEIGH_SCALE, -60.0, 60.0));
+        var dust = 0.0;
+        if u.dust_density > 0.0 && all(p >= u.dust_min) && all(p <= u.dust_max) {
+            dust = u.dust_density;
+        }
+        let sc = vec3f(fog_density_at(p) * pf + air * pa + dust * pd) + ray * pr;
+        if max(sc.x, max(sc.y, sc.z)) <= 1e-9 {
+            continue;
+        }
+        if occluded_within(p, sample_sun_dir(state), 4000.0) {
+            continue;
+        }
+        acc += fog_grid_at(gid, s).a * sc * dt;
+    }
+    return sun_energy() * 3.14159265 * acc;
 }
 
 // La lumière du CIEL que reçoit l'air dans cette direction.
@@ -3366,6 +3473,16 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
         let read = select(vec2i(-1, -1), prev_px, s == 0u);
         sample_sum += trace_path(u.eye, rd, &state, prim, u.jitter_fixed == 1u, res_write, read);
     }
+    // Le SOLEIL DANS L'AIR des premiers mètres (voir near_sun) : bruité,
+    // il entre dans l'image que DLSS débruite — pas dans la couche de
+    // brume posée par-dessus. Divisé par la transmittance du pixel, que
+    // la pose de la brume remultipliera.
+    if u.fog_grid == 1u {
+        let t = select(1e30, prim.t, prim.ok);
+        let ns = near_sun(gid, rd0, t, &state);
+        let tr = max(fog_grid_at(gid, min(t, u.fog_grid_far)).a, 0.05);
+        sample_sum += ns / tr * f32(u.samples_per_frame);
+    }
 
     // Le G-buffer pour DLSS : ce que le premier impact révèle de la
     // surface. Profondeur, motion vectors (le déplacement écran du point
@@ -3554,16 +3671,7 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
             // la grille), lue dans le cumul à la profondeur du pixel. Au-
             // delà de la grille, la brume lisse de l'étape 1.
             let t = select(1e30, prim.t, prim.ok);
-            let tg = min(t, u.fog_grid_far);
-            let dims = vec3f(textureDimensions(fog_grid_tex));
-            let sl = dims.z * log(max(tg, u.fog_grid_near) / u.fog_grid_near)
-                / log(u.fog_grid_far / u.fog_grid_near);
-            let uvw = vec3f(
-                (f32(gid.x) + 0.5) / f32(u.size.x),
-                (f32(gid.y) + 0.5) / f32(u.size.y),
-                clamp((sl - 0.5) / dims.z, 0.0, 1.0),
-            );
-            let g = textureSampleLevel(fog_grid_tex, fog_grid_sampler, uvw, 0.0);
+            let g = fog_grid_at(gid, min(t, u.fog_grid_far));
             var inscatter = g.rgb;
             var trans = clamp(g.a, 0.0, 1.0);
             if t > u.fog_grid_far {
